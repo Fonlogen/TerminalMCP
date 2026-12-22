@@ -2,8 +2,8 @@
 // config (allowedRoots / denyCommands / denyPaths / readOnly), because the
 // server's whole point is unrestricted terminal access by default.
 
-import { resolve, isAbsolute, sep } from 'node:path';
-import { realpathSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { lstatSync, readlinkSync, realpathSync } from 'node:fs';
 
 export class PolicyError extends Error {
   constructor(message) {
@@ -20,9 +20,12 @@ export function resolveSafePath(cfg, p, { forWrite = false } = {}) {
   if (forWrite && cfg.readOnly) {
     throw new PolicyError('Server is in readOnly mode; writes are disabled.');
   }
-  if (forWrite) {
+  if (forWrite && cfg.denyPaths.length) {
+    // The real path too: a link named "notes" that points at ".git" must not
+    // be a way to write what a rule about ".git" was meant to protect.
+    const real = realPathOf(abs);
     for (const re of cfg.denyPaths) {
-      if (re.test(abs)) throw new PolicyError(`Path denied by denyPaths policy: ${abs}`);
+      if (re.test(abs) || re.test(real)) throw new PolicyError(`Path denied by denyPaths policy: ${abs}`);
     }
   }
   assertInRoots(cfg, abs);
@@ -30,26 +33,53 @@ export function resolveSafePath(cfg, p, { forWrite = false } = {}) {
 }
 
 export function assertInRoots(cfg, abs) {
-  if (!cfg.allowedRoots.length) return;
-  // Compare real paths where possible so symlinks cannot escape a root.
-  const target = tryReal(abs);
-  const ok = cfg.allowedRoots.some((root) => {
-    const r = tryReal(root);
-    return target === r || target.startsWith(r.endsWith(sep) ? r : r + sep);
-  });
-  if (!ok) {
+  if (!cfg.allowedRoots.length) {
+    // For a restricted caller an empty list means "nowhere", never "anywhere".
+    if (cfg.restricted) throw new PolicyError('No folder has been granted to this account, so there is nothing it can open.');
+    return;
+  }
+  // Compare real paths so symlinks cannot escape a root.
+  const target = realPathOf(abs);
+  if (!cfg.allowedRoots.some((root) => isInside(realPathOf(root), target))) {
     throw new PolicyError(
       `Path is outside allowedRoots: ${abs}\nallowedRoots: ${cfg.allowedRoots.join(', ')}`,
     );
   }
 }
 
-function tryReal(p) {
+/** Whether `target` is `root` or below it. Both must already be real paths. */
+export function isInside(root, target) {
+  return target === root || target.startsWith(root.endsWith(sep) ? root : root + sep);
+}
+
+/**
+ * The real location of a path that may not exist yet.
+ *
+ * realpath() alone refuses a file about to be created, and falling back to the
+ * path as written is exactly wrong: "root/link/new.txt" looks inside the root
+ * while the write lands wherever "link" points. So resolve the deepest part
+ * that does exist, and follow a dangling link by hand, since writing to one
+ * creates its target.
+ */
+export function realPathOf(p, hops = 0) {
+  const abs = resolve(p);
   try {
-    return realpathSync(p);
+    return realpathSync(abs);
   } catch {
-    return resolve(p);
+    /* some part of it does not exist */
   }
+  if (hops > 40) throw new PolicyError(`Too many levels of symbolic links: ${abs}`);
+  const parent = dirname(abs);
+  if (parent === abs) return abs;
+
+  let link = null;
+  try {
+    if (lstatSync(abs).isSymbolicLink()) link = readlinkSync(abs);
+  } catch {
+    /* not there at all: only its parent can be resolved */
+  }
+  if (link !== null) return realPathOf(resolve(realPathOf(parent, hops + 1), link), hops + 1);
+  return join(realPathOf(parent, hops + 1), basename(abs));
 }
 
 export function assertCommandAllowed(cfg, command) {

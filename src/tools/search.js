@@ -164,6 +164,7 @@ export function createHandlers({ cfg }) {
       let skippedBig = 0;
       let capped = false;
       let filesChanged = 0;
+      const refused = [];
 
       for await (const entry of candidates(cfg, p, root, st.isDirectory())) {
         if (perFile.length >= maxFiles || totalMatches >= maxResults) { capped = true; break; }
@@ -195,6 +196,14 @@ export function createHandlers({ cfg }) {
               diff: unifiedDiff(text, updated, { aName: entry.relPath, bName: `${entry.relPath} (after)`, context: 1 }),
             });
           } else {
+            // Per file, not just for the folder: denyPaths names files.
+            try {
+              resolveSafePath(cfg, entry.absPath, { forWrite: true });
+            } catch {
+              refused.push(entry.relPath);
+              totalMatches -= count;
+              continue;
+            }
             await writeFile(entry.absPath, updated, 'utf8');
             filesChanged++;
             perFile.push({ relPath: entry.relPath, count });
@@ -232,6 +241,9 @@ export function createHandlers({ cfg }) {
           `${totalMatches} match(es) in ${perFile.length} file(s)` +
           (p.dry_run ? '' : `, ${filesChanged} rewritten`),
         );
+        if (refused.length) {
+          head.push(`left alone by policy (${refused.length}): ${refused.slice(0, 10).join(', ')}${refused.length > 10 ? ', ...' : ''}`);
+        }
         const body = perFile
           .map((f) => (f.diff ? `${f.relPath} (${f.count})\n${f.diff}` : `${f.relPath} — ${f.count} replaced`))
           .join('\n\n');

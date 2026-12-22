@@ -253,6 +253,14 @@ export function createHandlers({ cfg }) {
           refused.push(entry.name);
           continue;
         }
+        // The destination passed the policy; what is inside the archive has
+        // not. An entry can name a denied path, or land behind a symlink.
+        try {
+          resolveSafePath(cfg, safe.abs, { forWrite: true });
+        } catch {
+          refused.push(entry.name);
+          continue;
+        }
 
         if (entry.isDir) {
           await mkdir(safe.abs, { recursive: true });
@@ -281,7 +289,7 @@ export function createHandlers({ cfg }) {
       if (refused.length) {
         out.push(
           `REFUSED ${refused.length} entr${refused.length === 1 ? 'y' : 'ies'} whose path escaped the ` +
-          `destination: ${refused.slice(0, 5).join(', ')}${refused.length > 5 ? ', ...' : ''}`,
+          `destination or is denied by policy: ${refused.slice(0, 5).join(', ')}${refused.length > 5 ? ', ...' : ''}`,
         );
       }
       return out.join('\n');

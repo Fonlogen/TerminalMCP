@@ -134,8 +134,14 @@ export async function runBulk(cfg, params, { store = null } = {}) {
       throw new Error(`steps[${i}] (${id}) interpolation failed: ${err.message}`);
     }
 
+    const retry = spec.retry || {};
+    const maxAttempts = Math.max(1, Math.floor(num(retry.count, 0)) + 1);
+    // Every try is asked for: a yes is for as many as were shown.
+    const allowed = (times) => mayRun(cfg, {
+      command, cwd: stepCwd, shell: spec.shell ?? baseShell, login: spec.login ?? baseLogin, env: { ...baseEnv, ...(spec.env || {}) }, stdin, times,
+    });
     try {
-      await mayRun(cfg, { command, cwd: stepCwd, shell: spec.shell ?? baseShell, env: { ...baseEnv, ...(spec.env || {}) }, stdin });
+      await allowed(maxAttempts);
     } catch (err) {
       // Label policy refusals the same way single-tool errors are, so the
       // caller recognises "the operator forbade this" in either place.
@@ -156,8 +162,6 @@ export async function runBulk(cfg, params, { store = null } = {}) {
     }
 
     // --- run, with optional retries -------------------------------------
-    const retry = spec.retry || {};
-    const maxAttempts = Math.max(1, num(retry.count, 0) + 1);
     let run = null;
     let attempt = 0;
     let ok = false;
@@ -165,6 +169,7 @@ export async function runBulk(cfg, params, { store = null } = {}) {
     while (attempt < maxAttempts) {
       attempt++;
       try {
+        if (attempt > 1) await allowed(maxAttempts - attempt + 1);
         run = await runCommand(cfg, {
           command,
           cwd: stepCwd,

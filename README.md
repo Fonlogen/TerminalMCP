@@ -1118,7 +1118,7 @@ the end of `setup`.
 - **No answer is no.** After 50 seconds the client is told that nothing was run,
   and to come back. Your yes still counts if it comes within 10 minutes: the very
   same call then goes through, once. A yes is for what you were shown. Another
-  folder, shell or variable is another question.
+  folder, shell or variable is another question, and so is one more try than it said.
 - **Deleting with `fs_op` is not asked about**, because it can be undone. When it
   cannot — undo is off, the folder is too large, the disk is full — it is.
 - `--kinds delete,git` asks about those only. `ask` and `allow` in
@@ -1140,7 +1140,8 @@ refused there, not allowed unseen. Nothing has to be reachable from outside for 
 
 With a hub (`hub approvals`), its owner is asked about what is dangerous on any of
 its machines. It is found on the machine, where it is known what will really run,
-and decided at the hub. A machine asks its own owner as well if it is told to.
+and decided at the hub. A machine asks its own owner as well if it is told to, at
+the same time; then both have to agree.
 
 **What this is not.** It reads commands and recognises what is usually dangerous.
 That stops mistakes, haste and most of what a web page may talk a model into. It
@@ -1599,7 +1600,7 @@ src/tools/*.js            one module per tool group
 skills/terminalmcp/       the skill that teaches a model to use it well
 ```
 
-Roughly 30,000 lines of source, 9,000 lines of tests, zero dependencies.
+Roughly 30,000 lines of source, 9,300 lines of tests, zero dependencies.
 
 ### Implementation notes
 
@@ -1650,7 +1651,7 @@ quietly disappear:
 ## Testing
 
 ```bash
-npm test                 # 1802 assertions
+npm test                 # 1839 assertions
 npm run test:smoke       # stdio protocol, exec, jobs, bulk, files, profiles (102)
 npm run test:guards      # guardrails: readOnly, allowedRoots, deny*         (14)
 npm run test:tools       # extended tools: search, git, fs, archive, bulk   (172)
@@ -1664,8 +1665,8 @@ npm run test:http        # HTTP transport: streamable, legacy SSE, tunnel     (8
 npm run test:auth        # keys, the OAuth flow, permissions, isolation      (192)
 npm run test:panel       # the panel, the stop button, the service           (93)
 npm run test:hub         # several machines, a bad line, a hub gone bad       (120)
-npm run test:undo        # every file tool there and back, random runs of them (133)
-npm run test:approvals   # 270 commands, the questions, Telegram, a hub       (197)
+npm run test:undo        # every file tool there and back, random runs of them (134)
+npm run test:approvals   # 280 commands, the questions, Telegram, a hub       (233)
 ```
 
 The tests spawn the **real server** and speak MCP to it — over stdio for the

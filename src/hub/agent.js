@@ -16,7 +16,7 @@ import { LEVELS, expandLevels, grantableFolders, intersectLevels, normaliseLevel
 import { parsePublicUrl } from '../auth/store.js';
 import { expectCall } from '../running.js';
 import { viaHub } from '../server.js';
-import { Allowed, isGone, judge, present, topOf } from '../approvals.js';
+import { Allowed, judge, present, topOf } from '../approvals.js';
 import { PolicyError } from '../policy.js';
 import { haltReason } from '../running.js';
 import { HUB_PROTOCOL, MAX_CALLS, clean } from './server.js';
@@ -170,33 +170,52 @@ class HubAsks {
 
   isOn() { return true; }
 
-  async check(things, { call, scrub }) {
+  /** Like Approvals.ask(), with the owner of the hub. */
+  async ask(things, { call, scrub, ahead = false, signal }) {
     const from = this.agent.server.cfg.cwd;
     const top = topOf(call);
-    const dangers = this.allowed.without(top, judge(things, this.rules, { home: this.home, from }));
-    if (!dangers.length) return;
+    const found = judge(things, this.rules, { home: this.home, from });
+    const dangers = ahead ? found : this.allowed.spend(top, found);
+    if (!dangers.length) return null;
     const n = `${++this.asked}`;
-    let body = {
-      n, ids: dangers.map((d) => d.id), kinds: [...new Set(dangers.flatMap((d) => d.kinds))], own: dangers.some((d) => d.own), commands: present(dangers, { scrub, from }),
+    await this._until(n, {
+      ids: dangers.map((d) => `${d.id} ${d.times}`), kinds: [...new Set(dangers.flatMap((d) => d.kinds))], own: dangers.some((d) => d.own), commands: present(dangers, { scrub, from }),
+    }, 'ready', call, signal);
+    return {
+      take: async () => {
+        await this._until(n, { take: true }, 'ok', call);
+        this.allowed.add(top, dangers, ahead ? 0 : 1);
+      },
     };
-    for (let failures = 0; ;) {
-      const halted = haltReason(call);
-      if (halted) throw new PolicyError(halted);
-      if (isGone(call)) throw new PolicyError('The client has given up waiting. Nothing was run.');
-      let res = null;
-      try {
-        res = await post(this.link, 'ask', body, { timeout: 45000, headers: this.agent._headers(this.id) });
-      } catch { /* the line; it may be back in a moment */ }
-      if (res?.ok && res.data?.ok === true) break;
-      if (res?.ok && typeof res.data?.no === 'string') throw new PolicyError(clean(res.data.no, 2000));
-      // It has the rest of it already.
-      if (res?.ok && res.data?.waiting) { body = { n }; failures = 0; continue; }
-      if (res?.status === 400 || res?.status === 404 || res?.status === 413 || res?.status === 429 || ++failures > 20) {
-        throw new PolicyError('The owner of the hub has to approve this, and could not be asked. Nothing was run.');
+  }
+
+  /** Say `body` until the hub answers with `wanted`. Throws when that is not coming. */
+  async _until(n, body, wanted, call, signal) {
+    let say = { n, ...body };
+    let failures = 0;
+    /** Not wanted any more, here: whoever is asked there should know. */
+    const leave = (over, message) => {
+      post(this.link, 'ask', { n, over }, { timeout: 10000, headers: this.agent._headers(this.id) }).catch(() => {});
+      throw new PolicyError(message);
+    };
+    for (;;) {
+      const request = post(this.link, 'ask', say, { timeout: 45000, headers: this.agent._headers(this.id) }).catch(() => null);
+      let res;
+      // The request can take long, and the stop button must not.
+      for (let done = false; !done;) {
+        const halted = haltReason(call);
+        if (halted) leave('refused', halted);
+        if (signal?.over) leave(signal.over, 'This is over.');
+        [done, res] = await Promise.race([request.then((r) => [true, r]), new Promise((r) => { setTimeout(r, 200, [false]); })]);
       }
+      if (res?.ok && res.data?.[wanted] === true) return;
+      if (res?.ok && typeof res.data?.no === 'string') throw Object.assign(new PolicyError(clean(res.data.no, 2000)), { refused: res.data.refused === true });
+      // It has the rest of it already.
+      if (res?.ok && res.data?.waiting) { say = { n }; failures = 0; continue; }
+      if (res?.status === 413) throw new PolicyError('The owner of the hub has to approve this, and it is too large to be shown to them. Make it smaller. Nothing was run.');
+      if ([400, 404, 409].includes(res?.status) || ++failures > 20) throw new PolicyError('The owner of the hub has to approve this, and could not be asked. Nothing was run.');
       await new Promise((r) => { setTimeout(r, 1000); });
     }
-    this.allowed.add(top, dangers);
   }
 }
 

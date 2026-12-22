@@ -169,8 +169,10 @@ export async function runApprovals({ approvals, args, say, askToken }) {
     say();
     say(`${q.id}  ${askerOf(q)} wants to do this on ${q.machine ?? hostname()}:`);
     for (const c of q.commands) {
-      say(`  ${detailsOf(c).join(', ')}:`);
-      for (const [name, text] of [[null, c.text], ['with these variables', c.env], [c.inputIs ?? 'it reads', c.input]]) {
+      const [[why], ...rest] = detailsOf(c);
+      say(`  It ${why}:`);
+      for (const [name, text] of [[null, c.text], ...rest, ['with these variables', c.env], [c.inputIs ?? 'it reads', c.input]]) {
+        if (name && !text) say(`  ${name}`);
         if (!text) continue;
         if (name) say(`  ${name}:`);
         // Marked, so that nothing in it passes for a line of ours.

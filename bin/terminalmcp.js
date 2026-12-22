@@ -745,7 +745,7 @@ async function main() {
         restart: asService ? () => {
           log('restarting, as asked in the panel');
           server.stopEverything();
-          drain().then(() => process.exit(RESTART_CODE));
+          Promise.all([drain(), server.approvals.settled(1500)]).then(() => process.exit(RESTART_CODE));
         } : null,
         status: (now) => ({
           version: SERVER_VERSION,
@@ -785,7 +785,7 @@ function runWithoutPort(server) {
   const leaveNow = (why) => {
     log(`${why}: stopping`);
     server.stopEverything();
-    drain().then(() => process.exit(0));
+    Promise.all([drain(), server.approvals.settled(1500)]).then(() => process.exit(0));
   };
   process.on('SIGINT', () => leaveNow('SIGINT'));
   process.on('SIGTERM', () => leaveNow('SIGTERM'));

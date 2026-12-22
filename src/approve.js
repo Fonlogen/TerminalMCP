@@ -4,34 +4,36 @@
 // output of earlier steps. What is asked about is what is going to run.
 
 import { existsSync } from 'node:fs';
-import { basename, resolve } from 'node:path';
+import { resolve } from 'node:path';
 import { assertCommandAllowed, isOwnFile, overlaps, realPathOf } from './guards.js';
 import { gateOf } from './running.js';
 import { resolveShell } from './shells.js';
 
-/** The shell a line goes to, as [program, ...flags]. Null when there is no such shell: then nothing runs either. */
+/** The shell a line goes to, as [program, ...flags] the way it is started. Null when there is no such shell: then nothing runs either. */
 function shellOf(cfg, spec) {
   try {
     const shell = resolveShell(spec ?? cfg.shell, cfg.shells);
-    return [shell.command, ...shell.argFlags];
+    return [shell.command, ...(shell.mode === 'script' && shell.scriptArgs ? shell.scriptArgs('') : shell.argFlags)].filter(Boolean);
   } catch {
     return null;
   }
 }
 
 /** A command as it is asked about: with everything that decides what it does. */
-const lineFor = (cfg, { command, shell, cwd, env, stdin }) => ({ text: command, shell: shellOf(cfg, shell), shellName: shell, cwd, env, stdin });
+const lineFor = (cfg, { command, shell, login, cwd, env, stdin, times }) => ({
+  text: command, shell: shellOf(cfg, shell), shellName: shell, login: login ?? cfg.login, cwd, env, stdin, times,
+});
 
 /**
  * May this command run? By the rules first, then by the owner. With `argv` no
  * shell gets to see it, and `command` is only how it is written down.
  */
-export async function mayRun(cfg, { command, argv = null, shell, cwd, env, stdin }) {
+export async function mayRun(cfg, { command, argv = null, shell, login, cwd, env, stdin, times }) {
   assertCommandAllowed(cfg, command);
-  await askAbout(cfg, argv ? { text: command, argv, cwd, stdin } : lineFor(cfg, { command, shell, cwd, env, stdin }));
+  await askAbout(cfg, argv ? { text: command, argv, cwd, stdin } : lineFor(cfg, { command, shell, login, cwd, env, stdin, times }));
 }
 
-/** Only the second half of that. */
+/** Only the second half of that. `times` is how often it may come to run. */
 export async function askAbout(cfg, thing) {
   const gate = gateOf();
   if (!gate?.isOn()) return;
@@ -54,7 +56,7 @@ export const isAsking = () => gateOf()?.isOn() ?? false;
 export async function mayDo(text, kind, why, args = null) {
   const gate = gateOf();
   if (!gate?.isOn()) return;
-  await gate.check([{ text, given: { kind, why }, ...(args ? { stdin: JSON.stringify(args, null, 2), inputIs: 'With' } : {}) }]);
+  await gate.check([{ text, given: { kind, why }, ...(args ? { args, inputIs: 'With' } : {}) }]);
   if (kind === 'self') gate.letIn();
 }
 
@@ -69,15 +71,17 @@ const listOf = (value) => (Array.isArray(value) ? value : []);
 export function commandsIn(tool, args, cfg) {
   if (!args || typeof args !== 'object') return [];
   const line = (a) => (typeof a?.command === 'string' && a.command ? [lineFor(cfg, a)] : []);
+  // Each try is one time.
+  const tries = (retry) => Math.max(1, (Number.isFinite(Number(retry?.count)) ? Math.floor(Number(retry.count)) : 0) + 1);
   switch (tool) {
     case 'shell_exec': return line(args);
     case 'shell_exec_async': return line({ ...args, stdin: undefined });
     case 'shell_bulk':
       return listOf(args.steps).flatMap((raw) => {
         const s = typeof raw === 'string' ? { command: raw } : raw ?? {};
-        return line({ ...s, cwd: s.cwd !== undefined ? s.cwd : args.cwd, shell: s.shell ?? args.shell, env: { ...args.env, ...s.env } });
+        return line({ ...s, cwd: s.cwd !== undefined ? s.cwd : args.cwd, shell: s.shell ?? args.shell, login: s.login ?? args.login, env: { ...args.env, ...s.env }, times: tries(s.retry) });
       });
-    case 'tool_bulk': return listOf(args.steps).flatMap((s) => commandsIn(s?.tool, s?.args, cfg));
+    case 'tool_bulk': return listOf(args.steps).flatMap((s) => commandsIn(s?.tool, s?.args, cfg).map((c) => ({ ...c, times: (c.times ?? 1) * tries(s.retry) })));
     case 'git': return gitIn(args);
     default: return [];
   }
@@ -106,7 +110,11 @@ const PLACES = ['path', 'to', 'from', 'cwd', 'base', 'a', 'b', 'files', 'paths',
 // These do something with everything below the place as well. The ones that
 // only look leave our folder out by themselves (walk.js), and whatever else
 // comes across one of our files is refused when it does (guards.js).
-const WHOLE = { fs_op: { copy: ['path', 'to'], move: ['path', 'to'], delete: ['path'] }, archive: { create: ['from'] } };
+const WHOLE = {
+  // Without `force`, what is there already is not touched.
+  fs_op: (a) => ({ copy: ['path', a.force && 'to'], move: ['path', a.force && 'to'], delete: ['path'] })[a.action],
+  archive: (a) => a.action === 'create' && !listOf(a.files).length && ['from'],
+};
 
 /** Whether a call goes for something in `dir`, the folder that is ours. */
 export function goesFor(tool, args, dir, from) {
@@ -114,7 +122,11 @@ export function goesFor(tool, args, dir, from) {
   const home = realPathOf(dir);
   const places = (keys) => keys.flatMap((k) => args[k]).filter((p) => typeof p === 'string' && p && p.length < 4096).map((p) => realPathOf(resolve(from, p)));
   if (places(PLACES).some((p) => isOwnFile(dir, p))) return true;
-  if (places(WHOLE[tool]?.[args.action] ?? []).some((p) => p.length <= home.length && overlaps(p, home))) return true;
-  // git applies this by itself.
-  return typeof args.patch === 'string' && args.patch.includes(`${basename(dir)}/`);
+  const whole = Object.hasOwn(WHOLE, tool) ? WHOLE[tool](args) || [] : [];
+  if (places(whole.filter(Boolean)).some((p) => p.length <= home.length && overlaps(p, home))) return true;
+  // The files that git will patch by itself: "+++ b/dir/file", "rename to dir/file".
+  if (tool !== 'git' || typeof args.patch !== 'string') return false;
+  const base = resolve(from, typeof args.cwd === 'string' ? args.cwd : '.');
+  return [...args.patch.matchAll(/^(?:---|\+\+\+|(?:rename|copy) (?:from|to)) "?([^\t\r\n"]+)/gm)]
+    .some(([, p]) => [p, p.replace(/^[^/]*\//, '')].some((x) => isOwnFile(dir, realPathOf(resolve(base, x)))));
 }

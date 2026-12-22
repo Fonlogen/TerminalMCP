@@ -9,6 +9,7 @@
 //   approvals/<id>.json         a question. When it was last asked is its date
 //   approvals/<id>.answer       yes or no, by whom
 //   approvals/<id>.sent         its message on Telegram, until that is closed
+//   approvals/<id>.closing      the same, while somebody is closing it
 //   approvals/<id>.grant        "and don't ask again for an hour"
 //   approvals/telegram.lock     who is listening to the bot; it can be one only
 //   approvals/telegram.offset   how far that one has got, and with which bot
@@ -48,6 +49,10 @@ const HOUR_MS = 60 * 60 * 1000;
 const HEARD_MS = 60 * 1000;
 const LOCK_STALE_MS = 45 * 1000;
 const LOOK_MS = 1000;
+/** What a question gets when others in the same call have used up the time. */
+const LEAST_MS = 1000;
+/** After this, whoever was closing a message has not managed to. */
+const CLOSING_MS = 30 * 1000;
 /** Of one client, and of all together. */
 const MAX_EACH = 10;
 const MAX_OPEN = 50;
@@ -145,21 +150,25 @@ const matches = (pattern, text, otherwise) => {
 const same = (value) => (value === undefined ? null : value);
 
 /**
- * What of these is worth asking about, by these rules: [{ id, thing, why, kinds, own }].
+ * What of these is worth asking about, by these rules:
+ * [{ id, thing, dir, input, vars, times, why, kinds, own }].
  *
  * A thing is a command with everything that decides what it does — the folder,
  * the shell, the variables, what it reads, the job it is typed into — and `id`
- * stands for all of that. A yes is for an id, never just for a text.
+ * stands for all of that, the way it comes out in this process: "here" is
+ * another folder in another one. A yes is for an id, never just for a text.
  */
 export function judge(things, rules, { home, from }) {
-  const out = [];
+  const out = new Map();
   for (const thing of things) {
-    const { text, argv, shell, cwd, env, stdin, typed, job, given } = thing;
-    const input = stdin === undefined || stdin === null ? null : String(stdin);
+    const { text, argv, shell, login, cwd, env, typed, job, given, args, times = 1 } = thing;
+    const input = args ? JSON.stringify(args) : thing.stdin === undefined || thing.stdin === null ? null : String(thing.stdin);
     const vars = Object.entries(env ?? {}).map(([k, v]) => [k, String(v)]).sort(([a], [b]) => (a < b ? -1 : 1));
-    const id = hash([text, same(argv), same(cwd), same(thing.shellName), vars, input, Boolean(typed), same(job?.id), same(given?.kind)]);
-    const found = given ? [given] : dangersOf(argv ?? text, { shell, stdin: input, typed, home });
-    if (typeof cwd === 'string' && cwd && isOwnFile(home, realPathOf(resolve(from, cwd)))) found.push({ kind: 'self', why: 'runs in the folder where TerminalMCP keeps its settings and keys' });
+    const dir = job?.cwd ?? resolve(from, typeof cwd === 'string' ? cwd : '.');
+    const id = hash([text, same(argv), dir, same(shell), Boolean(login), vars, input, Boolean(typed), same(job?.id), same(given?.kind)]);
+    if (out.has(id)) { out.get(id).times += times; continue; }
+    const found = given ? [given] : dangersOf(argv ?? text, { shell, stdin: input, typed, isOwn: (path) => isOwnFile(home, realPathOf(resolve(dir, path))) });
+    if (typeof cwd === 'string' && cwd && isOwnFile(home, realPathOf(dir))) found.push({ kind: 'self', why: 'runs in the folder where TerminalMCP keeps its settings and keys' });
     let kept = found.filter((d) => rules.kinds.includes(d.kind));
     let own = rules.ask.some((p) => matches(p, text, true) || (input !== null && matches(p, input, true)));
     // The owner's word, for the whole of it — except for what that word is kept in.
@@ -168,9 +177,9 @@ export function judge(things, rules, { home, from }) {
       own = false;
     }
     if (!kept.length && !own) continue;
-    out.push({ id, thing, input, vars, own, kinds: kept.map((d) => d.kind), why: [...kept.map((d) => d.why), ...(own ? ['is on your own list'] : [])] });
+    out.set(id, { id, thing, dir, input, vars, times, own, kinds: kept.map((d) => d.kind), why: [...new Set([...kept.map((d) => d.why), ...(own ? ['is on your own list'] : [])])] });
   }
-  return out;
+  return [...out.values()];
 }
 
 const SECRET_NAME = /KEY|TOKEN|SECRET|PASS|CREDENTIAL|PRIVATE|COOKIE|DSN|AUTH(?!OR)/i;
@@ -185,27 +194,41 @@ function withoutSecrets(text) {
   return out;
 }
 
+/** The same value with every text in it changed. */
+function inEveryText(value, change) {
+  if (typeof value === 'string') return change(value);
+  if (Array.isArray(value)) return value.map((v) => inEveryText(v, change));
+  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, inEveryText(v, change)]));
+  return value;
+}
+
+/** On one line, whatever it is: for what is shown next to words of ours. */
+export const oneLine = (text) => visible(String(text)).replace(/[\u2028\u2029]/g, ' ');
 /**
- * What the owner gets to see of these. Line breaks stay, or a script would be
- * hard to read; the rest of what could make it look like something else does
- * not.
+ * Line breaks stay, or a script would be hard to read. The rest of what could
+ * make it look like something else does not.
  */
+export const asWritten = (text) => String(text).split('\n').map(visible).join('\n');
+
+/** What the owner gets to see of these. */
 export function present(dangers, { scrub = (t) => t, from }) {
-  const show = (t) => withoutSecrets(scrub(String(t))).split('\n').map(visible).join('\n');
-  return dangers.map(({ thing, input, vars, why }) => ({
-    text: show(thing.text),
+  // Before it is put into any other form: a secret in JSON is spelled otherwise.
+  const safe = (value) => inEveryText(value, (t) => withoutSecrets(scrub(t)));
+  return dangers.map(({ thing, dir, input, vars, times, why }) => ({
+    text: asWritten(safe(thing.text)),
     why,
-    cwd: show(thing.job?.cwd ?? resolve(from, thing.cwd ?? '.')),
-    shell: thing.shellName ? show(typeof thing.shellName === 'string' ? thing.shellName : JSON.stringify(thing.shellName)) : null,
-    env: vars.length ? show(vars.map(([k, v]) => `${k}=${v}`).join('\n')) : null,
-    input: input === null || input === '' ? null : show(input),
+    times,
+    cwd: oneLine(safe(dir ?? from)),
+    shell: thing.shellName || thing.login ? oneLine(`${typeof thing.shellName === 'object' ? JSON.stringify(safe(thing.shellName)) : safe(thing.shellName ?? 'usual one')}${thing.login ? ', as a login shell' : ''}`) : null,
+    env: vars.length ? vars.map(([k, v]) => oneLine(safe(`${k}=${v}`))).join('\n') : null,
+    input: input === null || input === '' ? null : asWritten(thing.args ? JSON.stringify(safe(thing.args), null, 2) : safe(input)),
     ...(thing.inputIs ? { inputIs: thing.inputIs } : {}),
-    into: thing.job ? show(`"${thing.job.command}" (${thing.job.name})`) : null,
+    into: thing.job ? oneLine(safe(`${thing.job.name}: ${thing.job.command}`)) : null,
   }));
 }
 
 /**
- * Which of these have had their yes within a call: several steps of one are
+ * What has had its yes within a call, and how often: several steps of one are
  * asked about together, and then each is started on its own.
  */
 export class Allowed {
@@ -214,16 +237,25 @@ export class Allowed {
     this.calls = new WeakMap();
   }
 
-  without(top, dangers) {
+  /** What of these has none left. The others have used one up. */
+  spend(top, dangers) {
     const has = top && this.calls.get(top);
+    if (!has) return dangers;
     const since = lastBlock(this.home) ?? 0;
-    return has ? dangers.filter((d) => !(has.get(d.id) > since)) : dangers;
+    return dangers.filter((d) => {
+      const entry = has.get(d.id);
+      if (!entry || entry.at <= since || entry.left < 1) return true;
+      entry.left--;
+      return false;
+    });
   }
 
-  add(top, dangers) {
+  /** `spent` of each are being used this moment. */
+  add(top, dangers, spent = 0) {
     if (!top) return;
     if (!this.calls.has(top)) this.calls.set(top, new Map());
-    for (const d of dangers) this.calls.get(top).set(d.id, Date.now());
+    const has = this.calls.get(top);
+    for (const d of dangers) if (d.times > spent) has.set(d.id, { at: Date.now(), left: (has.get(d.id)?.left ?? 0) + d.times - spent });
   }
 }
 
@@ -254,6 +286,8 @@ export class Approvals {
     this.work = new Set();
     this.sending = new Map();
     this.outcomes = new Map();
+    // What is in the question files, which are written once.
+    this.known = new Map();
   }
 
   // --------------------------------------------------------------- settings
@@ -310,7 +344,14 @@ export class Approvals {
     if (typeof id !== 'string' || !ID_RE.test(id)) return null;
     const file = this._path(id, 'json');
     let q;
-    try { q = { ...readJson(file), until: statSync(file).mtimeMs + OPEN_MS }; } catch { return null; }
+    try {
+      const st = statSync(file);
+      if (!this.known.has(id)) this.known.set(id, readJson(file));
+      q = { ...this.known.get(id), until: st.mtimeMs + OPEN_MS };
+    } catch {
+      this.known.delete(id);
+      return null;
+    }
     if (!stopped && q.at <= (lastBlock(this.home) ?? 0)) return null;
     return { ...q, answer: readJsonIfThere(this._path(id, 'answer')) };
   }
@@ -320,7 +361,9 @@ export class Approvals {
   }
 
   _all(options) {
-    return this._names().filter((n) => n.endsWith('.json')).map((n) => this._read(n.slice(0, -5), options)).filter(Boolean);
+    const names = this._names();
+    for (const id of this.known.keys()) if (!names.includes(`${id}.json`)) this.known.delete(id);
+    return names.filter((n) => n.endsWith('.json')).map((n) => this._read(n.slice(0, -5), options)).filter(Boolean);
   }
 
   /** What is waiting for an answer, oldest first. */
@@ -336,7 +379,7 @@ export class Approvals {
       const [id, end] = name.split('.');
       try {
         const age = now - statSync(join(this.dir, name)).mtimeMs;
-        if (name.endsWith('.tmp') ? age > 60000 : end === 'grant' ? age > HOUR_MS : ID_RE.test(id) && ['json', 'answer', 'sent'].includes(end) && age > HOUR_MS) rmSync(join(this.dir, name), { force: true });
+        if (name.endsWith('.tmp') ? age > 60000 : end === 'grant' ? age > HOUR_MS : ID_RE.test(id) && ['json', 'answer', 'sent', 'closing'].includes(end) && age > HOUR_MS) rmSync(join(this.dir, name), { force: true });
       } catch { /* gone already */ }
     }
   }
@@ -358,8 +401,9 @@ export class Approvals {
     if (!q || q.answer || q.until <= now) return false;
     const grant = yes === true && hour && q.kinds.length > 0;
     const outcome = `${yes === true ? 'Allowed' : 'Refused'} ${by === 'Telegram' ? 'by you' : `in the ${by}`}${grant ? `, and so is ${q.kinds.join(', ')} by this client for an hour` : ''}.`;
-    if (!writeFirst(this._path(id, 'answer'), { yes: yes === true, by, at: now, until: now + OPEN_MS, outcome })) return false;
-    if (grant) writeWhole(this._path(randomBytes(6).toString('hex'), 'grant'), { whose: q.grantee, client: q.client, user: q.user, machine: q.machine ?? null, kinds: q.kinds, at: now, until: now + HOUR_MS });
+    const grantId = grant ? randomBytes(6).toString('hex') : null;
+    if (!writeFirst(this._path(id, 'answer'), { yes: yes === true, by, at: now, until: now + OPEN_MS, outcome, ...(grant ? { grant: grantId } : {}) })) return false;
+    if (grant) writeWhole(this._path(grantId, 'grant'), { whose: q.grantee, client: q.client, user: q.user, machine: q.machine ?? null, kinds: q.kinds, at: now, until: now + HOUR_MS });
     this._close(id, outcome);
     return true;
   }
@@ -386,37 +430,54 @@ export class Approvals {
 
   // ---------------------------------------------------------------- asking
 
+  /** Return when these may run, throw when they may not. */
+  async check(things, options = {}) {
+    (await this.ask(things, options))?.take();
+  }
+
   /**
-   * Return when these commands may run, throw when they may not. `scrub` takes
-   * secrets out of what is shown.
+   * Have the owner asked about what of these is dangerous. Resolves to null
+   * when there is nothing to ask, or to { take }: with that the yes is used up,
+   * and until then it is not. Throws when there is none.
+   *
+   * `ahead` is for a plan: nothing of it runs yet. `scrub` takes secrets out of
+   * what is shown. `signal` is how others say that it is over: see _wait().
    */
-  async check(things, { call = currentCall(), scrub } = {}) {
-    if (!things.length) return;
-    const rules = this.rules();
-    if (!rules) return;
+  async ask(things, { call = currentCall(), scrub, ahead = false, signal } = {}) {
+    const rules = things.length ? this.rules() : null;
+    if (!rules) return null;
     const top = topOf(call);
     const from = this.from();
-    const dangers = this.allowed.without(top, judge(things, rules, { home: this.home, from }));
-    if (!dangers.length) return;
-    await this.decide({
-      ids: dangers.map((d) => d.id),
+    const found = judge(things, rules, { home: this.home, from });
+    const dangers = ahead ? found : this.allowed.spend(top, found);
+    if (!dangers.length) return null;
+    const yes = await this.decide({
+      ids: dangers.map((d) => `${d.id} ${d.times}`),
       kinds: [...new Set(dangers.flatMap((d) => d.kinds))],
       own: dangers.some((d) => d.own),
       commands: present(dangers, { scrub, from }),
       tool: call?.shown?.tool ?? null,
-    }, { call });
-    this.allowed.add(top, dangers);
+    }, { call, signal });
+    return {
+      take: () => {
+        yes?.take();
+        if (yes) this.allowed.add(top, dangers, ahead ? 0 : 1);
+      },
+    };
   }
 
-  /** Have it decided, whoever has found it: this process, or a machine of a hub. */
-  async decide({ ids, kinds, own, commands, tool }, { call = currentCall(), machine = null } = {}) {
+  /**
+   * Have it decided, whoever has found it: this process, or a machine of a hub.
+   * Resolves like ask(); null means that it does not have to be asked.
+   */
+  async decide({ ids, kinds, own, commands, tool }, { call = currentCall(), machine = null, signal } = {}) {
     let s;
     try {
       s = this.settings();
     } catch (err) {
       throw new PolicyError(`This needs the owner's approval, and the settings for that cannot be read: ${err.message}`);
     }
-    if (!s?.channels.length) return;
+    if (!s?.channels.length) return null;
 
     const who = call?.who ?? { id: 'local', user: 'local', client: 'this machine' };
     const whose = hash([who.user, who.id, who.realm ?? null, machine]).slice(0, 16);
@@ -425,13 +486,14 @@ export class Approvals {
     // What is on a list of the owner's own is not of a kind that can be let
     // through, and what guards the rest is asked about every time.
     const grantable = !own && kinds.length > 0 && !kinds.includes('self');
-    if (grantable && this._isGranted(grantee, kinds)) return;
+    if (grantable && this._isGranted(grantee, kinds)) return null;
 
     const q = this._question({ ids, kinds: grantable ? kinds : [], commands, tool, whose, grantee, who, machine });
-    if (q.answer) { this._use(q); return; }
+    if (q.answer) return this._heard(q, grantee);
     if (call) call.shown.waiting = q.id;
     try {
-      await this._wait(q, call);
+      const answered = await this._wait(q, call, signal);
+      return answered && this._heard(answered, grantee);
     } finally {
       if (call) delete call.shown.waiting;
     }
@@ -464,35 +526,54 @@ export class Approvals {
     try { utimesSync(this._path(id, 'json'), now, now); return true; } catch { return false; }
   }
 
-  /** Take the answer, which can be done once. */
-  _use(q) {
+  /** There is an answer. A no is one at once; a yes is when it is taken, which can be done once. */
+  _heard(q, grantee) {
     const { answer } = q;
-    // If whoever answered could not: the token may be in the environment of this one only.
-    this._close(q.id, answer.outcome);
     const tell = (what) => this.told({ what, q, by: answer.by });
     if (!answer.yes) {
-      tell('refused');
+      this._close(q.id, answer.outcome);
       // Heard. A client that asks once more is told the same; later than that,
       // the owner may have changed their mind.
       if (answer.until > Date.now() + HEARD_MS) writeWhole(this._path(q.id, 'answer'), { ...answer, until: Date.now() + HEARD_MS });
-      throw new PolicyError(`The owner of this machine said no to this${this._about(q)}. Do not try it in another way. Ask them what they want instead.`);
+      tell('refused');
+      throw Object.assign(new PolicyError(`The owner of this machine said no to this${this._about(q)}. Do not try it in another way. Ask them what they want instead.`), { refused: true });
     }
-    try {
-      unlinkSync(this._path(q.id, 'json'));
-    } catch {
-      throw new PolicyError('This was approved once, and another call has just used that. Make the call again to ask for this one.');
-    }
-    rmSync(this._path(q.id, 'answer'), { force: true });
-    tell('allowed');
+    return {
+      take: () => {
+        try {
+          unlinkSync(this._path(q.id, 'json'));
+        } catch {
+          throw new PolicyError('This was approved once, and another call has just used that. Make the call again to ask for this one.');
+        }
+        rmSync(this._path(q.id, 'answer'), { force: true });
+        // If whoever answered could not: the token may be in the environment of this one only.
+        this._close(q.id, answer.outcome);
+        // The client may have started its server again since it asked.
+        const grant = answer.grant && readJsonIfThere(this._path(answer.grant, 'grant'));
+        if (grant && grant.whose === q.grantee && grantee !== q.grantee) writeWhole(this._path(answer.grant, 'grant'), { ...grant, whose: grantee });
+        tell('allowed');
+      },
+    };
   }
 
   _about(q) {
     return q.commands.length === 1 ? ` (it ${q.commands[0].why.join(', ')})` : '';
   }
 
-  async _wait(q, call) {
+  /**
+   * Wait for the answer. Resolves to the question with it, or to null when it
+   * does not have to be asked any more; throws when there is none in time.
+   *
+   * `signal.over` is set from outside: "left" when nobody waits for this any
+   * more, but the same may be asked again; "refused" when somebody else who had
+   * to agree has not; "ended" when the call has come to its end without it.
+   */
+  async _wait(q, call, signal) {
     const began = Date.now();
     let touched = began;
+    // One limit for a call, however many questions there are in it.
+    const top = topOf(call);
+    const before = top?.waited ?? 0;
     // Not waited for: a yes from the panel does not depend on Telegram.
     let trouble = null;
     let sent = false;
@@ -504,25 +585,34 @@ export class Approvals {
       }));
     }
     let s = s0;
-    for (;;) {
-      const halted = haltReason(call ?? undefined);
-      if (halted) { this._end(q.id, 'It was stopped.'); throw new PolicyError(halted); }
-      const now = this._read(q.id);
-      if (!now) throw new PolicyError('The question to the owner is gone. Make the call again to ask once more. Nothing was run.');
-      if (now.answer) { this._use(now); return; }
-      try { s = this.settings(); } catch (err) { throw new PolicyError(`This needs the owner's approval, and the settings for that cannot be read: ${err.message}`); }
-      if (!s?.channels.length) { this._end(q.id, 'You are not asked any more, so it was let through.'); return; }
-      if (q.kinds.length && this._isGranted(q.grantee, q.kinds)) { this._end(q.id, 'Let through with what you have allowed for an hour.'); return; }
-      if (trouble && !s.channels.includes('panel')) {
-        this._end(q.id, '');
-        throw new PolicyError(`This needs the owner's approval${this._about(q)}, and they could not be asked. ${trouble}. Nothing was run.`);
+    try {
+      for (;;) {
+        const halted = haltReason(call ?? undefined);
+        if (halted) { this._end(q.id, 'It was stopped.'); throw new PolicyError(halted); }
+        if (signal?.over === 'refused' || signal?.over === 'ended') {
+          this._end(q.id, signal.over === 'refused' ? 'It was refused elsewhere.' : 'The call has ended without it.');
+          throw new PolicyError('This is over.');
+        }
+        const now = this._read(q.id);
+        if (!now) throw new PolicyError('The question to the owner is closed: an identical call may have used the answer. Make the call again to ask for this one. Nothing was run.');
+        if (now.answer) return now;
+        try { s = this.settings(); } catch (err) { throw new PolicyError(`This needs the owner's approval, and the settings for that cannot be read: ${err.message}`); }
+        if (!s?.channels.length) { this._end(q.id, 'You are not asked any more, so it was let through.'); return null; }
+        if (q.kinds.length && this._isGranted(q.grantee, q.kinds)) { this._end(q.id, 'Let through with what you have allowed for an hour.'); return null; }
+        if (trouble && !s.channels.includes('panel')) {
+          this._end(q.id, 'This is over.');
+          throw new PolicyError(`This needs the owner's approval${this._about(q)}, and they could not be asked. ${trouble}. Nothing was run.`);
+        }
+        // Whoever wanted it is not there to hear of it. The question stays, for
+        // when they come back.
+        if (isGone(call) || signal?.over) throw new PolicyError('The client has given up waiting. Nothing was run.');
+        if (Date.now() - began >= Math.max(LEAST_MS, s.waitSeconds * 1000 - before)) break;
+        if (Date.now() - touched > 20000) { this._touch(q.id); touched = Date.now(); }
+        await rest(200);
       }
-      // Whoever wanted it is not there to hear of it. The question stays, for
-      // when they come back.
-      if (isGone(call)) throw new PolicyError('The client has given up waiting. Nothing was run.');
-      if (Date.now() - began >= s.waitSeconds * 1000) break;
-      if (Date.now() - touched > 20000) { this._touch(q.id); touched = Date.now(); }
-      await rest(200);
+    } finally {
+      // Two at a time count once.
+      if (top) top.waited = Math.max(top.waited ?? 0, before + Date.now() - began);
     }
     this._touch(q.id);
     const ways = [
@@ -544,7 +634,7 @@ export class Approvals {
     const q = {
       id: randomBytes(6).toString('hex'), key: randomBytes(8).toString('hex'), whose: 'test', grantee: 'test', kinds: [], test: true,
       at: Date.now(), user: 'local', client: 'you', via: null, tool: null, machine: null, host: hostname(),
-      commands: [{ text: 'echo "this is only a test"', why: ['does nothing'], cwd: null, shell: null, env: null, input: null, into: null }],
+      commands: [{ text: 'echo "this is only a test"', why: ['does nothing'], times: 1, cwd: null, shell: null, env: null, input: null, into: null }],
     };
     writeWhole(this._path(q.id, 'json'), q);
     try {
@@ -569,7 +659,11 @@ export class Approvals {
     promise.catch(() => {}).finally(() => this.work.delete(promise));
   }
 
-  async settled() { while (this.work.size) await Promise.allSettled([...this.work]); }
+  /** Until that is all done, or `ms` have passed: for the way out. */
+  async settled(ms = 10000) {
+    const late = rest(ms).then(() => true);
+    while (this.work.size) if (await Promise.race([Promise.allSettled([...this.work]).then(() => false), late])) return;
+  }
 
   /** Once, also when the same thing is wanted twice at the same time. */
   _send(q, bot) {
@@ -579,7 +673,10 @@ export class Approvals {
 
   async _sendNow(q, bot) {
     // Asked already, and the message is still there.
-    if (!readJsonIfThere(this._path(q.id, 'sent'))) {
+    if (!readJsonIfThere(this._path(q.id, 'sent'))?.message) {
+      // Before it is there to be answered: whatever becomes of this process,
+      // somebody listens.
+      writeWhole(this._path(q.id, 'sent'), { chat: bot.chat });
       const { whole, parts } = compose(q, this.command);
       let last = null;
       for (const [i, part] of parts.entries()) {
@@ -606,7 +703,7 @@ export class Approvals {
   _close(id, outcome) {
     const file = this._path(id, 'sent');
     const sent = readJsonIfThere(file);
-    if (!sent) {
+    if (!sent?.message) {
       // It is on its way. Then this is for when it is there.
       if (this.sending.has(id)) this.outcomes.set(id, outcome);
       return;
@@ -614,12 +711,19 @@ export class Approvals {
     let bot = null;
     try { bot = this.settings()?.telegram; } catch { /* then it stays as it is */ }
     if (!bot || !resolveSecret(bot.token)) return;
-    try { unlinkSync(file); } catch { return; }
-    this._later(this._edit(bot, sent, outcome));
+    const closing = this._path(id, 'closing');
+    try {
+      renameSync(file, closing);
+      writeWhole(closing, { ...sent, outcome });
+    } catch { return; }
+    this._later(this._edit(bot, sent, outcome).then(() => rmSync(closing, { force: true })));
   }
 
   _edit(bot, { message, chat, text, entities }, outcome) {
-    return telegram(bot, 'editMessageText', { chat_id: chat, message_id: message, text: `${text}\n\n${outcome}`, entities, link_preview_options: { is_disabled: true } }).catch(() => {});
+    return telegram(bot, 'editMessageText', { chat_id: chat, message_id: message, text: `${text}\n\n${outcome}`, entities, link_preview_options: { is_disabled: true } }).catch((err) => {
+      // Deleted by the owner, or the bot is another one by now: that will not change.
+      if (err.status !== 400 && err.status !== 401 && err.status !== 403 && err.status !== 404) throw err;
+    });
   }
 
   /**
@@ -627,24 +731,40 @@ export class Approvals {
    * asked may be gone by the time there is an answer. Returns how to stop.
    */
   start() {
+    let tidied = 0;
     const timer = setInterval(() => {
       try {
-        if (!this._names().length) return;
+        const names = this._names();
+        if (!names.length) return;
         const since = lastBlock(this.home) ?? 0;
-        for (const name of this._names()) {
-          if (!name.endsWith('.sent')) continue;
-          const id = name.slice(0, -5);
+        const now = Date.now();
+        for (const name of names) {
+          const [id, end] = name.split('.');
+          if (end === 'closing') this._retryClosing(id);
+          if (end !== 'json' && end !== 'sent') continue;
           const q = this._read(id, { stopped: true });
-          if (!q) this._close(id, 'This is over.');
-          else if (q.at <= since) this._end(id, 'Everything was stopped.');
-          else if (q.answer) this._close(id, q.answer.outcome);
-          else if (q.until <= Date.now()) this._end(id, 'Nobody answered in time. Nothing was done.');
+          // One that is being sent has its own way of finding out.
+          if (!q) { if (end === 'sent' && !this.sending.has(id)) this._close(id, 'This is over.'); } else if (q.at <= since) this._end(id, 'Everything was stopped.');
+          else if (q.answer) { this._close(id, q.answer.outcome); if (q.answer.until <= now) this._forget(id); } else if (q.until <= now) this._end(id, 'Nobody answered in time. Nothing was done.');
         }
+        if (now - tidied > 60000) { tidied = now; this._tidy(); }
         this._listenIfNeeded();
       } catch (err) { this.log(`approvals: ${err.message}`); }
     }, LOOK_MS);
     timer.unref();
     return () => clearInterval(timer);
+  }
+
+  /** Whoever was closing it has ended before it had. */
+  _retryClosing(id) {
+    const file = this._path(id, 'closing');
+    try {
+      if (Date.now() - statSync(file).mtimeMs < CLOSING_MS) return;
+      const { outcome, ...sent } = readJson(file);
+      renameSync(file, this._path(id, 'sent'));
+      writeWhole(this._path(id, 'sent'), sent);
+      this._close(id, outcome ?? 'This is over.');
+    } catch { /* somebody else has it */ }
   }
 
   _isHeard() { return this.pending().some((q) => readJsonIfThere(this._path(q.id, 'sent'))); }
@@ -715,6 +835,9 @@ export class Approvals {
     // The buttons are in a private chat, but a message can be forwarded.
     if (cb.from?.id !== bot.chat) { await say('This is not for you.'); return; }
     const [what, id] = String(cb.data ?? '').split(' ');
+    // The one who sent it may not have lived to write down which message it is.
+    const sent = ID_RE.test(id) && readJsonIfThere(this._path(id, 'sent'));
+    if (sent && !sent.message && !this.sending.has(id) && cb.message?.message_id && this._read(id)) writeWhole(this._path(id, 'sent'), { message: cb.message.message_id, chat: bot.chat, text: cb.message.text ?? '', entities: cb.message.entities ?? [] });
     const done = ['yes', 'no', 'hour'].includes(what) && this.answer(id, { yes: what !== 'no', hour: what === 'hour', by: 'Telegram' });
     await say(done ? { yes: 'Allowed', no: 'Refused', hour: 'Allowed, for an hour' }[what] : 'Too late: this is over.');
     // One that nobody has closed, since whoever asked has crashed.

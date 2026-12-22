@@ -128,6 +128,7 @@ export class Server {
     this.toolGroups = this.local.toolGroups;
     this.toolTokens = this.local.toolTokens;
     this.toolBytes = this.local.toolBytes;
+    this.calls = new Map();
     this.initialized = false;
     this.clientInfo = null;
     this.protocolVersion = LATEST_PROTOCOL;
@@ -304,7 +305,7 @@ export class Server {
           return result(id, { prompts: [] });
 
         case 'tools/call':
-          return await this.callTool(id, params, principal, session.clientInfo, session.calls ??= new Map());
+          return await this.callTool(id, params, principal, session.clientInfo, session.calls);
 
         case 'notifications/cancelled': {
           // What runs is not ended by this. What waits for the owner is: nobody
@@ -452,7 +453,8 @@ export function serveStdio(server, { input = process.stdin, output = process.std
       log(`${why}: terminated ${jobs} job(s), closed ${watchers} watcher(s), killed ${browsers} browser(s)`);
     }
     // Not before they are gone: what ignores the first signal gets a second.
-    drain().then(() => process.exit(0));
+    // And what the owner has open on Telegram is closed.
+    Promise.all([drain(), server.approvals.settled(1500)]).then(() => process.exit(0));
   };
 
   input.on('end', () => shutdown('stdin closed'));

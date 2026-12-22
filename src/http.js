@@ -57,6 +57,9 @@ export const HTTP_DEFAULTS = {
   allowedOrigins: [],
 };
 
+/** Stands for a stream that is closed. */
+const NOBODY = { destroyed: true, once() {}, off() {} };
+
 class Session {
   constructor(id, user = null) {
     this.id = id;
@@ -72,6 +75,10 @@ class Session {
     // Open SSE streams: GET /mcp streams, plus the legacy GET /sse stream.
     this.streams = new Set();
     this.legacyStream = null;
+    // Calls in progress, by the number the client gave them, so that it can
+    // take them back. Not for clients without a session: those share one, and
+    // their numbers are the same.
+    this.calls = id === 'implicit' ? null : new Map();
   }
 
   touch() {
@@ -316,6 +323,7 @@ export function serveHttp(server, options = {}) {
     const replies = [];
     let current = null;
     const closed = () => { if (!res.writableFinished && current) current.gone = true; };
+    res?.setMaxListeners?.(0);
     res?.once('close', closed);
     for (const msg of messages) {
       const reply = await expectCall((call) => { current = call; if (res?.destroyed) call.gone = true; }, () => server.handle(msg, session, principal)).catch((err) => {
@@ -325,6 +333,7 @@ export function serveHttp(server, options = {}) {
       current = null;
       if (reply) replies.push(reply);
     }
+    res?.off('close', closed);
     return replies;
   }
 
@@ -462,7 +471,9 @@ export function serveHttp(server, options = {}) {
         const expectsReply = messages.some(isRequest);
 
         if (!expectsReply) {
-          // Nothing but notifications / responses: acknowledge and stop.
+          // Nothing but notifications / responses: acknowledge and stop. One of
+          // them may be that a call is not wanted any more.
+          for (const msg of messages) if (typeof msg?.method === 'string') server.handle(msg, session, principal).catch((err) => log(`handler crash: ${err.stack || err.message}`));
           res.writeHead(202, { ...cors, ...(isNew ? sessionHeader : {}) });
           res.end();
           return;
@@ -624,7 +635,8 @@ export function serveHttp(server, options = {}) {
         res.writeHead(202, { ...cors, 'Content-Type': 'text/plain' });
         res.end('Accepted');
 
-        dispatch(messages, session, principal)
+        // When its stream closes, there is no way back to this client.
+        dispatch(messages, session, principal, session.legacyStream ?? NOBODY)
           .then((replies) => {
             for (const reply of replies) {
               if (!session.send(reply)) {
@@ -677,7 +689,7 @@ export function serveHttp(server, options = {}) {
     for (const s of implicitSessions.values()) s.closeStreams();
     const { jobs, watchers } = server.stopEverything();
     if (jobs || watchers) log(`terminated ${jobs} job(s), closed ${watchers} watcher(s)`);
-    drain().then(() => {
+    Promise.all([drain(), server.approvals.settled(1500)]).then(() => {
       httpServer.close(() => process.exit(0));
       // Do not let a lingering keep-alive socket hold the process open.
       setTimeout(() => process.exit(0), 1000).unref();

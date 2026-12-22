@@ -530,7 +530,13 @@ class Recorder {
         state.why = err.code ?? err.message;
         delete state.blob;
         removeHard(away);
-        if (this.mustKeep) throw new CannotKeep(state.why, path);
+        if (this.mustKeep) {
+          // Then nothing is done about it, and so nothing has been.
+          this.entries.splice(this.entries.findLastIndex((e) => e.before === state), 1);
+          this.cost -= size.cost;
+          this._line({ dropped: path });
+          throw new CannotKeep(state.why, path);
+        }
         this.notes.push(`${visible(path)} (${state.why})`);
         return false;
       }
@@ -706,7 +712,11 @@ export class History {
     try {
       const [head, ...lines] = readFileSync(join(dir, 'log'), 'utf8').split('\n').filter(Boolean).flatMap((l) => { try { return [JSON.parse(l)]; } catch { return []; } });
       if (!head?.id) return null;
-      const entries = lines.filter((e) => e.path !== undefined || e.move);
+      const entries = [];
+      for (const e of lines) {
+        if (e.dropped !== undefined) entries.splice(entries.findLastIndex((x) => x.path === e.dropped), 1);
+        else if (e.path !== undefined || e.move) entries.push(e);
+      }
       // A copy that was being made when the end came is half a copy.
       const half = new Set(lines.filter((l) => l.copying !== undefined).map((l) => l.copying));
       for (const l of lines) half.delete(l.copied);

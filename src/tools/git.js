@@ -177,6 +177,22 @@ function restrictedGit(cfg, p) {
   throw new Error(`Not a git repository (within the granted folders): ${cwd}`);
 }
 
+/** Whether flags of the caller's make a change of an action that only looks. */
+function changesSomething(action, args) {
+  const given = (...flags) => args.some((a) => flags.some((f) => (/^-\w$/.test(f) ? /^-[a-zA-Z]+$/.test(a) && a.includes(f[1]) : a === f || a.startsWith(`${f}=`))));
+  if (args.some((a) => /^(-o|--output)/.test(a))) return true;
+  const isList = given('-l', '--list', '--contains', '--no-contains', '--merged', '--no-merged', '--points-at');
+  const names = args.some((a) => !a.startsWith('-'));
+  switch (action) {
+    case 'branches':
+      return given('-d', '-D', '-m', '-M', '-c', '-C', '-f', '-u', '-t', '--delete', '--move', '--copy', '--force', '--track', '--set-upstream-to', '--unset-upstream', '--edit-description', '--create-reflog') || (names && !isList);
+    case 'tags': return given('-d', '-a', '-s', '-u', '-f', '-m', '-F', '-e', '--delete', '--annotate', '--sign', '--force', '--message', '--file', '--local-user') || (names && !isList);
+    case 'remotes':
+    case 'config_get': return names || given('--unset', '--unset-all', '--add', '--replace-all', '--edit', '-e', '--remove-section', '--rename-section');
+    default: return false;
+  }
+}
+
 export function createHandlers({ cfg }) {
   async function git(p, args, { write = false, timeout } = {}) {
     const cwd = resolveSafePath(cfg, p.cwd ?? '.', { forWrite: write });
@@ -185,7 +201,7 @@ export function createHandlers({ cfg }) {
     if (write) await mayRun(cfg, command);
     // With flags of the caller's, looking can be something else: `branch -D`.
     else if (p.args?.length) {
-      if (cfg.readOnly && (/^(branches|tags|remotes|stash_list|config_get)$/.test(p.action) || p.args.some((a) => /^(-o|--output)/.test(a)))) throw new PolicyError('Server is in readOnly mode; these flags could change something.');
+      if (cfg.readOnly && changesSomething(p.action, p.args.map(String))) throw new PolicyError('Server is in readOnly mode; these flags could change something.');
       await askAbout(cfg, { text: command.command, argv: command.argv, cwd: p.cwd });
     }
 

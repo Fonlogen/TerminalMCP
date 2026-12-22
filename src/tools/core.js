@@ -340,7 +340,7 @@ export function createCoreHandlers({ cfg, jobs, vars = null, server = null }) {
   return {
     async shell_exec(a) {
       requireString(a, 'command');
-      await mayRun(cfg, { command: a.command, shell: a.shell, cwd: a.cwd, env: a.env, stdin: a.stdin });
+      await mayRun(cfg, { command: a.command, shell: a.shell, cwd: a.cwd, env: a.env, stdin: a.stdin, login: a.login });
       const run = await runCommand(cfg, {
         command: a.command,
         cwd: a.cwd,
@@ -387,7 +387,7 @@ export function createCoreHandlers({ cfg, jobs, vars = null, server = null }) {
 
     async shell_exec_async(a) {
       requireString(a, 'command');
-      await mayRun(cfg, { command: a.command, shell: a.shell, cwd: a.cwd, env: a.env });
+      await mayRun(cfg, { command: a.command, shell: a.shell, cwd: a.cwd, env: a.env, login: a.login });
       const job = jobs.start({
         command: a.command,
         cwd: a.cwd,

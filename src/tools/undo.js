@@ -60,6 +60,12 @@ export function createHandlers({ cfg, vars, server }) {
         return change;
       };
 
+      /** Our own files can be among them, wherever in the list. */
+      const mayTouch = async (ids) => {
+        const ours = ids.flatMap((id) => history.get(id)?.entries ?? []).flatMap((e) => e.move ?? [e.path]).filter((x) => server.approvals && isOwnFile(server.approvals.home, realPathOf(x)));
+        if (ours.length) await mayDo(`undo ${p.action} ${ids.join(', ')}: ${[...new Set(ours)].join(', ')}`, 'self', 'goes for the settings and keys of TerminalMCP');
+      };
+
       switch (p.action ?? 'list') {
         case 'list': {
           const all = history.list(mine);
@@ -72,6 +78,7 @@ export function createHandlers({ cfg, vars, server }) {
           const id = p.id ?? last();
           if (id === undefined) return none().replace('to undo', 'to show');
           const change = find(id);
+          await mayTouch([id]);
           const shown = await history.describe(change, { cwd: cfg.cwd, guard: (path) => resolveSafePath(cfg, path) });
           return `${line({ ...change, did: '', files: 0, paths: [] }).replace(/ +$/, '')}\n${truncateMiddle(vars.scrub(shown), p.max_bytes ?? cfg.maxOutputBytes).text}`;
         }
@@ -89,8 +96,7 @@ export function createHandlers({ cfg, vars, server }) {
           }
           if (!ids.length) return none();
           const list = new Map(history.list(mine).map((c) => [c.id, c]));
-          const ours = ids.flatMap((id) => list.get(id)?.paths ?? []).flatMap((x) => x.split(' -> ')).filter((x) => server.approvals && isOwnFile(server.approvals.home, realPathOf(x)));
-          if (ours.length) await mayDo(`undo ${ids.join(', ')}: ${ours.join(', ')}`, 'self', 'goes for the settings and keys of TerminalMCP');
+          await mayTouch(ids);
           let out;
           try {
             out = await history.revert(ids, {

@@ -22,12 +22,11 @@
 
 import { randomUUID } from 'node:crypto';
 import { LEVELS, assertAllowed, filterTools, levelsOn } from '../access.js';
-import { detailsOf } from '../approvals-telegram.js';
+import { asWritten, oneLine } from '../approvals.js';
 import { KINDS } from '../danger.js';
 import { sha256 } from '../auth/store.js';
 import { blockedMessage, lastBlock } from '../block.js';
 import { PolicyError } from '../policy.js';
-import { visible } from '../undo.js';
 import { STOPPED_MESSAGE, currentCall } from '../running.js';
 import { Server } from '../server.js';
 import { redact } from '../view.js';
@@ -42,8 +41,9 @@ const SILENCE_MS = 60 * 1000;
 const GRACE_MS = 30 * 1000;
 const JOIN_BODY = 16 * 1024;
 /** What a question may come to, how many of them one call may have, and how long one request waits. */
-const ASK_BODY = 4 * 1024 * 1024;
+const ASK_BODY = 1024 * 1024;
 const MAX_ASKS = 200;
+const ASKS_AT_ONCE = 8;
 const ASK_MS = 20000;
 /** On one machine at a time. The machine holds on to a hub that sends more for a bad one. */
 export const MAX_CALLS = 64;
@@ -139,15 +139,22 @@ export class Machines {
       link.pending.set(id, { resolve, reject, since: Date.now(), call, rules, tool, asks: new Map() });
       if (call) call.abort = () => this._cancel(link, id, new PolicyError(STOPPED_MESSAGE));
       if (this._send(link, { type: 'call', id, tool, args, who, ...(rules ? { rules } : {}) })) return;
-      link.pending.delete(id);
+      this._take(link, id);
       reject(new Error(`${name} does not keep up with what it is sent. The call did not run.`));
     });
   }
 
-  _cancel(link, id, why) {
+  /** Take a call off the list, and with it whatever its owner is still being asked because of it. */
+  _take(link, id) {
     const waiting = link.pending.get(id);
-    if (!waiting) return;
     link.pending.delete(id);
+    for (const ask of waiting?.asks.values() ?? []) ask.signal.over ??= 'ended';
+    return waiting;
+  }
+
+  _cancel(link, id, why) {
+    const waiting = this._take(link, id);
+    if (!waiting) return;
     waiting.arriving?.destroy();
     this._send(link, { type: 'cancel', id });
     waiting.reject(why);
@@ -180,8 +187,7 @@ export class Machines {
   }
 
   _failAll(link, why) {
-    for (const { reject } of link.pending.values()) reject(new Error(why));
-    link.pending.clear();
+    for (const id of [...link.pending.keys()]) this._take(link, id).reject(new Error(why));
   }
 
   /** Close a connection for good. `type` tells the machine why. */
@@ -386,7 +392,7 @@ export class Machines {
     // Stopped, or taken out of the hub, while this was on its way.
     this._machineOf(req);
     if (link.pending.get(id) !== waiting) throw new HttpProblem(404, 'Nobody is waiting for that.');
-    link.pending.delete(id);
+    this._take(link, id);
     if (body.lost) waiting.reject(new Error(`${name} lost its connection and never received this call. It did not run.`));
     else waiting.resolve({ out: contentOf(body.result), logged: typeof body.logged === 'string' ? clean(body.logged, 500) : null });
     this._json(res, 200, {});
@@ -403,22 +409,53 @@ export class Machines {
     const link = this.links.get(name);
     if (!link || link.hash !== hash || link.instance !== req.headers['x-terminalmcp-instance']) throw new HttpProblem(409, 'Not connected.');
     link.heard = Date.now();
-    const waiting = link.pending.get(req.headers['x-terminalmcp-call']);
+    const id = req.headers['x-terminalmcp-call'];
+    const waiting = link.pending.get(id);
     if (!waiting?.rules) throw new HttpProblem(404, 'Nobody is waiting for that.');
-    const body = await this._body(req, ASK_BODY, 60000);
+    // It counts before it is here, as an answer does.
+    const length = Number(req.headers['content-length'] ?? NaN);
+    const size = Number.isFinite(length) ? length : ASK_BODY;
+    if (size > ASK_BODY) throw new HttpProblem(413, 'Too large.');
+    if (waiting.asking >= ASKS_AT_ONCE || link.arriving + size > this.maxBodyBytes * 2) throw new HttpProblem(429, 'One at a time.');
+    waiting.asking = (waiting.asking ?? 0) + 1;
+    link.arriving += size;
+    let body;
+    try {
+      body = await this._body(req, ASK_BODY, 60000);
+    } finally {
+      link.arriving -= size;
+      waiting.asking--;
+    }
+    // It may be over by now.
+    this._machineOf(req);
+    if (link.pending.get(id) !== waiting) throw new HttpProblem(404, 'Nobody is waiting for that.');
+
     const n = String(body.n ?? '').slice(0, 64);
-    if (!waiting.asks.has(n)) {
+    let ask = waiting.asks.get(n);
+    if (!ask) {
       if (waiting.asks.size >= MAX_ASKS) throw new HttpProblem(429, 'Too many questions in one call.');
       const question = questionOf(body, waiting.tool);
       if (!question) throw new HttpProblem(400, 'That is not a question.');
-      // Whose call it is, is known here; what the machine says does not matter.
-      waiting.asks.set(n, this.approvals.decide(question, { call: waiting.call, machine: name }).then(() => ({ ok: true }), (err) => {
+      const signal = { over: null };
+      const no = (err) => {
         if (!(err instanceof PolicyError)) this.log(`${name}: ${err.stack || err.message}`);
-        return { no: err instanceof PolicyError ? err.message : 'The hub could not ask its owner.' };
-      }));
+        return { no: err instanceof PolicyError ? err.message : 'The hub could not ask its owner.', refused: err.refused === true };
+      };
+      ask = { signal, no };
+      // Whose call it is, is known here; what the machine says does not matter.
+      ask.answer = this.approvals.decide(question, { call: waiting.call, machine: name, signal }).then((yes) => { ask.yes = yes; return { ready: true }; }, no);
+      waiting.asks.set(n, ask);
     }
-    const answer = await Promise.race([waiting.asks.get(n), new Promise((r) => { setTimeout(r, ASK_MS, null).unref(); })]);
-    this._json(res, 200, answer ?? { waiting: true });
+    // On the machine somebody else had to agree and has not, or it was stopped.
+    if (body.over) { ask.signal.over ??= body.over === 'refused' ? 'refused' : 'left'; this._json(res, 200, {}); return; }
+    const answer = await Promise.race([ask.answer, new Promise((r) => { setTimeout(r, ASK_MS, null).unref(); })]);
+    if (!answer?.ready || !body.take) { this._json(res, 200, answer ?? { waiting: true }); return; }
+    // Now it is used. Asked twice, because the line dropped, it is once.
+    if (link.pending.get(id) !== waiting) throw new HttpProblem(404, 'Nobody is waiting for that.');
+    if (!ask.taken) {
+      try { ask.yes?.take(); ask.taken = { ok: true }; } catch (err) { ask.taken = ask.no(err); }
+    }
+    this._json(res, 200, ask.taken);
   }
 
   _body(req, max, ms) {
@@ -455,15 +492,21 @@ export class Machines {
 /** A question as a machine has put it, reduced to what one consists of. */
 function questionOf(body, tool) {
   if (!Array.isArray(body.commands) || !body.commands.length || body.commands.length > 1000 || !Array.isArray(body.ids) || body.ids.length !== body.commands.length) return null;
-  const lines = (v) => (typeof v === 'string' && v ? v.split('\n').map(visible).join('\n') : null);
+  const text = (v, how) => (typeof v === 'string' && v ? how(v) : null);
   const kinds = Object.keys(KINDS).filter((k) => Array.isArray(body.kinds) && body.kinds.includes(k));
   const commands = body.commands.map((c) => ({
-    text: lines(c?.text) ?? '',
+    text: text(c?.text, asWritten) ?? '',
     why: (Array.isArray(c?.why) ? c.why : []).slice(0, 20).map((w) => clean(w, 200)),
-    ...Object.fromEntries(['cwd', 'shell', 'env', 'input', 'inputIs', 'into'].map((k) => [k, lines(c?.[k])]).filter(([k, v]) => v !== null || k !== 'inputIs')),
+    times: Number.isInteger(c?.times) && c.times > 0 ? c.times : 1,
+    cwd: text(c?.cwd, oneLine),
+    shell: text(c?.shell, oneLine),
+    env: text(c?.env, asWritten),
+    input: text(c?.input, asWritten),
+    ...(c?.inputIs === 'With' ? { inputIs: 'With' } : {}),
+    into: text(c?.into, oneLine),
   }));
-  if (!commands.every((c) => detailsOf(c).length)) return null;
-  return { ids: body.ids.map((x) => clean(x, 64)), kinds, own: body.own === true || !kinds.length, commands, tool };
+  if (!commands.every((c) => c.why.length)) return null;
+  return { ids: body.ids.map((x) => clean(x, 100)), kinds, own: body.own === true || !kinds.length, commands, tool };
 }
 
 /** What a machine sent back, reduced to what a tool may return. */

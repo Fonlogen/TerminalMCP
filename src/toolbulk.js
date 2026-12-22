@@ -159,7 +159,7 @@ export async function runToolBulk(cfg, params, { call, known, store = null }) {
     if (delegated) args = { ...args, assign: spec.assign };
 
     const retry = spec.retry || {};
-    const maxAttempts = Math.max(1, num(retry.count, 0) + 1);
+    const maxAttempts = Math.max(1, Math.floor(num(retry.count, 0)) + 1);
     let attempt = 0;
     let text = '';
     let stepImages = [];

@@ -239,7 +239,7 @@ function drawAsking() {
       h('li', {},
         h('p', { class: 'title' }, q.test ? 'A test: whatever you press, nothing happens' : `${nameOf(q)} wants to do this${q.machine ? ` on ${q.machine}` : ''}`),
         q.commands.map((c) => h('div', { class: 'command' },
-          h('p', { class: 'small' }, h('strong', {}, c.why.join('; ')),
+          h('p', { class: 'small' }, h('strong', {}, c.why.join('; ')), c.times > 1 && `, up to ${c.times} times`,
             c.into && h('span', { class: 'soft' }, ', typed into ', h('code', {}, c.into)),
             c.cwd && h('span', { class: 'soft' }, ', in ', h('code', {}, c.cwd)),
             c.shell && h('span', { class: 'soft' }, ', with the shell ', h('code', {}, c.shell))),

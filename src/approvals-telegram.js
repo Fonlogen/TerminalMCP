@@ -89,16 +89,15 @@ const PARTS = 6;
 /** Who wants it, as words. */
 export const askerOf = (q) => `${q.client}${q.user && q.user !== 'local' ? ` (${q.user.replace(/^hub:/, '')})` : ''}`;
 
-/** What there is to say about one command besides itself. */
+/** What there is to say about one command besides itself, as [words of ours, a value or null]. */
 export const detailsOf = (c) => [
-  c.why.join('; '), c.into && `typed into ${c.into}`, c.cwd && `in ${c.cwd}`, c.shell && `with the shell ${c.shell}`,
+  [c.why.join('; '), null], c.times > 1 && [`up to ${c.times} times`, null], c.into && ['typed into', c.into], c.cwd && ['in', c.cwd], c.shell && ['with the shell', c.shell],
 ].filter(Boolean);
 
-/** Everything about a question, as [{ text, code }]: code is the client's, the rest is ours. */
+/** Everything about a question, as [{ text, as }]: "pre" and "code" are the client's, the rest is ours. */
 function wordsFor(q) {
   const out = [];
-  const say = (text) => out.push({ text, code: false });
-  const show = (text) => { if (text) out.push({ text, code: true }); };
+  const say = (text, as = null) => { if (text) out.push({ text, as }); };
   if (q.test) say('A test. Whatever you press, nothing happens.');
   else {
     say(`${askerOf(q)} wants to do this on ${q.machine ?? q.host}.`);
@@ -106,10 +105,12 @@ function wordsFor(q) {
     say(`\nIt ${[...new Set(q.commands.flatMap((c) => c.why))].join('; ')}.`);
   }
   q.commands.forEach((c, i) => {
-    say(`\n\n${q.commands.length > 1 ? `${i + 1}. ` : ''}${detailsOf(c).join(', ')}:\n`);
-    show(c.text);
-    if (c.env) { say('\nwith these variables:\n'); show(c.env); }
-    if (c.input) { say(`\n${c.inputIs ?? 'It reads'}:\n`); show(c.input); }
+    say(`\n\n${q.commands.length > 1 ? `${i + 1}. ` : ''}`);
+    detailsOf(c).forEach(([ours, value], k) => { say(`${k ? ', ' : ''}${ours}${value ? ' ' : ''}`); say(value, 'code'); });
+    say(':\n');
+    say(c.text, 'pre');
+    if (c.env) { say('\nwith these variables:\n'); say(c.env, 'pre'); }
+    if (c.input) { say(`\n${c.inputIs ?? 'It reads'}:\n`); say(c.input, 'pre'); }
   });
   return out;
 }
@@ -134,13 +135,13 @@ export function compose(q, command = 'terminalmcp') {
   // the places of the rest would shift.
   const next = () => { part = { text: parts.length ? '(continued)\n' : '', entities: [] }; parts.push(part); };
   next();
-  for (const { text, code } of words) {
+  for (const { text, as } of words) {
     let rest = text;
     while (rest) {
       if (part.text.length >= PART) next();
       const piece = rest.slice(0, cutAt(rest, PART - part.text.length));
       if (!piece) { next(); continue; }
-      if (code) part.entities.push({ type: 'pre', offset: part.text.length, length: piece.length });
+      if (as) part.entities.push({ type: as, offset: part.text.length, length: piece.length });
       part.text += piece;
       rest = rest.slice(piece.length);
     }

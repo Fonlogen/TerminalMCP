@@ -13,7 +13,7 @@ import { dirname, join } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { loadConfig } from '../src/config.js';
-import { History, UndoConflict, didMove, discard, isCaseChange, makeDir, save, willCreateTree, willWrite } from '../src/undo.js';
+import { CannotKeep, History, UndoConflict, didMove, discard, isCaseChange, makeDir, save, willCreateTree, willWrite } from '../src/undo.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const ENTRY = join(ROOT, 'bin', 'terminalmcp.js');
@@ -519,6 +519,18 @@ async function rules(dir) {
   check('what is too big is changed all the same, and that is said', read('big') === 'small now' && /more than is kept/.test(big.lost[0]), big.lost.join());
   e = await small.revert([big.id], { meta: {} }).catch((x) => x);
   check('...and does not pretend to be undone', e instanceof UndoConflict && /no copy was kept/.test(e.message));
+  // A delete that must keep a copy, and cannot: then nothing has happened, and nothing is in the list.
+  const listed = small.list().length;
+  const { rename, copyFile } = fsPromises;
+  fsPromises.rename = async () => { throw Object.assign(new Error('x'), { code: 'EXDEV' }); };
+  fsPromises.copyFile = async () => { throw Object.assign(new Error('full'), { code: 'ENOSPC' }); };
+  syncBuiltinESMExports();
+  writeFileSync(at('stays'), 's');
+  e = await small.record({ user: 'u', owner: 'u', tool: 't' }, () => discard(at('stays'), { mustKeep: true })).catch((x) => x);
+  Object.assign(fsPromises, { rename, copyFile });
+  syncBuiltinESMExports();
+  check('a delete that was not done is not a change', e instanceof CannotKeep && read('stays') === 's' && small.list().length === listed, `${e} ${small.list().length} ${listed}`);
+
   writeFileSync(at('place'), 'p');
   let gonePlace = null;
   await small.record({ user: 'u', owner: 'u', tool: 't' }, () => discard(at('place')), { told: (i) => { gonePlace = i; } });

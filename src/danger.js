@@ -217,9 +217,10 @@ export function takeApart(source, { windows = false } = {}) {
 // --------------------------------------------------------------------- looking
 
 const set = (s) => new Set(s.split(/\s+/));
-const SHELLS = set('sh bash zsh dash ksh ash fish');
+const SHELLS = set('sh bash zsh dash ksh ash fish csh tcsh mksh pdksh yash rbash rzsh osh nu xonsh elvish ion');
 const POWERSHELLS = set('powershell pwsh');
 const INTERPRETERS = { python: '-c', python2: '-c', python3: '-c', py: '-c', node: '-e --eval -p --print', nodejs: '-e --eval', bun: '-e --eval', deno: 'eval', perl: '-e -E', ruby: '-e', php: '-r', osascript: '-e', lua: '-e' };
+const isInterpreter = (name) => Object.hasOwn(INTERPRETERS, name) || /^python\d/.test(name);
 const DOWNLOADERS = set('curl wget fetch aria2c http https iwr irm invoke-webrequest invoke-restmethod');
 /** Variables that hold a program by custom: "$PYTHON" x.py. */
 const USUAL = /^\$\{?(PYTHON|NODE|NPM|CC|CXX|MAKE|GO|JAVA|RUBY|PIP|PHP|EDITOR|PAGER|BROWSER)\d?(:-[\w/.-]+)?\}?$/;
@@ -232,7 +233,7 @@ const WRAPPERS = {
 };
 const ADMIN = set('sudo doas pkexec gsudo su runas');
 
-const nameOf = (word) => word.text.replace(/\\/g, '/').split('/').pop().toLowerCase().replace(/\.(exe|cmd|bat|com|ps1)$/, '');
+const nameOf = (word) => word.text.replace(/\\/g, '/').split('/').pop().toLowerCase().replace(/\.(exe|cmd|bat|com|ps1)$/, '').replace(/^([a-z]+)-\d[\d.]*$/, '$1');
 const has = (args, ...flags) => args.some((a) => flags.includes(a.text));
 /** Whether a one-letter option is there, alone or among others: -r, -fr. */
 const short = (args, letters) => args.some((a) => /^-[a-zA-Z]+$/.test(a.text) && [...letters].some((l) => a.text.slice(1).includes(l)));
@@ -450,18 +451,31 @@ const wordOf = (text) => ({ text: String(text), hidden: false, subs: [], quoted:
  * `command` is a line for a shell, or a list: a program and its arguments,
  * which no shell gets to see. `shell` is the one the line goes to, as
  * [program, ...flags]; `stdin` is what is typed into it, `typed` says that the
- * line itself is, into who knows what. `home` is where our own files are.
+ * line itself is, into who knows what. `isOwn` says of a path whether it leads
+ * to one of our own files.
  */
-export function dangersOf(command, { shell = null, stdin = null, typed = false, home = null, windows = process.platform === 'win32' } = {}) {
+export function dangersOf(command, { shell = null, stdin = null, typed = false, isOwn = () => false, windows = process.platform === 'win32' } = {}) {
   const out = new Map();
   const found = (kind, why) => { if (!out.has(kind)) out.set(kind, why); };
   // What was downloaded in this very line, to see it being run.
-  const ctx = { found, windows, depth: 0, home, fetched: new Set() };
+  const ctx = { found, windows, depth: 0, isOwn, fetched: new Set(), place: { isHome: false } };
   const input = stdin === null || stdin === undefined ? null : String(stdin);
   const length = (Array.isArray(command) ? command.join(' ') : String(command)).length + (input?.length ?? 0);
   if (length > MAX_LENGTH) found('remote', 'is too long to be looked through');
   else if (Array.isArray(command)) lookAt([{ words: command.map(wordOf), from: null, input }], ctx);
-  else if (shell) lookAt([{ words: [...shell, command].map(wordOf), from: null, input }], ctx);
+  else if (shell) {
+    const name = nameOf(wordOf(shell[0]));
+    // The line itself is taken apart below, so as a word it says nothing.
+    lookAt([{ words: [...shell.map(wordOf), { ...wordOf(command), isLine: !isInterpreter(name) }], from: null, input }], ctx);
+    // And as what it is, for a shell that nobody has heard of, or one that gets
+    // it as a file. Twice the same finding is one.
+    if (isInterpreter(name)) inCode(String(command), found, (text) => lookAt(takeApart(text, { windows: false }), { ...ctx, depth: 1 }));
+    else {
+      const commands = takeApart(String(command), { windows: name === 'cmd' || POWERSHELLS.has(name) });
+      if (input !== null) for (const c of commands) if (!c.from) c.input ??= input;
+      lookAt(commands, ctx);
+    }
+  }
   else {
     const commands = takeApart(String(command), { windows });
     // The first one to read gets it, and which that is does not show.
@@ -473,7 +487,7 @@ export function dangersOf(command, { shell = null, stdin = null, typed = false, 
 }
 
 function lookAt(commands, ctx) {
-  const { found, windows, depth, home } = ctx;
+  const { found, windows, depth, isOwn, place } = ctx;
   if (depth > MAX_DEPTH) { found('remote', 'is nested too deep to be looked through'); return; }
   // Another shell has other rules, and what is typed into the outer one goes there.
   const deeper = (text, { win = windows, input = null } = {}) => {
@@ -491,16 +505,19 @@ function lookAt(commands, ctx) {
     let given = input;
     let reads = from;
     const into = [];
+    const files = [];
     for (let k = 0; k < words.length; k++) {
       if (!words[k].op) { args.push(words[k]); continue; }
       const target = words[++k];
+      if (target && words[k - 1].text !== '<<<') files.push(target);
       if (words[k - 1].text === '<<<' && target) given = (given ?? '') + target.text;
       // `bash < <(curl …)` is `curl … | bash`.
       else if (words[k - 1].text === '<' && target?.fromCommand) reads = takeApart(target.subs[0], { windows }).at(-1) ?? null;
       else if (target && /^>/.test(words[k - 1].text)) into.push(target.text);
       if (target && /^>/.test(words[k - 1].text) && /^\/dev\/(sd|hd|nvme|vd|xvd|disk|mmcblk|mapper)/.test(target.text)) found('system', 'writes straight to a disk');
     }
-    aboutUs(args, found, home);
+    // What is only printed is not gone for; where it is printed to is.
+    aboutUs([...(args.length && /^(echo|printf|write-output|write-host)$/.test(nameOf(args[0])) ? args.slice(0, 1) : args), ...files], found, isOwn, place);
     // Inside a substitution, the names are the same.
     const simple = (list) => {
       const { name: wrapper, rest } = unwrap(list, found);
@@ -522,7 +539,7 @@ function one(rest, { found, from, given, deeper, simple, fetched }) {
   args.name = name;
 
   const isFetched = (w) => Boolean(w) && fetched.has(posix.normalize(w.text));
-  if (isFetched(first) || ((SHELLS.has(name) || Object.hasOwn(INTERPRETERS, name) || name === 'source' || name === '.') && isFetched(args.find((a) => !a.text.startsWith('-'))))) {
+  if (isFetched(first) || ((SHELLS.has(name) || isInterpreter(name) || name === 'source' || name === '.') && isFetched(args.find((a) => !a.text.startsWith('-'))))) {
     found('remote', 'runs what it has just downloaded');
     return;
   }
@@ -560,7 +577,13 @@ function one(rest, { found, from, given, deeper, simple, fetched }) {
     return;
   }
 
-  if (Object.hasOwn(INTERPRETERS, name) || /^python\d/.test(name)) {
+  if (name === 'nix-shell' || name === 'nix') {
+    const k = args.findIndex((a) => /^(--run|--command|-c)$/.test(a.text));
+    if (k !== -1) deeper(args.slice(k + 1).map((a) => a.text).join(' '));
+    return;
+  }
+
+  if (isInterpreter(name)) {
     const flags = (INTERPRETERS[name] ?? '-c').split(' ');
     const k = args.findIndex((a) => flags.includes(a.text));
     const code = k !== -1 ? args[k + 1]?.text : !args.some((a) => !a.text.startsWith('-')) ? given : null;
@@ -633,12 +656,28 @@ function inCode(code, found, deeper) {
   for (const [re, why] of SQL.slice(0, 3)) if (re.test(code)) found('data', why);
 }
 
+// What is in our folder. A name like that behind ".terminalmcp" is ours wherever
+// the line has got to by then; the folder of that name in a project has others.
+const OURS = '(?:auth|auth-state|approvals|joined|service|config|run|undo|hub|blocked|last-block)';
+const AT_HOME = /^(~|\$\{?HOME\}?|%USERPROFILE%|\$env:USERPROFILE|\$\{?USERPROFILE\}?)?$/i;
+const PATH_IN = /(?:[a-zA-Z]:)?[^\s:;,=<>|&()"'`]*/g;
+
 /** Whether it goes for the settings, the keys or the approvals of this program. */
-function aboutUs(words, found, home) {
+function aboutUs(words, found, isOwn, place) {
   const why = 'goes for the settings and keys of TerminalMCP';
+  const names = (text) => {
+    const at = text.replace(/\\/g, '/');
+    if (/^TERMINALMCP_HOME=/.test(text)) return true;
+    // In the home folder, by whatever name that goes.
+    const m = /(^|[^\w.-])(~|\$\{?HOME\}?|%USERPROFILE%|\$env:USERPROFILE|\$\{?USERPROFILE\}?)\/\.terminalmcp(\/(?!(?:shots|downloads)(?:\/|$))|$|[\s"':;,)])/i;
+    if (m.test(at) || new RegExp(`(^|[/\\s"'=:])\\.terminalmcp/${OURS}(?:[./\\s"']|$)`, 'i').test(at)) return true;
+    if (place.isHome && /^(\.\/)?\.terminalmcp(\/(?!(shots|downloads)(\/|$))|$)/i.test(at)) return true;
+    // Or by where it is: every path that can be made out in it.
+    return (text.match(PATH_IN) ?? []).some((p) => p.length > 1 && p.length < 4096 && /[\\/.]/.test(p) && isOwn(p));
+  };
   for (const [k, w] of words.entries()) {
-    // The one in a project is where screenshots and downloads go.
-    if (/(^|[\\/~=:"'])\.terminalmcp(?![\\/](?:shots|downloads))([\\/]|$)/i.test(w.text) || (home && w.text.includes(home)) || /^TERMINALMCP_HOME=/.test(w.text)) { found('self', why); return; }
+    if (!w.isLine && names(w.text)) { found('self', why); return; }
     if (/^terminalmcp$/.test(nameOf(w).replace(/\.js$/, '')) && words.slice(k + 1).some((a) => /^(setup|key|panel|unblock|service|hub|join|leave|agent|approvals)$/.test(a.text) || a.text === 'clear')) { found('self', why); return; }
   }
+  if (words[0] && /^(cd|pushd|set-location)$/.test(nameOf(words[0]))) place.isHome = AT_HOME.test(words[1]?.text ?? '');
 }

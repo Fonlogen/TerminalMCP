@@ -20,6 +20,23 @@ import { LEVELS, assertAllowed, expandLevels, filterTools, restrictConfig } from
 // What they start is looked at where they start it.
 const RUNS_COMMANDS = new Set(['shell_exec', 'shell_exec_async', 'shell_bulk', 'shell_job', 'tool_bulk']);
 
+/**
+ * Ask everybody who has a say at the same time. Only when all have agreed is
+ * any yes used up, so that one of them does not have to give it twice because
+ * another was late.
+ */
+async function allAgree(askers, things, options) {
+  const signal = { over: null };
+  const answers = await Promise.allSettled(askers.map((a) => a.ask(things, { ...options, signal }).catch((err) => {
+    if (signal.over) throw null;
+    signal.over = err.refused ? 'refused' : 'left';
+    throw err;
+  })));
+  const no = answers.find((a) => a.status === 'rejected' && a.reason);
+  if (no) throw no.reason;
+  for (const a of answers) await a.value?.take();
+}
+
 export class ToolView {
   /**
    * `workspace` is what belongs to the account: { owner, jobs, vars, corner() }.
@@ -138,7 +155,7 @@ export class ToolView {
       home: this.approvals?.home,
       isOn,
       letIn: () => { mayTouchOwn = true; },
-      check: async (things) => { for (const a of askers) await a.check(things, { call: currentCall() ?? call, scrub: (t) => this.vars.scrub(t) }); },
+      check: (things, { ahead = false } = {}) => allAgree(askers, things, { call: currentCall() ?? call, scrub: (t) => this.vars.scrub(t), ahead }),
       keepsOut: (path) => !mayTouchOwn && this.approvals !== null && isOn() && isOwnFile(this.approvals.home, realPathOf(path)),
     };
     // Those with fewer permissions cannot get there, nor run anything.
@@ -149,7 +166,7 @@ export class ToolView {
     if (call.parent || !Array.isArray(args?.steps)) return;
     const later = (v) => (v && typeof v === 'object' ? Object.values(v).some(later) : typeof v === 'string' && v.includes('${'));
     const things = commandsIn(name, args, this.cfg).filter((c) => ![c.text, c.cwd, c.stdin, c.env].some(later));
-    if (things.length) await call.gate.check(things);
+    if (things.length) await call.gate.check(things, { ahead: true });
   }
 
   /** The handler, with everything it does to files kept as one change. */

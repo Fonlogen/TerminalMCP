@@ -7,6 +7,7 @@ import { dirname, join, extname } from 'node:path';
 import { resolveSafePath } from './guards.js';
 import { truncateMiddle } from './format.js';
 import { patienceOf, tester, within } from './regex.js';
+import { gateOf } from './running.js';
 import { makeDir, save } from './undo.js';
 
 const BINARY_EXT = new Set([
@@ -476,7 +477,7 @@ export async function fsList(cfg, p) {
       if (ent.isDirectory()) {
         if (skipDirs.has(ent.name)) { rows.push({ name: `${rel}/`, dir: true, size: 0, mtime: 0, note: 'skipped' }); continue; }
         if (!matches || matches(rel)) rows.push({ name: `${rel}/`, dir: true, size: 0, mtime: 0 });
-        if (level < depth) await walk(full, level + 1, `${rel}/`);
+        if (level < depth && !gateOf()?.keepsOut(full)) await walk(full, level + 1, `${rel}/`);
       } else {
         if (matches && !matches(rel)) continue;
         let size = 0;

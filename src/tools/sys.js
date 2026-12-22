@@ -3,6 +3,7 @@
 import os from 'node:os';
 import process from 'node:process';
 import { runArgv } from '../exec.js';
+import { mayDo } from '../approve.js';
 import { assertCommandAllowed } from '../guards.js';
 import { truncateMiddle } from '../format.js';
 
@@ -318,8 +319,8 @@ export function createHandlers({ cfg }) {
       const cap = p.max_bytes ?? cfg.maxOutputBytes;
 
       if (action === 'kill') {
-        // Below 1 it is not a process: 0 and negative ones are groups, -1 is everything.
-        if (p.pid !== undefined && p.pid !== null && !(Number.isInteger(Number(p.pid)) && Number(p.pid) > 0)) throw new Error(`${JSON.stringify(p.pid)} is not the number of a process.`);
+        // Below 0 it is not a process: that is a group of them, and -1 is everything.
+        if (Number(p.pid) < 0) await mayDo(`kill ${p.pid}`, 'system', Number(p.pid) === -1 ? 'ends every program there is' : 'ends a whole group of programs');
         assertCommandAllowed(cfg, `kill ${p.pid ?? p.name ?? ''}`);
         const signal = p.signal || 'SIGTERM';
 

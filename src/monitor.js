@@ -6,7 +6,7 @@
 // handlers do not have to know about any of this.
 
 import { PolicyError } from './policy.js';
-import { currentCall, haltReason, isPartOf, killRuns, withCall } from './running.js';
+import { announce, currentCall, haltReason, isPartOf, killRuns, withCall } from './running.js';
 
 const KEEP_EVENTS = 500;
 const KEEP_CLIENTS = 200;
@@ -51,7 +51,7 @@ export function summarise(args) {
  */
 function exitOf(tool, out) {
   if (tool !== 'shell_exec') return {};
-  const m = /^exit=(-?\d+|killed)\b/.exec(typeof out === 'string' ? out : out?.text ?? '');
+  const m = /^exit=(-?\d+|killed)\b/.exec(typeof out === 'string' ? out : out?.text ?? out?.content?.[0]?.text ?? '');
   return m && m[1] !== '0' ? { exit: m[1] } : {};
 }
 
@@ -105,6 +105,7 @@ export class Monitor {
     const client = this.seen(caller);
     if (!parent) client.calls++;
     this.calls.set(call.id, call);
+    if (!parent) announce(call);
     this._tell({ type: 'begin', call: shown });
 
     const finish = (fields) => {
@@ -149,6 +150,8 @@ export class Monitor {
     const call = this.calls.get(id);
     if (!call) return false;
     call.stopped = true;
+    // Something that is waiting for another machine rather than for a process.
+    for (const c of this.calls.values()) if (isPartOf(c, id)) c.abort?.();
     killRuns((c) => isPartOf(c, id));
     return true;
   }

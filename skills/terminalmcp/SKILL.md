@@ -13,6 +13,15 @@ Not every group is always enabled. Call `shell_info` once if you need to know
 what you have; it reports the active profile. Anything not exposed as a tool is
 still reachable through `shell_exec`.
 
+## When there is a `machines` tool
+
+Then this is a hub: several computers behind one server. Call `machines` first,
+and pass the name as `machine` on every call from then on. Files, variables,
+jobs and the working folder belong to one machine; to move something between two,
+read it on the one and write it on the other. A `tool_bulk` or `shell_bulk` runs
+on one machine as a whole. If an answer says that nobody knows whether a call
+finished, check before repeating it.
+
 ## The one rule
 
 **Never send commands one at a time when you already know the sequence.**

@@ -82,7 +82,7 @@ export function loginPage(res, { request, client, redirectUri, providers, machin
     `<dl>${clientRows(client, redirectUri)}</dl>${buttons}`);
 }
 
-export function consentPage(res, { request, client, redirectUri, login, providerLabel, machine, offered, preset, folders, until }) {
+export function consentPage(res, { request, client, redirectUri, login, providerLabel, machine, offered, preset, folders, machines = null, until }) {
   const boxes = LEVELS.filter((l) => offered.includes(l))
     .map((l) => {
       const label = LEVEL_LABELS[l][0].toUpperCase() + LEVEL_LABELS[l].slice(1);
@@ -93,14 +93,19 @@ export function consentPage(res, { request, client, redirectUri, login, provider
     })
     .join('');
   const names = folders.map((f) => `<code>${e(f)}</code>`).join(', ');
-  const where = offered.includes('shell')
+  // On a hub the folders are up to each machine; which machines is the question.
+  const which = machines === null
+    ? ''
+    : `<fieldset><legend>On</legend>${machines.map((m) => `<label><input type="checkbox" name="machine" value="${e(m)}" checked><span>${e(m)}</span></label>`).join('')}` +
+      `<p>${machines.length ? 'With all of them ticked, machines you add later are included.' : 'No machine has joined yet. Those that do are included.'}</p></fieldset>`;
+  const where = machines !== null ? '' : offered.includes('shell')
     ? `<p>Without \u201cRun any command\u201d, ${folders.length ? `the granted folders are: ${names}` : 'it sees no files: no folder is set for that (terminalmcp setup)'}.</p>`
     : `<p>Granted folders: ${names || 'none'}.</p>`;
   sendPage(res, 200, 'Allow access',
     `<h1>Allow access to ${e(machine)}?</h1>` +
     `<dl>${clientRows(client, redirectUri)}<dt>Signed in as</dt><dd>${e(login)} on ${e(providerLabel)}</dd><dt>Lasts</dt><dd>${e(until)}</dd></dl>` +
     `<form method="post" action="/oauth/consent"><input type="hidden" name="request" value="${e(request)}">` +
-    `<fieldset><legend>It will be able to</legend>${boxes}</fieldset>${where}` +
+    `<fieldset><legend>It will be able to</legend>${boxes}</fieldset>${which}${where}` +
     `<div class="row"><button name="decision" value="deny">Cancel</button><button class="main" name="decision" value="allow">Allow</button></div></form>`);
 }
 

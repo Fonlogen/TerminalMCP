@@ -23,7 +23,7 @@
 
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { hostname } from 'node:os';
-import { LEVELS, expandLevels, grantableFolders, intersectLevels, normaliseLevels } from '../access.js';
+import { LEVELS, expandLevels, grantableFolders, intersectLevels, intersectMachines, mayUse, normaliseLevels, normaliseMachines } from '../access.js';
 import { ClientDirectory, ClientError, redirectMatches, registerClient } from './clients.js';
 import { consentPage, loginPage, messagePage } from './pages.js';
 import { Provider } from './providers.js';
@@ -170,6 +170,7 @@ export class Authenticator {
         user: person.name,
         levels: intersectLevels(token.levels, person.levels),
         folders: this._foldersOf(person),
+        machines: intersectMachines(token.machines, person.machines),
         client: token.name,
         via: 'key',
         id: token.id,
@@ -187,6 +188,7 @@ export class Authenticator {
       user: who.user,
       levels: intersectLevels(grant.levels, who.levels),
       folders: who.folders,
+      machines: intersectMachines(grant.machines, who.machines),
       client: grant.clientName,
       via: grant.identity.provider,
       id: grant.id,
@@ -197,6 +199,12 @@ export class Authenticator {
   _whoIs(settings, identity) {
     const who = whoIs(settings, identity);
     return who?.person ? { ...who, folders: this._foldersOf(who.person) } : who;
+  }
+
+  /** On a hub, the names of the machines somebody may use. Null elsewhere. */
+  _machinesFor(who) {
+    if (!this.store.hub) return null;
+    return this.store.state().machines.map((m) => m.name).filter((n) => mayUse(who.machines, n));
   }
 
   /**
@@ -244,6 +252,10 @@ export class Authenticator {
     }
     if (problem === 'invalid') parts.push('error="invalid_token"', 'error_description="Unknown, expired or revoked"');
     return `Bearer ${parts.join(', ')}`;
+  }
+
+  _place() {
+    return this.store.hub ? `the hub on ${hostname()}` : hostname();
   }
 
   // ----------------------------------------------------------------- routes
@@ -304,7 +316,7 @@ export class Authenticator {
         authorization_servers: [base],
         scopes_supported: LEVELS,
         bearer_methods_supported: ['header'],
-        resource_name: `TerminalMCP on ${hostname()}`,
+        resource_name: this.store.hub ? 'TerminalMCP hub' : `TerminalMCP on ${hostname()}`,
       }, open);
       return true;
     }
@@ -390,7 +402,7 @@ export class Authenticator {
     });
 
     this._bind(res, id);
-    loginPage(res, { request: id, client, redirectUri, providers, machine: hostname() });
+    loginPage(res, { request: id, client, redirectUri, providers, machine: this._place() });
   }
 
   _ownResource(resource, base) {
@@ -503,10 +515,11 @@ export class Authenticator {
       redirectUri: request.redirectUri,
       login: request.identity.login,
       providerLabel: request.providerLabel ?? providers[0].label,
-      machine: hostname(),
+      machine: this._place(),
       offered,
       preset: request.wanted.length ? intersectLevels(offered, request.wanted) : offered.filter((l) => l === 'read'),
       folders: grantableFolders(who.folders, this.privatePaths),
+      machines: this._machinesFor(who),
       until: days ? `${days} day${days === 1 ? '' : 's'}, or until revoked` : 'Until revoked',
     });
   }
@@ -517,6 +530,13 @@ export class Authenticator {
     const request = this._pending(req, id);
     const who = request.identity && this._whoIs(this.store.settings(), request.identity);
     if (!who) throw new OAuthError('invalid_request', 'Sign in first.');
+    const mine = this._machinesFor(who);
+    const ticked = (mine ?? []).filter((n) => form.getAll('machine').includes(n));
+    if (mine?.length && !ticked.length && single(form, 'decision') === 'allow') {
+      throw new OAuthError('invalid_request', 'Choose at least one machine: go back and tick it.');
+    }
+    // All of them means just that, with the ones to come.
+    const machines = !mine || ticked.length === mine.length ? who.machines : normaliseMachines(ticked);
     this.requests.delete(id);
 
     const levels = intersectLevels(normaliseLevels(form.getAll('level')), who.levels);
@@ -535,6 +555,7 @@ export class Authenticator {
       challenge: request.challenge,
       identity: request.identity,
       levels,
+      machines,
       grantId: null,
     });
     this._backToClient(res, request, { code });
@@ -578,6 +599,7 @@ export class Authenticator {
       clientName: code.clientName,
       identity: { provider: code.identity.provider, id: code.identity.id, login: code.identity.login, orgs: code.identity.orgs },
       levels: code.levels,
+      ...(this.store.hub ? { machines: code.machines } : {}),
       createdAt: now,
       expiresAt: days ? now + days * 86400000 : null,
       lastUsedAt: now,

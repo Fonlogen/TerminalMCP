@@ -147,11 +147,11 @@ async function closeBrowser(owner) {
  * Synchronous, blunt: used on server shutdown, where there is no time to
  * await anything. A browser we launched must not outlive us.
  */
-export function killBrowserSync() {
+export function killBrowserSync(before = Infinity) {
   let killed = 0;
   for (const manager of managers.values()) {
     const child = manager.handle?.child;
-    if (!child || child.exitCode !== null) continue;
+    if (!child || child.exitCode !== null || manager.startedAt > before) continue;
     try {
       child.kill('SIGKILL');
       killed++;

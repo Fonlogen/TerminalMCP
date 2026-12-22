@@ -34,7 +34,7 @@ export function setBlocked(on) {
   if (on) {
     mkdirSync(authHome(), { recursive: true, mode: 0o700 });
     writeFileSync(file(), `${new Date().toISOString()}\n`, { mode: 0o600 });
-    writeFileSync(lastFile(), randomBytes(12).toString('hex'), { mode: 0o600 });
+    writeFileSync(lastFile(), `${Date.now()} ${randomBytes(8).toString('hex')}`, { mode: 0o600 });
     return;
   }
   try {
@@ -45,8 +45,9 @@ export function setBlocked(on) {
 }
 
 /**
- * Call back when it is pressed, wherever that happened. What starts later is
- * refused anyway; this is for what is already under way.
+ * Call back when it is pressed, wherever that happened, with the time it was.
+ * By now it may have been released again, and what has started since is not
+ * what was meant.
  */
 export function onBlocked(callback, everyMs = 500) {
   const look = () => {
@@ -59,7 +60,7 @@ export function onBlocked(callback, everyMs = 500) {
   let was = look();
   const timer = setInterval(() => {
     const is = look();
-    if (is !== null && is !== was) callback();
+    if (is !== null && is !== was) callback(Number(is.split(' ')[0]) || Date.now());
     was = is;
   }, everyMs);
   timer.unref();

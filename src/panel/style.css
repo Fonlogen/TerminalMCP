@@ -91,6 +91,9 @@ section { display: grid; gap: 12px; min-width: 0; }
 .log .who, .log .what { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .log .what b { font-weight: 600; margin-right: 6px; }
 .log .what code { color: var(--soft); }
+.log .where { color: var(--accent); margin-right: 8px; }
+.dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 9px; border: 2px solid var(--soft); }
+.dot.on { background: var(--good); border-color: var(--good); }
 .log .step .what { padding-left: 18px; }
 .log .out { text-align: right; }
 .log .failed .out { color: var(--bad); }

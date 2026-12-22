@@ -105,6 +105,27 @@ export function intersectLevels(a, b) {
   return expandLevels(a).filter((l) => right.has(l));
 }
 
+// Which machines of a hub: a list of names, or ["*"] for all of them, also the
+// ones that join later. Means nothing on a server that is not a hub.
+const ALL_MACHINES = ['*'];
+
+export function normaliseMachines(list) {
+  if (list === undefined || list === null) return ALL_MACHINES;
+  const names = [list].flat().map((n) => String(n).trim().toLowerCase()).filter(Boolean);
+  return names.includes('*') || names.includes('all') ? ALL_MACHINES : [...new Set(names)];
+}
+
+export const mayUse = (machines, name) => {
+  const list = normaliseMachines(machines);
+  return list.includes('*') || list.includes(String(name).toLowerCase());
+};
+
+export function intersectMachines(a, b) {
+  const [x, y] = [normaliseMachines(a), normaliseMachines(b)];
+  if (x.includes('*')) return y;
+  return y.includes('*') ? x : x.filter((n) => y.includes(n));
+}
+
 /** The level a call needs. */
 export function requiredLevel(tool, args = {}) {
   if (Object.hasOwn(TOOL_LEVEL, tool)) return TOOL_LEVEL[tool];

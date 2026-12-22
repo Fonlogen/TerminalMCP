@@ -283,7 +283,9 @@ async function panel(dir, port) {
     await sleep(400);
     cli(home, ['block']);
     cli(home, ['unblock']);
+    const after = tool(port + 1, 'shell_exec', { command: 'sleep 0.8; echo unharmed' });
     check('a block released right away was still a block', await Promise.race([brief.then(() => true), sleep(3000).then(() => false)]));
+    check('...for what ran before it, not for what came after', (await after).text.includes('unharmed'));
     other.proc.kill();
   }
 

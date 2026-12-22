@@ -47,7 +47,7 @@ function leave() {
   $('view').replaceChildren(h('section', {},
     h('h1', {}, 'Open the panel from a terminal'),
     h('p', { class: 'soft' }, 'For your safety this page only opens with a link that works once. Run this on the machine:'),
-    copyable('terminalmcp panel')));
+    copyable('terminalmcp panel'), h('p', { class: 'soft' }, 'or, for a hub:'), copyable('terminalmcp hub panel')));
 }
 
 /** Do something and show the state it leaves, or what went wrong. */
@@ -191,7 +191,11 @@ function notices() {
       h('button', { type: 'button', onclick: () => act('block', { on: false }) }, 'Release')));
   }
   if (state.problem) out.push(h('div', { class: 'notice bad' }, h('p', {}, `The settings cannot be read, so nobody gets in: ${state.problem}`)));
-  else if (!state.required || state.server.noAuth) {
+  else if (state.isHub && !state.configured) {
+    out.push(h('div', { class: 'notice' },
+      h('p', {}, h('strong', {}, 'The hub is not set up yet. '), 'Decide who may use it first; it does not start before that.'),
+      h('button', { type: 'button', onclick: () => { location.hash = 'settings'; } }, 'Set it up')));
+  } else if ((!state.required || state.server.noAuth) && !state.isHub && state.server.kind !== 'agent') {
     const open = state.server.onNetwork ? 'Whoever can reach this machine has a shell on it.' : 'Every program and every account on this machine can use it.';
     out.push(h('div', { class: `notice${state.server.onNetwork ? ' bad' : ''}` },
       h('p', {}, h('strong', {}, 'No login is required. '), state.server.noAuth ? `The server was started with --no-auth. ${open}` : open),
@@ -221,16 +225,16 @@ function logRow(e, isNew = false) {
   h('summary', {},
     h('span', { class: 'when num soft' }, clock.format(e.at)),
     h('span', { class: 'who' }, e.client || e.user || '—'),
-    h('span', { class: 'what' }, e.tool && h('b', {}, e.tool), e.tool ? h('code', {}, e.summary) : e.summary),
+    h('span', { class: 'what' }, e.machine && h('span', { class: 'where' }, e.machine), e.tool && h('b', {}, e.tool), e.tool ? h('code', {}, e.summary) : e.summary),
     h('span', { class: 'out num' }, outcome)),
   h('div', { class: 'more' },
-    h('p', { class: 'soft small' }, [e.user, moment.format(e.at), e.ms !== undefined && `took ${span(e.ms)}`, e.via && `inside ${e.via}`].filter(Boolean).join(' · ')),
+    h('p', { class: 'soft small' }, [e.user, e.machine && `on ${e.machine}`, moment.format(e.at), e.ms !== undefined && `took ${span(e.ms)}`, e.via && `inside ${e.via}`].filter(Boolean).join(' · ')),
     e.error && h('p', { class: e.refused ? '' : 'error' }, e.error),
     e.args && e.args !== '{}' && h('pre', {}, e.args)));
 }
 
 const matches = (e) => (!filter.failed || !e.ok || e.exit) && (filter.steps || !e.parent)
-  && (!filter.text || `${e.client} ${e.user} ${e.tool ?? ''} ${e.summary} ${e.error ?? ''}`.toLowerCase().includes(filter.text));
+  && (!filter.text || `${e.client} ${e.user} ${e.machine ?? ''} ${e.tool ?? ''} ${e.summary} ${e.error ?? ''}`.toLowerCase().includes(filter.text));
 
 const LOG_ROWS = 200;
 
@@ -253,7 +257,7 @@ function addToLog(e) {
 }
 
 const running = () => [
-  ...state.calls.map((c) => ({ key: `call ${c.id}`, title: c.tool, note: `· ${c.client}`, text: c.summary, since: c.startedAt, stop: { call: c.id } })),
+  ...state.calls.map((c) => ({ key: `call ${c.id}`, title: c.tool, note: `· ${c.client}${c.machine ? ` on ${c.machine}` : ''}`, text: c.summary, since: c.startedAt, stop: { call: c.id } })),
   ...state.jobs.map((j) => ({ key: `job ${j.id}`, title: j.name ?? j.id, note: `· in the background${j.client ? `, by ${j.client}` : ''}`, text: j.command, since: j.startedAt, pid: j.pid, stop: { job: j.id } })),
 ];
 
@@ -267,10 +271,17 @@ function runningRow(item) {
   ];
 }
 
-const VIA = { key: 'access key', github: 'GitHub', ervisio: 'Ervisio', open: 'not signed in', local: 'this machine' };
+const VIA = { hub: 'through the hub', key: 'access key', github: 'GitHub', ervisio: 'Ervisio', open: 'not signed in', local: 'this machine' };
 
 function activity() {
   const s = state.server;
+  if (!s.running && state.isHub) {
+    return [h('section', {}, h('h1', {}, 'The hub is not running'),
+      h('p', { class: 'soft' }, 'Who may use it and which machines belong to it can be changed all the same. To start it:'),
+      copyable('terminalmcp hub'),
+      h('p', { class: 'soft' }, 'Or, to have it start with the computer:'),
+      copyable('terminalmcp hub service install'))];
+  }
   if (!s.running) {
     return [h('section', {}, h('h1', {}, 'The server is not running over HTTP'),
       h('p', { class: 'soft' }, 'There is nothing to watch, but access and settings can be changed. To start it:'),
@@ -303,7 +314,7 @@ function drawActivity() {
     return [
       h('li', {}, h('div', {}, h('p', { class: 'title' }, c.client), line, levels), revoke),
       (now) => {
-        line.textContent = `${now.user === 'local' ? '' : `${now.user}, `}${VIA[now.via] ?? now.via} · ${now.calls} call${now.calls === 1 ? '' : 's'}${now.refused ? `, ${now.refused} refused` : ''} · last ${ago(now.lastSeen)}`;
+        line.textContent = `${now.user === 'local' ? '' : `${now.user.replace(/^hub:/, '')}, `}${VIA[now.via] ?? now.via} · ${now.calls} call${now.calls === 1 ? '' : 's'}${now.refused ? `, ${now.refused} refused` : ''} · last ${ago(now.lastSeen)}`;
         if (shown !== String(now.levels)) { shown = String(now.levels); levels.replaceChildren(now.levels ? levelTags(now.levels) : ''); }
         revoke.hidden = ![...state.keys, ...state.logins].some((k) => k.id === now.id);
       },
@@ -312,12 +323,86 @@ function drawActivity() {
   const s = state.server;
   const fact = (name, value) => value && [h('div', {}, h('dt', {}, name), h('dd', {}, value))];
   $('facts').replaceChildren(card(h('dl', { class: 'facts' },
-    fact('Address', h('code', {}, s.address)),
+    fact('Address', s.address ? h('code', {}, s.address) : 'No port open; reached through the hub'),
+    fact('Hub', s.hub && [h('code', {}, s.hub.url), ` as ${s.hub.name}: `, { connected: 'connected', connecting: 'not connected, trying', replaced: 'waiting', refused: 'removed', off: 'off' }[s.hub.state] ?? s.hub.state, s.hub.detail && ` (${s.hub.detail})`]),
+    fact('The hub may', s.hub && levelTags(s.hub.levels)),
     fact('From outside', s.publicAddress && h('code', {}, s.publicAddress)),
-    fact('Folder', h('code', {}, s.cwd)),
+    fact('Folder', !state.isHub && h('code', {}, s.cwd)),
     fact('Running since', `${moment.format(s.startedAt)}${s.service ? ', as a service' : ''}`),
     fact('Version', `${s.version}, ${s.tools} tools${s.readOnly ? ', read-only' : ''}`))));
 }
+
+// ---------------------------------------------------------------- machines
+
+function machinesView() {
+  return [h('section', {},
+    h('div', { class: 'head' },
+      h('div', {}, h('h2', {}, 'Machines'), h('p', { class: 'soft' }, 'The computers behind this hub. They connect to it; nothing connects to them.')),
+      h('button', { type: 'button', class: 'main', disabled: !state.configured, onclick: invite }, 'Add a machine')),
+    h('div', { class: 'card', id: 'machines' }))];
+}
+
+function drawMachines() {
+  if (!$('machines')) return;
+  syncRows($('machines'), state.machines, (m) => m.name, state.configured ? 'None yet.' : 'Decide in Settings who may use the hub first.', (m) => {
+    const dot = h('span', { class: 'dot' });
+    const line = h('p', { class: 'soft small' });
+    const levels = h('div', {});
+    let shown = null;
+    return [
+      h('li', {}, h('div', {}, h('p', { class: 'title' }, dot, m.name), line, levels),
+        sureButton('Remove', 'Take it out of the hub?', () => act('remove', { machine: m.name }))),
+      (now) => {
+        dot.classList.toggle('on', now.online);
+        line.textContent = [
+          now.online ? 'online' : now.lastSeenAt ? `offline, last seen ${ago(now.lastSeenAt)}` : 'has not connected yet: run "terminalmcp agent" on it',
+          now.platform, now.online && now.cwd, now.online && `version ${now.version}`, now.busy > 0 && `${now.busy} running`,
+        ].filter(Boolean).join(' · ');
+        if (shown !== String(now.levels)) { shown = String(now.levels); levels.replaceChildren(now.levels ? levelTags(now.levels) : ''); }
+      },
+    ];
+  });
+}
+
+function invite() {
+  const name = h('input', { id: 'm-name', placeholder: 'its own name, if left empty', maxlength: 64, spellcheck: 'false' });
+  const error = h('p', { class: 'error', role: 'alert' });
+  dialog(h('form', {
+    onsubmit: async (e) => {
+      e.preventDefault();
+      try {
+        const out = await call('invite', { name: name.value });
+        dialog(h('div', { class: 'stack' },
+          h('h2', {}, 'Run this on the machine'),
+          h('p', {}, 'Within 15 minutes; it works once. TerminalMCP has to be there already.'),
+          copyable(out.command),
+          out.local && h('p', { class: 'error' }, 'This address only works on this computer. For the others, give the hub a public one in Settings.'),
+          h('p', { class: 'soft' }, 'To let the hub do less there, add for example --levels read --folder /path.'),
+          h('div', { class: 'tools' }, closeButton('Done'))));
+      } catch (err) { error.textContent = err.message; }
+    },
+  },
+  h('h2', {}, 'Add a machine'),
+  h('div', { class: 'field' }, h('label', { for: 'm-name' }, 'What to call it'), name, h('p', { class: 'soft small' }, 'You will say this name to tell your machines apart.')),
+  error,
+  h('div', { class: 'tools' }, closeButton('Cancel'), h('button', { class: 'main' }, 'Make the command'))));
+}
+
+/** Which machines somebody may use: all of them, or these. */
+function machinePicker(names, chosen) {
+  const every = !chosen || chosen.includes('*');
+  const all = h('input', { type: 'checkbox', value: '*', checked: every });
+  const each = names.map((n) => h('input', { type: 'checkbox', value: n, checked: every || chosen.includes(n.toLowerCase()) }));
+  const box = h('div', { class: 'checks' },
+    h('label', { class: 'check' }, all, h('span', {}, 'Every machine', h('small', {}, 'Also those that join later.'))),
+    each.map((input) => h('label', { class: 'check' }, input, h('span', {}, input.value))));
+  const sync = () => { for (const input of each) { input.disabled = all.checked; if (all.checked) input.checked = true; } };
+  all.addEventListener('change', sync);
+  sync();
+  return box;
+}
+const pickedMachines = (box) => (box.querySelector('[value="*"]').checked ? ['*'] : pickedLevels(box));
+const machineText = (list) => (!list || list.includes('*') ? 'every machine' : list.join(', ') || 'no machine');
 
 // ------------------------------------------------------------------ access
 
@@ -348,9 +433,9 @@ function drawAccess() {
   $('new-key').disabled = !state.people.length;
   syncRows($('keys'), state.keys, (k) => k.id,
     state.people.length ? 'No keys.' : 'Add a person in Settings first: every key belongs to somebody.',
-    row((k) => k.name, 'Revoke this key?', (k) => `${k.person} · ${used(k.lastUsedAt)} · made ${day.format(k.createdAt)} · ${until(k.expiresAt)}`));
+    row((k) => k.name, 'Revoke this key?', (k) => `${k.person}${state.isHub ? ` · ${machineText(k.machines)}` : ''} · ${used(k.lastUsedAt)} · made ${day.format(k.createdAt)} · ${until(k.expiresAt)}`));
   syncRows($('logins'), state.logins, (l) => l.id, 'Nobody has signed in.',
-    row((l) => l.client, 'Sign it out?', (l) => `${l.login} on ${VIA[l.provider] ?? l.provider} · ${used(l.lastUsedAt)} · ${until(l.expiresAt)}`));
+    row((l) => l.client, 'Sign it out?', (l) => `${l.login} on ${VIA[l.provider] ?? l.provider}${state.isHub ? ` · ${machineText(l.machines)}` : ''} · ${used(l.lastUsedAt)} · ${until(l.expiresAt)}`));
 }
 
 async function newKey() {
@@ -360,6 +445,7 @@ async function newKey() {
   const name = h('input', { id: 'k-name', placeholder: 'laptop, backup script…', maxlength: 64 });
   const days = h('input', { id: 'k-days', type: 'number', min: 0, max: 3650, value: 0, class: 'short' });
   const levels = h('div', {});
+  const machines = settings.isHub && settings.machines.length ? machinePicker(settings.machines, null) : null;
   const error = h('p', { class: 'error', role: 'alert' });
   const fill = () => {
     const p = settings.people.find((x) => x.name === person.value);
@@ -370,7 +456,7 @@ async function newKey() {
     onsubmit: async (e) => {
       e.preventDefault();
       try {
-        const out = await call('key', { name: name.value, person: person.value, days: Number(days.value), levels: pickedLevels(levels) });
+        const out = await call('key', { name: name.value, person: person.value, days: Number(days.value), levels: pickedLevels(levels), ...(machines ? { machines: pickedMachines(machines) } : {}) });
         state = out.state;
         draw();
         showKey(out.secret);
@@ -381,6 +467,7 @@ async function newKey() {
   h('div', { class: 'field' }, h('label', { for: 'k-name' }, 'Name'), name),
   settings.people.length > 1 && h('div', { class: 'field' }, h('label', { for: 'k-person' }, 'Belongs to'), person),
   h('div', { class: 'field' }, h('p', { class: 'label' }, 'It may'), levels),
+  machines && h('div', { class: 'field' }, h('p', { class: 'label' }, 'On'), machines),
   h('div', { class: 'field' }, h('label', { for: 'k-days' }, 'Days it lasts'), days, h('p', { class: 'soft small' }, '0 means until you revoke it.')),
   error,
   h('div', { class: 'tools' }, closeButton('Cancel'), h('button', { class: 'main' }, 'Create key'))));
@@ -435,8 +522,10 @@ async function settings() {
   try { data = await call('settings'); } catch (err) { return [h('p', { class: 'empty' }, err.message)]; }
   const form = buildForm(data, () => { draft = nodes; });
   const nodes = [h('section', {},
-    h('h1', {}, data.exists ? 'Settings' : 'Decide who can use this machine'),
-    h('p', { class: 'soft' }, 'For access over HTTP. A client on this machine that starts the server itself is not affected.')),
+    h('h1', {}, data.exists ? 'Settings' : data.isHub ? 'Decide who can use the hub' : 'Decide who can use this machine'),
+    h('p', { class: 'soft' }, data.isHub
+      ? 'Who can reach the machines behind this hub. It runs nothing on this computer itself.'
+      : 'For access over HTTP. A client on this machine that starts the server itself is not affected.')),
   form.element];
   return nodes;
 }
@@ -462,7 +551,7 @@ function buildForm(data, onChange) {
     ['local', 'Only from this machine or this network', null],
     ['own', 'At an address of mine', 'A reverse proxy, a VPN, Tailscale…'],
     ['named', 'Through a Cloudflare tunnel with a fixed address', 'Needs a domain on Cloudflare.'],
-    ['quick', 'Through a Cloudflare quick tunnel', 'A new address at every start, so only access keys work from outside.'],
+    ...(data.isHub ? [] : [['quick', 'Through a Cloudflare quick tunnel', 'A new address at every start, so only access keys work from outside.']]),
   ];
   const address = h('div', { class: 'checks', role: 'radiogroup', 'aria-label': 'Address' }, ADDRESSES.map(([value, label, note]) => h('label', { class: 'check' },
     h('input', { type: 'radio', name: 'address', value, checked: data.address === value, onchange: () => sync() }), h('span', {}, label, note && h('small', {}, note)))));
@@ -471,7 +560,7 @@ function buildForm(data, onChange) {
   const tunnelToken = text('', { type: 'password', placeholder: data.hasTunnelToken ? 'Unchanged' : '' });
   const publicField = field('publicUrl', 'Public address', publicUrl);
   const tokenField = field('tunnelToken', 'Tunnel token', tunnelToken,
-    'In the Cloudflare dashboard, under Zero Trust, Networks, Tunnels: create a tunnel, give it a public hostname that leads to http://127.0.0.1:8787, and paste the long value from the install command.');
+    'In the Cloudflare dashboard, under Zero Trust, Networks, Tunnels: create a tunnel, give it a public hostname that leads to ' + data.localUrl + ', and paste the long value from the install command.');
 
   // ---- sign-in
   const providers = data.providers.map((p) => {
@@ -525,12 +614,13 @@ function buildForm(data, onChange) {
       };
     });
     const row = { was: p.name ?? null, name, levels, folder, accounts, folderField: folderField(folder) };
+    if (data.isHub) row.machines = machinePicker(data.machines, p.machines);
     levels.addEventListener('change', () => hintFolders(row));
     row.element = h('div', { class: 'sub' },
       h('div', { class: 'head' }, part('name', field('', 'Name', name)), people.rows.length ? h('button', { type: 'button', class: 'quiet', onclick: () => remove(row) }, 'Remove') : null),
       h('div', { class: 'pair' }, accounts.map((a) => a.element)),
       part('levels', field('', 'May', levels)),
-      row.folderField);
+      data.isHub ? part('machines', field('', 'On', row.machines)) : row.folderField);
     hintFolders(row);
     return row;
   });
@@ -543,12 +633,13 @@ function buildForm(data, onChange) {
     const levels = levelPicker(data.levels, o.levels);
     const folder = folders(o.folders);
     const row = { provider, org, levels, folder, folderField: folderField(folder) };
+    if (data.isHub) row.machines = machinePicker(data.machines, o.machines);
     levels.addEventListener('change', () => hintFolders(row));
     row.element = h('div', { class: 'sub' },
       h('div', { class: 'head' }, h('h3', {}, 'Every member of'), h('button', { type: 'button', class: 'quiet', onclick: () => remove(row) }, 'Remove')),
       h('div', { class: 'pair' }, part('provider', field('', 'Service', provider)), part('org', field('', 'Organization', org))),
       part('levels', field('', 'May', levels)),
-      row.folderField);
+      data.isHub ? part('machines', field('', 'On', row.machines)) : row.folderField);
     hintFolders(row);
     return row;
   });
@@ -561,7 +652,7 @@ function buildForm(data, onChange) {
   const save = h('button', { class: 'main' }, 'Save');
   const touched = () => { status.textContent = 'Not saved yet.'; onChange(); };
   const rest = h('div', { class: 'card' },
-    h('fieldset', { 'data-field': 'address' }, h('legend', {}, 'How this machine is reached'), address, publicField, tokenField),
+    h('fieldset', { 'data-field': 'address' }, h('legend', {}, data.isHub ? 'How the machines and clients reach the hub' : 'How this machine is reached'), address, publicField, tokenField),
     h('fieldset', {}, h('legend', {}, 'Signing in'),
       h('p', { class: 'soft' }, 'The service only says who somebody is. TerminalMCP gets no access to their repositories.'),
       providers.map((p) => p.element)),
@@ -572,7 +663,7 @@ function buildForm(data, onChange) {
     h('fieldset', { id: 'duration' }, h('legend', {}, 'How long a login lasts'), field('sessionDays', 'Days', sessionDays, '0 means until it is revoked. For logins from now on.')));
 
   function sync() {
-    rest.hidden = !enabled.checked;
+    rest.hidden = !enabled.checked && !data.isHub;
     const where = addressValue();
     publicField.hidden = where !== 'own' && where !== 'named';
     tokenField.hidden = where !== 'named';
@@ -602,17 +693,17 @@ function buildForm(data, onChange) {
       status.textContent = 'Saving…';
       try {
         const out = await call('settings', {
-          enabled: enabled.checked,
+          enabled: enabled.checked || data.isHub,
           address: addressValue(),
           publicUrl: publicUrl.value,
           tunnelToken: tunnelToken.value,
           sessionDays: sessionDays.value === '' ? NaN : Number(sessionDays.value),
           providers: Object.fromEntries(providers.map((p) => [p.name, { on: p.on.checked, clientId: p.clientId.value, clientSecret: p.clientSecret.value }])),
           people: people.rows.map((r) => ({
-            was: r.was, name: r.name.value, levels: pickedLevels(r.levels), folders: r.folder.value.split('\n'),
+            was: r.was, name: r.name.value, levels: pickedLevels(r.levels), folders: r.folder.value.split('\n'), ...(r.machines ? { machines: pickedMachines(r.machines) } : {}),
             accounts: Object.fromEntries(r.accounts.filter((a) => !a.element.hidden).map((a) => [a.name, a.input.value])),
           })),
-          orgs: element.querySelector('#orgs').hidden ? [] : orgs.rows.map((r) => ({ provider: r.provider.value, org: r.org.value, levels: pickedLevels(r.levels), folders: r.folder.value.split('\n') })),
+          orgs: element.querySelector('#orgs').hidden ? [] : orgs.rows.map((r) => ({ provider: r.provider.value, org: r.org.value, levels: pickedLevels(r.levels), folders: r.folder.value.split('\n'), ...(r.machines ? { machines: pickedMachines(r.machines) } : {}) })),
         });
         state = out.state;
         draft = null;
@@ -631,7 +722,7 @@ function buildForm(data, onChange) {
       }
     },
   },
-  card(h('fieldset', { 'data-field': 'enabled' }, h('label', { class: 'check' }, enabled, h('span', {}, h('strong', {}, 'Require a login or an access key'),
+  !data.isHub && card(h('fieldset', { 'data-field': 'enabled' }, h('label', { class: 'check' }, enabled, h('span', {}, h('strong', {}, 'Require a login or an access key'),
     h('small', {}, 'Without it, whoever can reach the port has a shell on this machine.'))))),
   rest,
   h('div', { class: 'card savebar' }, status, save));
@@ -657,7 +748,7 @@ function showError(root, err) {
 
 // ------------------------------------------------------------ putting it up
 
-const views = { activity, access, settings };
+const views = { activity, machines: machinesView, access, settings };
 let current = null;
 
 async function show(name) {
@@ -678,10 +769,12 @@ function draw() {
   if (said.textContent !== $('notices').textContent) $('notices').replaceChildren(...said.childNodes);
   if (!state) return;
   $('machine').textContent = state.machine;
-  document.title = `${state.blockedSince ? 'Stopped · ' : ''}TerminalMCP on ${state.machine}`;
+  document.title = `${state.blockedSince ? 'Stopped · ' : ''}TerminalMCP ${state.isHub ? '' : 'on '}${state.machine}`;
   $('block').hidden = Boolean(state.blockedSince) || !session;
+  $('nav-machines').hidden = !state.isHub;
   if (state.server.running) drawActivity();
   drawAccess();
+  if (state.isHub) drawMachines();
 }
 
 let soon = null;

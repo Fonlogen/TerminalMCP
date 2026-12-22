@@ -1058,6 +1058,57 @@ variables are those of the terminal you installed it from. It will not install a
 server that is on the network without a login. The log is in
 `~/.terminalmcp/server.log`.
 
+### Hub: several machines, one address
+
+With more than one computer, a connector for each gets old. A hub is one address
+for all of them: the client has a single connector, and every tool gets one more
+parameter, `machine`.
+
+```
+Claude ──▶ hub (https://hub.example.com) ◀── desk      each connects outwards:
+                                          ◀── laptop    no port, no tunnel, no
+                                          ◀── server    fixed address of its own
+```
+
+On a computer the others can reach — a small server will do, it runs no commands
+itself:
+
+```bash
+node bin/terminalmcp.js hub setup        # who may use it, and its https address
+node bin/terminalmcp.js hub              # or: hub service install
+node bin/terminalmcp.js hub invite       # prints what to run on a machine
+```
+
+On each machine, with the command `invite` printed (or the panel, `hub panel`):
+
+```bash
+node bin/terminalmcp.js join https://hub.example.com k3v9x-…
+node bin/terminalmcp.js agent            # or: service install --agent
+```
+
+A server started with `--http` stays connected to the hub as well.
+
+- **It never guesses.** `machines` lists what there is and what is online. With
+  more than one machine, a call that does not say which is an error, not a
+  command on the wrong computer. A bulk run happens on one machine as a whole.
+- **The machine has the last word.** `join --levels read --folder /srv/docs`
+  limits what the hub can do there, and that is applied on the machine, whatever
+  the hub says. Without it, the hub is as good as an account on that computer —
+  so choose where it runs accordingly. What passes through it is readable there.
+- **People and keys can be tied to machines**, in the panel, with
+  `hub setup --yes --person kid --machines laptop` or `hub key create --machines
+  laptop`; and whoever signs in ticks the machines a client gets.
+- **Two stop buttons.** The one of the hub ends what it has running everywhere;
+  the one of a machine is for that machine.
+- **A dropped connection** does not lose a call that takes less than half a
+  minute to come back. After that the answer is that nobody knows whether it
+  finished.
+
+The hub always asks for a login, and keeps its settings, keys and panel apart
+from those of a server on the same computer (`~/.terminalmcp/hub`). Everything
+that works on a server works on it with `hub` in front: `hub key`, `hub block`,
+`hub service`. A machine leaves with `leave`, or is taken out with `hub remove`.
+
 #### A public URL, without touching the router
 
 `--tunnel` starts the server and asks Cloudflare for a throwaway hostname under
@@ -1249,7 +1300,8 @@ HTTP: `--http`, `--host`, `--port`, `--path`, `--no-cors`, `--allowed-origin`,
 `--strict-sessions`, `--sse-replies`, `--max-body-bytes`, `--tunnel`,
 `--no-tunnel`, `--no-auth`, `--panel-port`, `--no-panel`.
 
-Commands: `setup`, `key create|list|revoke`, `panel`, `block`, `unblock`, `service`, `--doctor`, `--print-config`, `--list-tools`, `--help`, `--version`.
+Commands: `setup`, `key create|list|revoke`, `panel`, `block`, `unblock`, `service`,
+`hub …`, `join`, `agent`, `leave`, `--doctor`, `--print-config`, `--list-tools`, `--help`, `--version`.
 
 ### Environment variables
 
@@ -1390,6 +1442,8 @@ src/running.js            every process that was started, and the checkpoint bef
 src/block.js              the owner's stop button
 src/panel/                the panel: its own listener, and the page
 src/service.js            starting at login, and the supervisor that keeps it up
+src/hub/server.js         the hub: machines, routing, who may use which
+src/hub/agent.js          a machine's side: joining, staying connected, answering
 src/exec.js               spawning, timeouts, process-tree kills, buffering
 src/jobs.js               background job registry
 src/bulk.js               sequential runner: conditions, retries, variables
@@ -1421,7 +1475,7 @@ src/tools/*.js            one module per tool group
 skills/terminalmcp/       the skill that teaches a model to use it well
 ```
 
-Roughly 24,000 lines of source, 6,300 lines of tests, zero dependencies.
+Roughly 26,000 lines of source, 7,000 lines of tests, zero dependencies.
 
 ### Implementation notes
 
@@ -1472,7 +1526,7 @@ quietly disappear:
 ## Testing
 
 ```bash
-npm test                 # 1349 assertions
+npm test                 # 1424 assertions
 npm run test:smoke       # stdio protocol, exec, jobs, bulk, files, profiles (102)
 npm run test:guards      # guardrails: readOnly, allowedRoots, deny*         (14)
 npm run test:tools       # extended tools: search, git, fs, archive, bulk   (172)
@@ -1484,7 +1538,8 @@ npm run test:plugins     # loader + fivem, discord, telegram vs mocks       (183
 npm run test:browser     # a real browser: 32 actions end to end, downloads  (130)
 npm run test:http        # HTTP transport: streamable, legacy SSE, tunnel     (85)
 npm run test:auth        # keys, the OAuth flow, permissions, isolation      (191)
-npm run test:panel       # the panel, the stop button, the service           (92)
+npm run test:panel       # the panel, the stop button, the service           (93)
+npm run test:hub         # several machines, a bad line, a hub gone bad       (74)
 ```
 
 The tests spawn the **real server** and speak MCP to it — over stdio for the

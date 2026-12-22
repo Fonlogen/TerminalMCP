@@ -22,6 +22,12 @@ const context = new AsyncLocalStorage();
 export const currentCall = () => context.getStore() ?? null;
 export const withCall = (call, work) => context.run(call, work);
 
+const expecting = new AsyncLocalStorage();
+
+/** Do `work`, and be told of the call it turns out to be. */
+export const expectCall = (tell, work) => expecting.run(tell, work);
+export const announce = (call) => expecting.getStore()?.(call);
+
 export const isPartOf = (call, id) => {
   for (let c = call; c; c = c.parent) if (c.id === id) return true;
   return false;
@@ -83,7 +89,7 @@ export function trackRun(run) {
   const over = () => {
     runs.delete(run);
     if (!POSIX || !run.pid || !groupAlive(run.pid)) return;
-    leftovers.set(run.pid, run.call);
+    leftovers.set(run.pid, run);
     sweeper ??= setInterval(sweep, 2000).unref();
   };
   run.done.then(over, over);
@@ -92,7 +98,7 @@ export function trackRun(run) {
 
 /** Any other child process, which gets no chance to argue. */
 export function trackChild(child) {
-  const entry = { child, call: currentCall() };
+  const entry = { child, call: currentCall(), startedAt: Date.now() };
   others.add(entry);
   child.once('exit', () => others.delete(entry));
   return child;
@@ -108,24 +114,24 @@ function force(target) {
 
 /**
  * Stop what `which(call)` picks: asked nicely first, then not. `leftover` also
- * takes what outlived its command.
+ * takes what outlived its command, and `before` spares what started later.
  */
-export function killRuns(which = () => true, { leftover = true } = {}) {
+export function killRuns(which = () => true, { leftover = true, before = Infinity } = {}) {
   const targets = [];
   for (const run of runs) {
-    if (!run.running || !which(run.call)) continue;
+    if (!run.running || run.startedAt > before || !which(run.call)) continue;
     run.kill('SIGTERM');
     targets.push({ run, pgid: run.pid ?? null });
   }
   if (leftover) {
     sweep();
-    for (const [pgid, call] of leftovers) {
-      if (!which(call)) continue;
+    for (const [pgid, run] of leftovers) {
+      if (run.startedAt > before || !which(run.call)) continue;
       signalGroup(pgid, 'SIGTERM');
       targets.push({ pgid });
     }
   }
-  for (const { child, call } of others) if (which(call)) child.kill('SIGKILL');
+  for (const { child, call, startedAt } of others) if (startedAt <= before && which(call)) child.kill('SIGKILL');
   for (const t of targets) dying.add(t);
   if (targets.length) {
     setTimeout(() => {

@@ -20,8 +20,6 @@ import process from 'node:process';
 import { isLoopbackName } from './auth/store.js';
 import { RESTART_CODE } from './panel/server.js';
 
-const LABEL = 'app.terminalmcp';
-const UNIT = 'terminalmcp.service';
 const RUN_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run';
 const MAX_LOG = 5 * 1024 * 1024;
 
@@ -69,7 +67,7 @@ function commandLine(pid) {
  * something else by now. So it also has to look like what was written down.
  */
 const isSupervisor = (pid) => alive(pid) && / service run$/.test(commandLine(pid) ?? ' service run');
-const isServer = (pid) => alive(pid) && / --http( |$)/.test(commandLine(pid) ?? ' --http');
+const isServer = (pid) => alive(pid) && / (--http|agent|hub)( |$)/.test(commandLine(pid) ?? ' --http');
 
 // ---------------------------------------------------- what starts it at login
 
@@ -82,7 +80,15 @@ const psQuote = (s) => `'${String(s).replace(/['\u2018-\u201b]/g, '$&$&')}'`;
  * The file each system wants, where it goes, and the commands that make it
  * notice. `best` marks a command whose failure does not matter.
  */
-export function platformPlan({ platform = process.platform, node = process.execPath, entry, home, userHome = homedir(), uid = 0 }) {
+export function platformPlan({ platform = process.platform, node = process.execPath, entry, home, userHome = homedir(), uid = 0, hub = false }) {
+  // A hub and a server can live on the same computer, so it has names of its own.
+  const LABEL = hub ? 'app.terminalmcp.hub' : 'app.terminalmcp';
+  const UNIT = hub ? 'terminalmcp-hub.service' : 'terminalmcp.service';
+  const VALUE = hub ? 'TerminalMCP hub' : 'TerminalMCP';
+  // Where it keeps its things. For a hub that is a folder in there, which the
+  // word "hub" leads to.
+  const base = hub ? dirname(home) : home;
+  const run = [...(hub ? ['hub'] : []), 'service', 'run'];
   if (platform === 'win32') {
     const { script } = files(home);
     // The value of a Run entry may be 260 characters, so it only names a script.
@@ -91,15 +97,15 @@ export function platformPlan({ platform = process.platform, node = process.execP
       path: script,
       content: [
         '# Started at login by TerminalMCP. Remove with: terminalmcp service uninstall',
-        `$env:TERMINALMCP_HOME = ${psQuote(home)}`,
-        `Start-Process -WindowStyle Hidden -FilePath ${psQuote(node)} -ArgumentList ${psQuote(`"${entry}" service run`)}`,
+        `$env:TERMINALMCP_HOME = ${psQuote(base)}`,
+        `Start-Process -WindowStyle Hidden -FilePath ${psQuote(node)} -ArgumentList ${psQuote(`"${entry}" ${run.join(' ')}`)}`,
         '',
       ].join('\r\n'),
-      install: [{ cmd: 'reg', args: ['add', RUN_KEY, '/v', 'TerminalMCP', '/t', 'REG_SZ', '/d', start, '/f'] }],
+      install: [{ cmd: 'reg', args: ['add', RUN_KEY, '/v', VALUE, '/t', 'REG_SZ', '/d', start, '/f'] }],
       start: [{ cmd: 'powershell.exe', args: ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script] }],
       // Nothing keeps the supervisor alive here, so stopping it is enough.
       stop: [],
-      uninstall: [{ cmd: 'reg', args: ['delete', RUN_KEY, '/v', 'TerminalMCP', '/f'], best: true }],
+      uninstall: [{ cmd: 'reg', args: ['delete', RUN_KEY, '/v', VALUE, '/f'], best: true }],
     };
   }
   if (platform === 'darwin') {
@@ -113,10 +119,10 @@ export function platformPlan({ platform = process.platform, node = process.execP
         '<plist version="1.0"><dict>',
         `  <key>Label</key><string>${LABEL}</string>`,
         '  <key>ProgramArguments</key><array>',
-        ...[node, entry, 'service', 'run'].map((a) => `    <string>${xml(a)}</string>`),
+        ...[node, entry, ...run].map((a) => `    <string>${xml(a)}</string>`),
         '  </array>',
         '  <key>EnvironmentVariables</key><dict>',
-        `    <key>TERMINALMCP_HOME</key><string>${xml(home)}</string>`,
+        `    <key>TERMINALMCP_HOME</key><string>${xml(base)}</string>`,
         '  </dict>',
         '  <key>RunAtLoad</key><true/>',
         // Again if it breaks, not if it was told to stop.
@@ -139,13 +145,13 @@ export function platformPlan({ platform = process.platform, node = process.execP
     path: join(userHome, '.config', 'systemd', 'user', UNIT),
     content: [
       '[Unit]',
-      'Description=TerminalMCP',
+      `Description=${VALUE}`,
       '',
       '[Service]',
       // Through env, because systemd is particular about the characters in the
       // name of the program itself, and not about those in its arguments.
-      `ExecStart=/usr/bin/env ${[node, entry].map(systemdQuote).join(' ')} service run`,
-      `Environment=${systemdQuote(`TERMINALMCP_HOME=${home}`).replace(/\$\$/g, '$')}`,
+      `ExecStart=/usr/bin/env ${[node, entry].map(systemdQuote).join(' ')} ${run.join(' ')}`,
+      `Environment=${systemdQuote(`TERMINALMCP_HOME=${base}`).replace(/\$\$/g, '$')}`,
       'Restart=on-failure',
       'RestartSec=5',
       '',
@@ -238,7 +244,7 @@ async function claim(file) {
 export async function supervise({ home, entry, node = process.execPath }) {
   const f = files(home);
   const config = readJson(f.config);
-  if (!config) throw new Error('The service is not installed. Run "terminalmcp service install" first.');
+  if (!config) throw new Error('The service is not installed: "service install" does that.');
   mkdirSync(home, { recursive: true, mode: 0o700 });
   await claim(f.lock);
   const log = new Log(f.log);
@@ -253,9 +259,9 @@ export async function supervise({ home, entry, node = process.execPath }) {
   const start = () => {
     timer = null;
     const since = Date.now();
-    child = spawn(node, [entry, '--http', ...config.args], {
+    child = spawn(node, [entry, config.mode ?? '--http', ...config.args], {
       cwd: existsSync(config.cwd) ? config.cwd : homedir(),
-      env: { ...process.env, ...config.env, TERMINALMCP_HOME: home, TERMINALMCP_SERVICE: '1' },
+      env: { ...process.env, ...config.env, TERMINALMCP_HOME: config.mode === 'hub' ? dirname(home) : home, TERMINALMCP_SERVICE: '1' },
       // The last one is a line between the two: when this end goes, however it
       // goes, the server notices and does not stay behind on its own.
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
@@ -334,12 +340,13 @@ function tail(file, lines) {
  * `argv` is everything after "service": the server's options are passed on as
  * they were written, and `understand` says what they come to.
  */
-export async function runService({ store, argv, entry, understand, output = process.stdout }) {
+export async function runService({ store, argv, entry, understand, joined = null, output = process.stdout }) {
   const say = (line = '') => output.write(`${line}\n`);
   const { home } = store;
   const f = files(home);
   const [action = 'status', ...rest] = argv;
-  const plan = () => platformPlan({ entry, home, uid: userInfo().uid });
+  const plan = () => platformPlan({ entry, home, uid: userInfo().uid, hub: store.hub });
+  const me = `terminalmcp ${store.hub ? 'hub ' : ''}`;
   const running = () => {
     const s = readJson(f.state);
     return s && isSupervisor(s.pid) ? s : null;
@@ -373,7 +380,7 @@ export async function runService({ store, argv, entry, understand, output = proc
     return false;
   };
   const report = async () => {
-    if (await waitUntilUp()) { say('Running. The panel: terminalmcp panel'); return 0; }
+    if (await waitUntilUp()) { say(`Running. The panel: ${me}panel`); return 0; }
     say('It does not stay up. The end of its log:');
     say(tail(f.log, 15));
     return 1;
@@ -386,7 +393,12 @@ export async function runService({ store, argv, entry, understand, output = proc
 
     case 'install': {
       const settings = store.settings();
-      if (isExposed(understand(rest), settings)) {
+      // Without a port of its own there is nothing to expose.
+      const agent = rest.includes('--agent');
+      const mode = store.hub ? 'hub' : agent ? 'agent' : '--http';
+      if (agent && !joined) throw new Error('This machine has not joined a hub yet: terminalmcp join <address> <code>');
+      if (store.hub && !settings?.enabled) throw new Error('Run "terminalmcp hub setup" first.');
+      if (!agent && isExposed(understand(rest), settings)) {
         throw new Error(
           'That would leave a shell open to the network from every start of this computer, without a login.\n' +
           'Run "terminalmcp setup" first, or install it without --host and --tunnel.',
@@ -401,7 +413,7 @@ export async function runService({ store, argv, entry, understand, output = proc
       const env = Object.fromEntries(Object.entries(process.env).filter(
         ([k]) => k.toUpperCase() === 'PATH' || (k.startsWith('TERMINALMCP_') && !['TERMINALMCP_HOME', 'TERMINALMCP_SERVICE'].includes(k)),
       ));
-      writeFileSync(f.config, `${JSON.stringify({ args: rest.filter((a) => a !== '--http'), cwd: process.cwd(), env }, null, 2)}\n`, { mode: 0o600 });
+      writeFileSync(f.config, `${JSON.stringify({ mode, args: rest.filter((a) => a !== '--http' && a !== '--agent'), cwd: process.cwd(), env }, null, 2)}\n`, { mode: 0o600 });
       mkdirSync(dirname(p.path), { recursive: true });
       // PowerShell 5 reads a file without a mark as the old code page.
       writeFileSync(p.path, process.platform === 'win32' ? `\ufeff${p.content}` : p.content);
@@ -422,12 +434,12 @@ export async function runService({ store, argv, entry, understand, output = proc
       say(`Installed: ${p.path}`);
       say(`It starts when you log in, in ${process.cwd()}.`);
       if (process.platform === 'linux') say('To have it start with the computer, before you log in:  loginctl enable-linger');
-      if (process.platform === 'darwin') say('macOS will ask again for Screen Recording and Accessibility: they are granted to node, not to your terminal.');
+      if (process.platform === 'darwin' && !store.hub) say('macOS will ask again for Screen Recording and Accessibility: they are granted to node, not to your terminal.');
       const fromEnv = [
         ...Object.values(settings?.providers ?? {}).map((x) => x.clientSecret), settings?.tunnel?.token,
       ].filter((v) => typeof v === 'string' && v.startsWith('env:'));
       if (fromEnv.length) say(`Note: ${fromEnv.join(', ')} will not be set for a program started at login. Run "terminalmcp setup" and give the value itself.`);
-      if (!settings?.enabled) say('Note: there is no login. Every program and every account on this computer can use it.');
+      if (!settings?.enabled && !agent) say('Note: there is no login. Every program and every account on this computer can use it.');
       return report();
     }
 
@@ -446,11 +458,11 @@ export async function runService({ store, argv, entry, understand, output = proc
     case 'start':
     case 'stop':
     case 'restart': {
-      if (!readJson(f.config)) throw new Error('The service is not installed. Run "terminalmcp service install" first.');
+      if (!readJson(f.config)) throw new Error('The service is not installed: "service install" does that.');
       const p = plan();
       if (action === 'start' && running()) { say('It is already running.'); return 0; }
       const was = action === 'start' ? false : await stopNow(p);
-      if (action === 'stop') { say(was ? 'Stopped, until the next login or "terminalmcp service start".' : 'It was not running.'); return 0; }
+      if (action === 'stop') { say(was ? `Stopped, until the next login or "${me}service start".` : 'It was not running.'); return 0; }
       execute(p.start);
       return report();
     }
@@ -458,9 +470,9 @@ export async function runService({ store, argv, entry, understand, output = proc
     case 'status': {
       const config = readJson(f.config);
       const s = running();
-      say(`installed  ${config ? `yes, starts at login: terminalmcp --http ${config.args.join(' ')}`.trimEnd() : 'no'}`);
+      say(`installed  ${config ? `yes, starts at login: terminalmcp ${config.mode ?? '--http'} ${config.args.join(' ')}`.trimEnd() : 'no'}`);
       if (config) say(`folder     ${config.cwd}`);
-      say(`running    ${s ? `yes, since ${new Date(s.startedAt).toLocaleString()} (pid ${s.pid})` : 'no'}${s && !s.child ? ', but the server keeps ending: see "terminalmcp service logs"' : ''}`);
+      say(`running    ${s ? `yes, since ${new Date(s.startedAt).toLocaleString()} (pid ${s.pid})` : 'no'}${s && !s.child ? ', but the server keeps ending: see the log' : ''}`);
       say(`log        ${f.log}`);
       return s || !config ? 0 : 1;
     }

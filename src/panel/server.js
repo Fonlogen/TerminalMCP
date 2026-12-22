@@ -178,6 +178,9 @@ function settingsForPage(store) {
     orgs: s?.orgs ?? [],
     levels: LEVELS.map((name) => ({ name, label: LEVEL_LABELS[name] })),
     file: store.settingsFile,
+    isHub: store.hub,
+    localUrl: store.localUrl,
+    machines: store.state().machines.map((m) => m.name),
   };
 }
 
@@ -187,7 +190,7 @@ function settingsForPage(store) {
  * about it that this module cannot know.
  */
 export async function startPanel({
-  store, server = null, status = () => ({}), port = PANEL_PORT, log = () => {}, restart = null, fetch: fetchImpl,
+  store, server = null, machines = null, status = () => ({}), port = PANEL_PORT, log = () => {}, restart = null, fetch: fetchImpl,
 }) {
   const key = panelKey(store);
   const usedTickets = new Map();
@@ -220,7 +223,9 @@ export async function startPanel({
     const { tokens, grants } = store.state();
     const people = new Set((settings?.people ?? []).map((p) => p.name));
     return {
-      machine: hostname(),
+      machine: store.hub ? `hub on ${hostname()}` : hostname(),
+      isHub: store.hub,
+      machines: store.hub ? (machines?.list() ?? store.state().machines.map((m) => ({ name: m.name, platform: m.platform, lastSeenAt: m.lastSeenAt, online: false }))) : null,
       server: server ? { running: true, ...status(settings) } : { running: false },
       canRestart: Boolean(restart),
       problem,
@@ -234,7 +239,7 @@ export async function startPanel({
       clients: monitor ? [...monitor.clients.values()].reverse() : [],
       keys: tokens.map(({ hash: _, ...t }) => t),
       logins: grants.map((g) => ({
-        id: g.id, client: g.clientName, login: g.identity.login, provider: g.identity.provider, levels: g.levels,
+        id: g.id, client: g.clientName, login: g.identity.login, provider: g.identity.provider, levels: g.levels, machines: g.machines ?? null,
         createdAt: g.createdAt, expiresAt: g.expiresAt, lastUsedAt: g.lastUsedAt,
       })),
     };
@@ -267,10 +272,21 @@ export async function startPanel({
       }
       throw new Problem(404, 'That is already over.');
     },
-    key({ name, person, levels, days = 0 }) {
+    invite({ name }) {
+      if (!store.hub) throw new Problem(404, 'This is not a hub.');
+      const code = store.invite({ name: String(name ?? '').trim() || null });
+      note('made a code for a machine to join');
+      return { command: `terminalmcp join ${store.settings()?.publicUrl ?? store.localUrl} ${code}`, local: !store.settings()?.publicUrl };
+    },
+    remove({ machine }) {
+      if (!(machines ? machines.remove(String(machine)) : store.removeMachine(String(machine)))) throw new Problem(404, 'It is already gone.');
+      note(`removed the machine ${String(machine).slice(0, 64)}`);
+      return state();
+    },
+    key({ name, person, levels, machines: which, days = 0 }) {
       if (!Array.isArray(levels) || !levels.length || !levels.every((l) => LEVELS.includes(l))) throw new Problem(400, 'Choose what the key may do.', 'levels');
       if (!Number.isFinite(days) || days < 0 || days > 3650) throw new Problem(400, 'A number of days from 0 (no expiry) to 3650.', 'days');
-      const { secret, record } = store.createToken({ name: String(name ?? '').trim() || 'key', person, levels, days });
+      const { secret, record } = store.createToken({ name: String(name ?? '').trim() || 'key', person, levels, machines: Array.isArray(which) ? which : undefined, days });
       note(`made the access key "${record.name}" for ${record.person}`);
       return { secret, id: record.id, state: state() };
     },

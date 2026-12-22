@@ -342,6 +342,8 @@ export function serveHttp(server, options = {}) {
         return;
       }
 
+      if (opts.machines && await opts.machines.handle(req, res, path)) return;
+
       // ------------------------------------------------------- info / health
       if (req.method === 'GET' && (path === '/' || path === '/health') && (auth || !hostIsOurs(req.headers.host))) {
         // Enough to know it is up. The rest describes the machine.

@@ -51,10 +51,10 @@ export class JobManager {
     return job;
   }
 
-  killAll(signal = 'SIGTERM') {
+  killAll(signal = 'SIGTERM', before = Infinity) {
     let n = 0;
     for (const job of this.jobs.values()) {
-      if (job.run.running) {
+      if (job.run.running && job.createdAt <= before) {
         job.run.kill(signal);
         n++;
       }

@@ -8,7 +8,7 @@ import { userInfo } from 'node:os';
 import { existsSync, statSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
 import process from 'node:process';
-import { LEVELS, LEVEL_LABELS, expandLevels, parseLevels } from './access.js';
+import { LEVELS, LEVEL_LABELS, expandLevels, normaliseMachines, parseLevels } from './access.js';
 import { overlaps } from './guards.js';
 import { Provider, providerInfo } from './auth/providers.js';
 import { DEFAULT_SESSION_DAYS, PROVIDER_NAMES, defaultSettings, parsePublicUrl, validateSettings } from './auth/store.js';
@@ -166,7 +166,11 @@ async function findAccount(name, settings, login, { fetch: fetchImpl, say }) {
   return account;
 }
 
-async function askLevels(ask, home, { levels, folders }, who) {
+async function askMachines(ask, store, machines) {
+  return ask.until('On which machines? (names separated by commas, or all)', { fallback: machines.includes('*') ? 'all' : machines.join(',') }, (a) => store._existing(a.split(',')));
+}
+
+async function askLevels(ask, store, { levels, folders }, who) {
   ask.say(`What may ${who} do?`);
   for (const l of LEVELS) ask.say(`  ${l.padEnd(8)} ${LEVEL_LABELS[l]}`);
   ask.say('  (shell includes files and read; desktop is as powerful as shell)');
@@ -175,11 +179,13 @@ async function askLevels(ask, home, { levels, folders }, who) {
     if (!out.length) throw new Error('At least one.');
     return out;
   });
+  // The folders of a machine behind a hub are its own business.
+  if (store.hub) return { levels: chosen, folders: [], machines: await askMachines(ask, store, ['*']) };
   if (expandLevels(chosen).includes('shell')) return { levels: chosen, folders: [] };
   const kept = await ask.until('In which folders? Full paths, separated by commas', { fallback: folders.join(', ') }, (a) => {
     const list = a.split(',').map((f) => f.trim()).filter(Boolean);
     if (!list.length) throw new Error('Without "shell" there has to be at least one folder.');
-    return list.map((f) => checkFolder(f, home));
+    return list.map((f) => checkFolder(f, store.home));
   });
   return { levels: chosen, folders: kept };
 }
@@ -190,27 +196,35 @@ async function interview(ask, store, tools) {
   for (const p of s.people) p.was = p.name;
   const { say } = tools;
 
-  say('TerminalMCP setup');
-  say('This decides who can use this machine over HTTP. A client on this machine that');
-  say('starts the server itself (stdio) is not affected.');
-  say();
+  if (store.hub) {
+    say('Setup of the hub');
+    say('This decides who can reach the machines that join it. None of it applies to this');
+    say('computer itself: the hub runs nothing here.');
+    s.enabled = true;
+  } else {
+    say('TerminalMCP setup');
+    say('This decides who can use this machine over HTTP. A client on this machine that');
+    say('starts the server itself (stdio) is not affected.');
+    say();
 
-  s.enabled = await ask.yes('Require a login or an access key?', before?.enabled ?? true);
-  if (!s.enabled) return { settings: s, key: null };
+    s.enabled = await ask.yes('Require a login or an access key?', before?.enabled ?? true);
+    if (!s.enabled) return { settings: s, key: null };
+  }
 
   say();
   const current = s.tunnel?.mode ?? (s.publicUrl ? 'own' : 'local');
-  const address = await ask.choose('How is this machine reached from outside?', [
+  const address = await ask.choose(store.hub ? 'How do the machines and the clients reach the hub?' : 'How is this machine reached from outside?', [
     { value: 'local', label: 'It is not: only from this machine or this network' },
     { value: 'own', label: 'At my own address (reverse proxy, VPN, Tailscale...)' },
     { value: 'named', label: 'Through a Cloudflare tunnel with a fixed address (needs a domain on Cloudflare)' },
-    { value: 'quick', label: 'Through a Cloudflare quick tunnel (new address at every start, access keys only)' },
+    // The machines have to find it again tomorrow.
+    ...(store.hub ? [] : [{ value: 'quick', label: 'Through a Cloudflare quick tunnel (new address at every start, access keys only)' }]),
   ], current);
   if (address === 'own' || address === 'named') {
     if (address === 'named') {
       say();
       say('In the Cloudflare dashboard, under Zero Trust > Networks > Tunnels, create a tunnel');
-      say('and give it a public hostname that leads to  http://127.0.0.1:8787');
+      say('and give it a public hostname that leads to  ' + store.localUrl);
     }
     s.publicUrl = await ask.until('Public address', { fallback: s.publicUrl ?? '' }, (a) => {
       const url = parsePublicUrl(a);
@@ -273,7 +287,7 @@ async function interview(ask, store, tools) {
   const owner = s.people[0] ?? { was: null, name: systemUser(), levels: [...LEVELS], folders: [], accounts: {} };
   owner.name = await askName('Your name here', owner.name, s.people.slice(1));
   s.people[0] = await askPerson(owner, true);
-  s.people[0].folders = await ask.until(
+  if (!store.hub) s.people[0].folders = await ask.until(
     'Folders for a client that you do not let run commands (empty: where the server is started)',
     { fallback: owner.folders.join(', ') },
     (a) => a.split(',').map((f) => f.trim()).filter(Boolean).map((f) => checkFolder(f, store.home)),
@@ -295,7 +309,7 @@ async function interview(ask, store, tools) {
     }
     const name = await askName('Name', '', s.people);
     const person = await askPerson({ was: null, name, accounts: {} }, false);
-    s.people.push({ ...person, ...await askLevels(ask, store.home, { levels: ['read'], folders: [] }, name) });
+    s.people.push({ ...person, ...await askLevels(ask, store, { levels: ['read'], folders: [] }, name) });
   }
 
   if (active.length) {
@@ -313,7 +327,7 @@ async function interview(ask, store, tools) {
           return a;
         });
         if (!org) break;
-        s.orgs.push({ provider, org, ...await askLevels(ask, store.home, { levels: ['read'], folders: [] }, `a member of ${org}`) });
+        s.orgs.push({ provider, org, ...await askLevels(ask, store, { levels: ['read'], folders: [] }, `a member of ${org}`) });
       } while (await ask.yes('Another organization?', false));
     }
     say();
@@ -340,6 +354,8 @@ const text = (v, flag) => {
 /** The same answers, from options. */
 async function fromOptions(args, store, tools) {
   const s = structuredClone(store.settings() ?? defaultSettings());
+  if (store.hub && args.disable) throw new Error('A hub always asks who is there: without that, anybody could use every machine behind it.');
+  if (store.hub && args.quick_tunnel) throw new Error('The address of a quick tunnel changes at every start, and the machines have to find the hub again. Use a tunnel with a fixed address.');
   s.enabled = !args.disable;
   if (args.public_url !== undefined) s.publicUrl = parsePublicUrl(text(args.public_url, 'public-url'));
   if (args.tunnel_token !== undefined) s.tunnel = { mode: 'named', token: text(args.tunnel_token, 'tunnel-token') };
@@ -364,23 +380,24 @@ async function fromOptions(args, store, tools) {
     s.people.push(person);
   }
   if (args.levels !== undefined) person.levels = parseLevels(list(args.levels));
-  if (args.folder !== undefined) person.folders = list(args.folder).map((f) => checkFolder(f, store.home));
+  if (args.machines !== undefined) person.machines = store._existing(list(args.machines));
+  if (args.folder !== undefined && !store.hub) person.folders = list(args.folder).map((f) => checkFolder(f, store.home));
   for (const provider of PROVIDER_NAMES) {
     const login = text(args[provider], provider);
     if (login) person.accounts = { ...person.accounts, [provider]: await findAccount(provider, s.providers[provider], login, tools) };
   }
-  if (!expandLevels(person.levels).includes('shell') && !person.folders.length) {
+  if (!store.hub && !expandLevels(person.levels).includes('shell') && !person.folders.length) {
     throw new Error(`${person.name} has no "shell" permission, so at least one --folder is needed.`);
   }
 
   if (args.org !== undefined) {
     const levels = parseLevels(list(args.org_levels ?? 'read'));
     const folders = list(args.org_folder).map((f) => checkFolder(f, store.home));
-    if (!expandLevels(levels).includes('shell') && !folders.length) throw new Error('--org without the "shell" permission needs at least one --org-folder.');
+    if (!store.hub && !expandLevels(levels).includes('shell') && !folders.length) throw new Error('--org without the "shell" permission needs at least one --org-folder.');
     for (const item of list(args.org)) {
       const [provider, org, more] = item.split(':');
       if (!org || more !== undefined) throw new Error(`--org ${item}: write it as github:NAME or ervisio:NAME.`);
-      s.orgs = [...s.orgs.filter((o) => !(o.provider === provider && o.org.toLowerCase() === org.toLowerCase())), { provider, org, levels, folders }];
+      s.orgs = [...s.orgs.filter((o) => !(o.provider === provider && o.org.toLowerCase() === org.toLowerCase())), { provider, org, levels, folders, ...(args.org_machines === undefined ? {} : { machines: store._existing(list(args.org_machines)) }) }];
     }
   }
   return { settings: s, key: args.key === true ? 'default' : text(args.key, 'key') ?? null, person: person.name };
@@ -409,6 +426,7 @@ export async function applyForm({ store, form, fetch: fetchImpl, tunnelOpen = fa
   const rows = (v) => (Array.isArray(v) ? v : []);
 
   s.enabled = form.enabled === true;
+  if (!s.enabled && store.hub) throw Object.assign(new Error('A hub always asks who is there.'), { field: 'enabled' });
   if (!s.enabled) {
     if (tunnelOpen) throw Object.assign(new Error('A tunnel is open: without a login, everybody would have a shell on this machine. Restart without the tunnel first.'), { field: 'enabled' });
     // Only the switch: turning it off is not the moment to lose the rest.
@@ -417,7 +435,7 @@ export async function applyForm({ store, form, fetch: fetchImpl, tunnelOpen = fa
   }
 
   const { address } = form;
-  if (!['local', 'own', 'named', 'quick'].includes(address)) throw Object.assign(new Error('Choose how this machine is reached.'), { field: 'address' });
+  if (!['local', 'own', 'named', ...(store.hub ? [] : ['quick'])].includes(address)) throw Object.assign(new Error('Choose how this machine is reached.'), { field: 'address' });
   s.publicUrl = address === 'own' || address === 'named'
     ? inField('publicUrl', () => {
       const url = parsePublicUrl(str(form.publicUrl));
@@ -449,7 +467,14 @@ export async function applyForm({ store, form, fetch: fetchImpl, tunnelOpen = fa
     if (!levels.length) throw new Error('Choose at least one permission.');
     return levels;
   });
+  const machinesOf = (row, field) => inField(`${field}.machines`, () => {
+    if (!store.hub) return normaliseMachines(undefined);
+    const machines = store._existing(rows(row.machines));
+    if (!machines.length) throw new Error('Choose at least one machine.');
+    return machines;
+  });
   const foldersOf = (row, levels, field) => inField(`${field}.folders`, () => {
+    if (store.hub) return [];
     const folders = rows(row.folders).map(str).filter(Boolean).map((f) => checkFolder(f, store.home));
     if (!folders.length && !expandLevels(levels).includes('shell')) throw new Error('Without "shell" there has to be at least one folder.');
     return folders;
@@ -476,7 +501,7 @@ export async function applyForm({ store, form, fetch: fetchImpl, tunnelOpen = fa
       accounts[provider] = account;
       if (note) notes.push(note);
     }
-    s.people.push({ was: old?.name ?? null, name, levels, folders: foldersOf(row, levels, field), accounts });
+    s.people.push({ was: old?.name ?? null, name, levels, folders: foldersOf(row, levels, field), machines: machinesOf(row, field), accounts });
   }
   if (!s.people.length) throw Object.assign(new Error('Somebody has to be able to come in: add yourself.'), { field: 'people' });
 
@@ -487,14 +512,15 @@ export async function applyForm({ store, form, fetch: fetchImpl, tunnelOpen = fa
     if (!Object.hasOwn(s.providers, row?.provider)) throw Object.assign(new Error('Turn that sign-in on first.'), { field: `${field}.provider` });
     if (!/^[a-z0-9][a-z0-9._-]*$/i.test(org)) throw Object.assign(new Error('Just its name, as in the address of its page.'), { field: `${field}.org` });
     const levels = levelsOf(row, field);
-    s.orgs.push({ provider: row.provider, org, levels, folders: foldersOf(row, levels, field) });
+    s.orgs.push({ provider: row.provider, org, levels, folders: foldersOf(row, levels, field), machines: machinesOf(row, field) });
   }
 
   store.saveSettings(validateSettings(s));
   return { notes };
 }
 
-export function describeSettings(s) {
+export function describeSettings(s, { hub = false } = {}) {
+  const on = (x) => (hub ? ` on ${x.machines.includes('*') ? 'every machine' : x.machines.join(', ') || 'no machine'}` : '');
   const out = [`authentication  ${s.enabled ? 'required over HTTP' : 'OFF'}`];
   if (!s.enabled) return out;
   const tunnel = s.tunnel?.mode === 'named' ? ' (Cloudflare tunnel)' : s.tunnel?.mode === 'quick' ? 'Cloudflare quick tunnel, new at every start' : '';
@@ -504,9 +530,9 @@ export function describeSettings(s) {
   for (const p of s.people) {
     const accounts = Object.entries(p.accounts).map(([n, a]) => `${a.login} on ${n}${a.id === null ? ' (tied at first sign-in)' : ` (id ${a.id})`}`);
     const where = p.folders.length ? `${p.levels.includes('shell') ? '; clients without shell see' : ' in'} ${p.folders.join(', ')}` : '';
-    out.push(`person          ${p.name}: ${p.levels.join(', ')}${where}${accounts.length ? ` — ${accounts.join(', ')}` : ''}`);
+    out.push(`person          ${p.name}: ${p.levels.join(', ')}${on(p)}${where}${accounts.length ? ` — ${accounts.join(', ')}` : ''}`);
   }
-  for (const o of s.orgs) out.push(`organization    ${o.org} on ${o.provider}: ${o.levels.join(', ')}${o.folders.length ? ` in ${o.folders.join(', ')}` : ''}`);
+  for (const o of s.orgs) out.push(`organization    ${o.org} on ${o.provider}: ${o.levels.join(', ')}${on(o)}${o.folders.length ? ` in ${o.folders.join(', ')}` : ''}`);
   return out;
 }
 
@@ -548,21 +574,28 @@ export async function runSetup({ store, args = {}, input = process.stdin, output
 
   say();
   say(`Saved in ${store.settingsFile}`);
-  for (const line of describeSettings(saved)) say(`  ${line}`);
+  for (const line of describeSettings(saved, store)) say(`  ${line}`);
   if (!saved.enabled) {
     say();
     say('Over HTTP, whoever can reach the port has a shell on this machine.');
     return 0;
   }
 
-  const url = `${saved.publicUrl ?? 'http://127.0.0.1:8787'}/mcp`;
+  const url = `${saved.publicUrl ?? store.localUrl}/mcp`;
   if (answers.key) {
     const { secret } = store.createToken({ name: answers.key, person: answers.person ?? saved.people[0].name });
     say(keyInstructions(secret, saved.tunnel?.mode === 'quick' ? '<the address printed at startup>/mcp' : url));
   }
   say();
-  say('Start the server:');
-  say(`  ${commandName()} --http`);
+  if (store.hub) {
+    say('Start the hub:');
+    say(`  ${commandName()} hub`);
+    say('and make a code for each machine that should join it:');
+    say(`  ${commandName()} hub invite`);
+  } else {
+    say('Start the server:');
+    say(`  ${commandName()} --http`);
+  }
   if (Object.keys(saved.providers).length) {
     say('and connect a client; it opens the browser to sign in:');
     say(`  claude mcp add --transport http terminal ${url}`);
@@ -575,7 +608,7 @@ export function runKeys({ store, args, output = process.stdout }) {
   const say = (line = '') => output.write(`${line}\n`);
   const [, action, id] = args._;
   const settings = store.settings();
-  if (!settings) throw new Error('Run "terminalmcp setup" first.');
+  if (!settings) throw new Error(`Run "terminalmcp ${store.hub ? 'hub ' : ''}setup" first.`);
 
   if (action === 'create') {
     const person = text(args.person, 'person') ?? settings.people[0]?.name;
@@ -583,16 +616,17 @@ export function runKeys({ store, args, output = process.stdout }) {
       name: text(args.name, 'name') ?? 'default',
       person,
       levels: args.levels === undefined ? undefined : parseLevels(list(args.levels)),
+      machines: args.machines === undefined ? undefined : list(args.machines),
       days: args.days === undefined ? 0 : parseDays(text(args.days, 'days')),
     });
     say(`Created "${record.name}" (${record.id}) for ${record.person}: ${record.levels.join(', ')}${record.expiresAt ? `, until ${new Date(record.expiresAt).toISOString().slice(0, 10)}` : ''}`);
-    say(keyInstructions(secret, `${settings.publicUrl ?? 'http://127.0.0.1:8787'}/mcp`));
+    say(keyInstructions(secret, `${settings.publicUrl ?? store.localUrl}/mcp`));
     if (!settings.enabled) say('\nNote: authentication is off, so nobody is asked for it. Run "terminalmcp setup" to turn it on.');
     return 0;
   }
 
   if (action === 'list' || action === undefined) {
-    for (const line of describeSettings(settings)) say(line);
+    for (const line of describeSettings(settings, store)) say(line);
     const { tokens, grants } = store.state();
     const day = (t) => (t ? new Date(t).toISOString().slice(0, 16).replace('T', ' ') : 'never');
     say();

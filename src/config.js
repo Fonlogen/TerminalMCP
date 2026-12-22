@@ -200,10 +200,11 @@ function truthy(v) {
   return /^(1|true|yes|on)$/i.test(String(v).trim());
 }
 
-export function loadConfig({ cwd = process.cwd(), overrides = {} } = {}) {
+/** `files` replaces the usual places to look for a config file. */
+export function loadConfig({ cwd = process.cwd(), overrides = {}, files = null } = {}) {
   let fileCfg = {};
   let sourcePath = null;
-  for (const p of candidatePaths(cwd)) {
+  for (const p of files ?? candidatePaths(cwd)) {
     if (p && existsSync(p)) {
       fileCfg = readJson(p);
       sourcePath = p;

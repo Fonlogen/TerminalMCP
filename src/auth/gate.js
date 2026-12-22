@@ -6,7 +6,7 @@
 // missing or stopped making sense leave the door shut, and so does an open
 // tunnel: nobody turns a login off in order to publish a shell.
 
-export function createGate({ store, make, disabled = false, tunnelOpen = () => false, log = () => {} }) {
+export function createGate({ store, make, disabled = false, always = false, tunnelOpen = () => false, log = () => {} }) {
   let auth = null;
   return () => {
     if (disabled) return null;
@@ -18,7 +18,8 @@ export function createGate({ store, make, disabled = false, tunnelOpen = () => f
       auth ??= make();
       return auth;
     }
-    if (settings?.enabled) {
+    // A hub is a way into other computers: there it is not a choice.
+    if (settings?.enabled || always) {
       if (!auth) log('authentication: required');
       auth ??= make();
       return auth;

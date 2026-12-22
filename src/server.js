@@ -85,6 +85,7 @@ export class Server {
     this.plugins = plugins;
     // Folders no restricted account may be given, however they are configured.
     this.privateDirs = [];
+    this.instructions = INSTRUCTIONS;
     this.monitor = new Monitor();
     // Variables and jobs, by account.
     this.workspaces = new Map();
@@ -171,16 +172,16 @@ export class Server {
    * What a command left running on purpose (`server &`) survives the end of
    * the server, as it would the end of a terminal; it does not survive a block.
    */
-  stopEverything({ leftover = false } = {}) {
+  stopEverything({ leftover = false, before = Infinity } = {}) {
     let jobs = 0;
     for (const ws of this.workspaces.values()) {
       ws.vars.flush();
-      jobs += ws.jobs.killAll('SIGTERM');
+      jobs += ws.jobs.killAll('SIGTERM', before);
     }
     // And what somebody is still waiting for, not just the background jobs.
-    killRuns(() => true, { leftover });
+    killRuns(() => true, { leftover, before });
     // A browser we launched must not outlive the server that launched it.
-    return { jobs, watchers: stopAllWatchers(), browsers: killBrowserSync() };
+    return { jobs, watchers: stopAllWatchers(before), browsers: killBrowserSync(before) };
   }
 
   /**
@@ -222,7 +223,7 @@ export class Server {
             protocolVersion: session.protocolVersion,
             capabilities: { tools: { listChanged: false } },
             serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
-            instructions: INSTRUCTIONS,
+            instructions: this.instructions,
           });
         }
 
@@ -297,7 +298,7 @@ export class Server {
           return complete({
             supportedVersions: [...STATELESS_PROTOCOLS, ...[...SUPPORTED_PROTOCOLS].reverse()],
             capabilities: { tools: {} },
-            instructions: INSTRUCTIONS,
+            instructions: this.instructions,
             ttlMs: 3600000,
             cacheScope: 'public',
           });

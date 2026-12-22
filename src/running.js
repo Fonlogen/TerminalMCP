@@ -25,13 +25,25 @@ export const withCall = (call, work) => context.run(call, work);
 const expecting = new AsyncLocalStorage();
 
 /** Do `work`, and be told of the call it turns out to be. */
-export const expectCall = (tell, work) => expecting.run(tell, work);
+export const expectCall = (tell, work) => {
+  const outer = expecting.getStore();
+  return expecting.run((call) => { outer?.(call); tell(call); }, work);
+};
 export const announce = (call) => expecting.getStore()?.(call);
 
 export const isPartOf = (call, id) => {
   for (let c = call; c; c = c.parent) if (c.id === id) return true;
   return false;
 };
+
+/**
+ * What the owner has put in the way of this call: { check, isOn, keepsOut, letIn, home }.
+ * See ToolView._ask(). Null for the program's own work.
+ */
+export function gateOf(call = currentCall()) {
+  for (let c = call; c; c = c.parent) if (c.gate) return c.gate;
+  return null;
+}
 
 /** Why the current work has to end here, or null. */
 export function haltReason(call = currentCall()) {

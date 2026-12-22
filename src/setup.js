@@ -585,7 +585,12 @@ export async function runSetup({ store, args = {}, input = process.stdin, output
     const ask = new Prompter(input, output);
     try {
       answers = await interview(ask, store, tools);
-      asking = await askApprovals(ask, approvals, say);
+      asking = await askApprovals(ask, approvals, say).catch((err) => {
+        // Answers from a file that was written before there was this question.
+        if (input.isTTY || !ask.closed) throw err;
+        say();
+        return null;
+      });
     } finally {
       ask.close();
     }

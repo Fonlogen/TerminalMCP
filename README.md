@@ -1092,10 +1092,11 @@ node bin/terminalmcp.js approvals off
 ```
 
 Before something dangerous is done, the client has to wait for your yes. You see
-the command as it will run, with the variables filled in, the folder, who wants
-it and why it is asked about, and answer **allow once**, **refuse**, or **allow
-this kind for an hour** (for that client only). It is off until you choose it:
-here, in the panel under *Approvals*, or at the end of `setup`.
+the command as it will run, with the variables filled in, the folder, the shell
+and environment it was given, who wants it and why it is asked about, and answer
+**allow once**, **refuse**, or **allow this kind for an hour** (for that client
+only). It is off until you choose it: here, in the panel under *Approvals*, or at
+the end of `setup`.
 
 | Kind | For example |
 | --- | --- |
@@ -1114,13 +1115,16 @@ here, in the panel under *Approvals*, or at the end of `setup`.
 - **A plan is asked about once.** What can be seen in a `shell_bulk` or
   `tool_bulk` before it starts is one question, before the first step. What only
   shows later is asked about then.
-- **No answer is no.** After 80 seconds the client is told that nothing was run,
+- **No answer is no.** After 50 seconds the client is told that nothing was run,
   and to come back. Your yes still counts if it comes within 10 minutes: the very
-  same call then goes through, once.
+  same call then goes through, once. A yes is for what you were shown. Another
+  folder, shell or variable is another question.
 - **Deleting with `fs_op` is not asked about**, because it can be undone. When it
-  cannot — undo is off, or the folder is too large to keep — it is.
+  cannot — undo is off, the folder is too large, the disk is full — it is.
 - `--kinds delete,git` asks about those only. `ask` and `allow` in
   `~/.terminalmcp/approvals.json`, or in the panel, are patterns of your own.
+  What matches `ask` is not let through for an hour, and `allow` does not reach
+  as far as TerminalMCP's own files.
 - The stop button takes back every question and every permission.
 - If the settings are damaged, what is dangerous does not run.
 - Without a browser: `approvals` lists what is waiting, `approvals allow <id>`
@@ -1130,11 +1134,13 @@ here, in the panel under *Approvals*, or at the end of `setup`.
 panel say how to connect it. Only the account that sent the code can answer. Give
 it a bot of its own: two programs cannot read the messages of the same bot, so
 not the one of the `telegram` plugin. The commands you are asked about go through
-Telegram's servers, without the values of secret variables. Nothing has to be
-reachable from outside for it.
+Telegram's servers, without the values of secret variables and of what looks like
+a secret in the environment. What is too long for a few messages can only be
+refused there, not allowed unseen. Nothing has to be reachable from outside for it.
 
-A hub asks before a command goes to a machine (`hub approvals`), a machine asks
-on its own as well if it is told to.
+With a hub (`hub approvals`), its owner is asked about what is dangerous on any of
+its machines. It is found on the machine, where it is known what will really run,
+and decided at the hub. A machine asks its own owner as well if it is told to.
 
 **What this is not.** It reads commands and recognises what is usually dangerous.
 That stops mistakes, haste and most of what a web page may talk a model into. It
@@ -1552,7 +1558,8 @@ src/monitor.js            calls in progress, recent events, stopping one
 src/running.js            every process that was started, and the checkpoint before each
 src/block.js              the owner's stop button
 src/danger.js             taking a command apart, and what in it is dangerous
-src/approvals.js          asking the owner: questions, answers, Telegram
+src/approvals.js          asking the owner: questions, answers, permissions for an hour
+src/approvals-telegram.js the owner's bot: connecting it, and what it writes
 src/approve.js            where every command passes on its way out
 src/approvals-setup.js    `terminalmcp approvals`, and the question in setup
 src/panel/                the panel: its own listener, and the page
@@ -1592,7 +1599,7 @@ src/tools/*.js            one module per tool group
 skills/terminalmcp/       the skill that teaches a model to use it well
 ```
 
-Roughly 30,000 lines of source, 8,600 lines of tests, zero dependencies.
+Roughly 30,000 lines of source, 9,000 lines of tests, zero dependencies.
 
 ### Implementation notes
 
@@ -1643,7 +1650,7 @@ quietly disappear:
 ## Testing
 
 ```bash
-npm test                 # 1754 assertions
+npm test                 # 1802 assertions
 npm run test:smoke       # stdio protocol, exec, jobs, bulk, files, profiles (102)
 npm run test:guards      # guardrails: readOnly, allowedRoots, deny*         (14)
 npm run test:tools       # extended tools: search, git, fs, archive, bulk   (172)
@@ -1658,7 +1665,7 @@ npm run test:auth        # keys, the OAuth flow, permissions, isolation      (19
 npm run test:panel       # the panel, the stop button, the service           (93)
 npm run test:hub         # several machines, a bad line, a hub gone bad       (120)
 npm run test:undo        # every file tool there and back, random runs of them (133)
-npm run test:approvals   # 270 commands, the questions, Telegram, a hub       (149)
+npm run test:approvals   # 270 commands, the questions, Telegram, a hub       (197)
 ```
 
 The tests spawn the **real server** and speak MCP to it — over stdio for the

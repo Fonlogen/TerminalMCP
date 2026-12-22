@@ -19,7 +19,8 @@ import { hostname } from 'node:os';
 import { join } from 'node:path';
 import process from 'node:process';
 import { LEVELS, labelOf } from '../access.js';
-import { Approvals, CHANNELS, finishPairing, startPairing } from '../approvals.js';
+import { Approvals, CHANNELS, WAIT_SECONDS } from '../approvals.js';
+import { finishPairing, startPairing } from '../approvals-telegram.js';
 import { providerInfo } from '../auth/providers.js';
 import { PROVIDER_NAMES } from '../auth/store.js';
 import { blockedSince, setBlocked } from '../block.js';
@@ -242,7 +243,7 @@ export async function startPanel({
       telegram: s?.telegram ? { bot: s.telegram.bot, who: s.telegram.who } : null,
       ask: s?.ask ?? [],
       allow: s?.allow ?? [],
-      waitSeconds: s?.waitSeconds ?? null,
+      waitSeconds: s?.waitSeconds ?? WAIT_SECONDS,
       isHub: store.hub,
       file: approvals.file,
     };
@@ -415,15 +416,23 @@ export async function startPanel({
       const bot = { token: given, ...(apiBase ? { apiBase } : {}) };
       let begun;
       try { begun = await startPairing(bot); } catch (err) { throw new Problem(400, err.message, 'token'); }
-      pairing = { ...begun, saved: bot };
+      pairing?.stop.abort();
+      pairing = { ...begun, saved: bot, stop: new AbortController() };
       return begun;
+    },
+    /** The page is not waiting for it any more. */
+    unpair() {
+      pairing?.stop.abort();
+      pairing = null;
+      return {};
     },
     /** Asked again and again while the page waits for the owner to write to the bot. */
     async paired({ code }) {
       const p = pairing;
       if (!p || p.code !== code) throw new Problem(404, 'Start again.');
-      const found = await finishPairing(p.saved, p.code, 20000);
-      if (!found || pairing !== p) return { waiting: true };
+      const found = await finishPairing(p.saved, p.code, 10000, { signal: p.stop.signal });
+      if (pairing !== p) throw new Problem(404, 'It was given up on.');
+      if (!found) return { waiting: true };
       pairing = null;
       const before = currentApprovals();
       approvals.save({ ...before, channels: [...new Set([...before.channels ?? [], 'telegram'])], telegram: { ...p.saved, bot: p.name, ...found } });
@@ -463,6 +472,7 @@ export async function startPanel({
   };
 
   // While a page is open, tell it at once when there is something to answer.
+  if (!server) approvals.start();
   let seen = '';
   let looking = null;
   const look = () => {

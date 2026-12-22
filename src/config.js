@@ -140,6 +140,7 @@ export const DEFAULTS = {
     sseReplies: false,
     // An answer that takes longer than this is sent as a stream, to clients
     // that take one, so that a tunnel does not give up on a silent connection.
+    // 0: never.
     slowReplyMs: 20000,
     // Web pages that may call this server from a browser, as origins
     // ("https://app.example.com"). Pages on this machine always may; "*" lets

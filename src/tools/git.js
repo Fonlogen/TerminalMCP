@@ -8,7 +8,7 @@
 import { existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { runArgv } from '../exec.js';
-import { mayRun } from '../approve.js';
+import { askAbout, mayRun } from '../approve.js';
 import { PolicyError, isInside, realPathOf, resolveSafePath, assertCommandAllowed } from '../guards.js';
 import { shapeOutput, truncateMiddle, ms } from '../format.js';
 
@@ -181,7 +181,13 @@ export function createHandlers({ cfg }) {
   async function git(p, args, { write = false, timeout } = {}) {
     const cwd = resolveSafePath(cfg, p.cwd ?? '.', { forWrite: write });
     // Respect the same policy gates as shell_exec: a git write IS a mutation.
-    if (write) await mayRun(cfg, { command: `git ${args.join(' ')}`, argv: ['git', ...args], cwd: p.cwd });
+    const command = { command: `git ${args.join(' ')}`, argv: ['git', ...args], cwd: p.cwd };
+    if (write) await mayRun(cfg, command);
+    // With flags of the caller's, looking can be something else: `branch -D`.
+    else if (p.args?.length) {
+      if (cfg.readOnly && (/^(branches|tags|remotes|stash_list|config_get)$/.test(p.action) || p.args.some((a) => /^(-o|--output)/.test(a)))) throw new PolicyError('Server is in readOnly mode; these flags could change something.');
+      await askAbout(cfg, { text: command.command, argv: command.argv, cwd: p.cwd });
+    }
 
     const run = await runArgv(cfg, {
       file: 'git',
@@ -426,7 +432,7 @@ export function createHandlers({ cfg }) {
         case 'apply': {
           if (!p.patch) throw new Error('apply needs "patch" (unified diff text)');
           const cwd = resolveSafePath(cfg, p.cwd ?? '.', { forWrite: true });
-          assertCommandAllowed(cfg, 'git apply');
+          await mayRun(cfg, { command: ['git apply', ...extra].join(' '), argv: ['git', 'apply', ...extra], cwd: p.cwd });
           const run = await runArgv(cfg, {
             file: 'git',
             args: ['apply', '--verbose', ...extra],

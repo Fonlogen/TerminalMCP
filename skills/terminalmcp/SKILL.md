@@ -16,7 +16,7 @@ still reachable through `shell_exec`.
 ## When the owner is asked
 
 The owner may have chosen to be asked before something dangerous: deleting with a
-command, `sudo`, a forced push, a deploy. Then the call waits for them, up to 80
+command, `sudo`, a forced push, a deploy. Then the call waits for them, up to 50
 seconds.
 
 - `Policy: Not run yet` — nothing happened and nobody has answered. Tell them

@@ -85,14 +85,18 @@ export const didMove = (from, to) => recorder()?.didMove(from, to);
 /** `mkdir -p`. */
 export const makeDir = (abs, options = {}) => (recorder() ? recorder().makeDir(abs, options) : mkdir(abs, { ...options, recursive: true }));
 
-/** Why deleting this could not be undone, or null when it can be. */
-export async function whyLost(abs) {
-  return recorder() ? recorder().whyLost(abs) : 'undo is switched off';
-}
-
-/** Delete a file or a folder with everything in it. Says whether a copy is kept. */
-export async function discard(abs) {
-  if (recorder()) return recorder().discard(abs);
+/**
+ * Delete a file or a folder with everything in it. Says whether a copy is kept.
+ * With `mustKeep`, nothing is deleted when none can be: that is a CannotKeep.
+ */
+export async function discard(abs, { mustKeep = false } = {}) {
+  const r = recorder();
+  if (r) {
+    const before = r.mustKeep;
+    r.mustKeep ||= mustKeep;
+    try { return await r.discard(abs); } finally { r.mustKeep = before; }
+  }
+  if (mustKeep) throw new CannotKeep('undo is switched off');
   await rm(abs, { recursive: true, force: true });
   return false;
 }
@@ -315,7 +319,12 @@ function removeHard(dir) {
 // ------------------------------------------------------------------ one call
 
 /** While undoing: what is there now cannot be kept, so it stays. */
-class CannotKeep extends Error {}
+export class CannotKeep extends Error {
+  constructor(why, path = null) {
+    super(path === null ? why : `${visible(path)} cannot be kept (${why}), so it was left as it is.`);
+    this.why = why;
+  }
+}
 
 class Recorder {
   constructor(history, meta, limit) {
@@ -397,7 +406,7 @@ class Recorder {
   }
 
   _lose(path, why, write = true) {
-    if (this.mustKeep) throw new CannotKeep(`${visible(path)} cannot be kept (${why}), so it was left as it is.`);
+    if (this.mustKeep) throw new CannotKeep(why, path);
     this.notes.push(`${visible(path)} (${why})`);
     if (!write) return;
     try {
@@ -478,15 +487,6 @@ class Recorder {
     for (const path of missing) await this._try(path, async () => this._add({ path, before: { kind: 'none' }, as: 'dir' }));
   }
 
-  async whyLost(path) {
-    const st = await statOf(path);
-    if (!st || st.isSymbolicLink()) return null;
-    if (!st.isDirectory() && !st.isFile()) return 'it is not an ordinary file';
-    const size = st.isDirectory() ? await measure(path) : { cost: cost(st.size), bytes: st.size };
-    if (!size) return `it has more than ${MAX_FILES} files`;
-    return this.cost + size.cost > this.limit ? `${megabytes(size.bytes)} is more than is kept for one change` : null;
-  }
-
   /** Delete by putting it away, which for a large folder is also the quicker way. */
   async discard(abs) {
     let path = abs;
@@ -530,7 +530,7 @@ class Recorder {
         state.why = err.code ?? err.message;
         delete state.blob;
         removeHard(away);
-        if (this.mustKeep) throw new CannotKeep(`${visible(path)} cannot be kept (${state.why}), so it was left as it is.`);
+        if (this.mustKeep) throw new CannotKeep(state.why, path);
         this.notes.push(`${visible(path)} (${state.why})`);
         return false;
       }

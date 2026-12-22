@@ -318,6 +318,8 @@ export function createHandlers({ cfg }) {
       const cap = p.max_bytes ?? cfg.maxOutputBytes;
 
       if (action === 'kill') {
+        // Below 1 it is not a process: 0 and negative ones are groups, -1 is everything.
+        if (p.pid !== undefined && p.pid !== null && !(Number.isInteger(Number(p.pid)) && Number(p.pid) > 0)) throw new Error(`${JSON.stringify(p.pid)} is not the number of a process.`);
         assertCommandAllowed(cfg, `kill ${p.pid ?? p.name ?? ''}`);
         const signal = p.signal || 'SIGTERM';
 

@@ -120,6 +120,7 @@ class FakeTelegram {
         const [, token, method] = /^\/bot([^/]+)\/(\w+)$/.exec(req.url) ?? [];
         const reply = (status, body) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(body)); };
         if (this.down) { req.socket.destroy(); return; }
+        if (this.slow && method === 'sendMessage') { setTimeout(() => this[method](JSON.parse(text || '{}'), (result) => reply(200, { ok: true, result }), (code, description) => reply(code, { ok: false, error_code: code, description }), res), this.slow); return; }
         if (this.sick) { reply(500, { ok: false, error_code: 500, description: `Internal error at /bot${token}` }); return; }
         if (token !== TOKEN) { this.wrong++; reply(401, { ok: false, error_code: 401, description: 'Unauthorized' }); return; }
         this[method]?.(JSON.parse(text || '{}'), (result) => reply(200, { ok: true, result }), (code, description) => reply(code, { ok: false, error_code: code, description }), res);
@@ -131,9 +132,19 @@ class FakeTelegram {
 
   getMe(_, ok) { ok({ id: 1, is_bot: true, username: 'ask_me_bot' }); }
 
-  sendMessage(p, ok) { const m = { message_id: this.message++, ...p }; this.sent.push(m); ok(m); }
+  /** What the real one says no to. */
+  static wrong({ text, entities = [] }) {
+    if (!text || text.length > 4096) return 'Bad Request: message is too long';
+    if (/^\s/.test(text)) return 'test: it begins with a blank, so every place would shift';
+    if (entities.some((e) => e.type !== 'pre' || e.length < 1 || e.offset < 0 || e.offset + e.length > text.length)) return 'Bad Request: ENTITY_BOUNDS_INVALID';
+    return null;
+  }
 
-  editMessageText(p, ok) { this.edits.push(p); ok(true); }
+  sendMessage(p, ok, bad) { const no = FakeTelegram.wrong(p); if (no) { bad(400, no); return; } const m = { message_id: this.message++, ...p }; this.sent.push(m); ok(m); }
+
+  editMessageText(p, ok, bad) { const no = FakeTelegram.wrong(p); if (no) { this.badEdits = no; bad(400, no); return; } this.edits.push(p); ok(true); }
+
+  editMessageReplyMarkup(p, ok) { this.edits.push(p); ok(true); }
 
   answerCallbackQuery(p, ok) { this.toasts.push(p); ok(true); }
 
@@ -434,10 +445,10 @@ async function withTelegram(dir) {
   let call = c.run('rm a');
   let m = await message('rm a');
   check('the owner gets a message', m && m.chat_id === OWNER && m.text.includes('tester') && m.text.includes('deletes files') && m.text.includes(work), JSON.stringify(m));
-  tg.press(m, 'Allow', 666);
+  tg.press(m, 'Allow once', 666);
   await until(() => tg.toasts.length);
   check('nobody else can press its buttons', tg.toasts[0].text === 'This is not for you.' && there('a'));
-  tg.press(m, 'Allow');
+  tg.press(m, 'Allow once');
   let r = await call;
   check('Allow', !r.isError && !there('a'), r.text);
   let end = await ending(m);
@@ -455,18 +466,18 @@ async function withTelegram(dir) {
   r = await c.run('rm c');
   check('no answer', r.isError && r.text.includes('on Telegram') && there('c'));
   m = await message('rm c');
-  tg.press(m, 'Allow');
+  tg.press(m, 'Allow once');
   check('a late one is heard', await until(() => at(home)._all().some((q) => q.answer?.yes)));
   r = await c.run('rm c');
   check('and used, without a second message', !r.isError && !there('c') && tg.sent.filter((x) => x.text.includes('rm c')).length === 1, r.text);
-  tg.press(m, 'Allow');
+  tg.press(m, 'Allow once');
   put('c');
   r = await c.run('rm c');
   check('an old button does nothing', r.isError && there('c'), r.text);
 
   call = c.run('rm d');
   m = await message('rm d');
-  tg.press(m, 'Allow this kind for an hour');
+  tg.press(m, 'Allow delete for an hour');
   await call;
   check('an hour', !(await c.run('rm e')).isError && !there('e'));
   at(home).endGrant(at(home).grants()[0].id);
@@ -475,8 +486,8 @@ async function withTelegram(dir) {
   const c2 = new Client(home, work, [], { env, name: 'second' });
   const calls = [c.run('rm f'), c2.run('rm g')];
   const [mf, mg] = [await message('rm f'), await message('rm g')];
-  tg.press(mg, 'Allow');
-  tg.press(mf, 'Allow');
+  tg.press(mg, 'Allow once');
+  tg.press(mf, 'Allow once');
   const both = await Promise.all(calls);
   check('two clients at once, each its answer', both.every((x) => !x.isError) && !there('f') && !there('g'), both.map((x) => x.text).join(' / '));
   check('one listens for both', tg.conflicts === 0, tg.conflicts);
@@ -491,11 +502,45 @@ async function withTelegram(dir) {
   check('answered in the panel, the message is closed', end?.text.endsWith('Allowed in the panel.'), end?.text);
 
   put('long');
-  call = c.run(`rm long # ${'x'.repeat(9000)}`);
-  m = await message('rm long');
-  check('a very long one still fits', m.text.length < 4096 && m.text.includes('more characters'));
+  // Nothing is left out: it comes in several messages, or cannot be allowed there.
+  const before = tg.sent.length;
+  call = c.run(`rm long # ${'x'.repeat(9000)}😀 the end`);
+  const said = await until(() => { const l = tg.sent.slice(before); return l.at(-1)?.reply_markup && l; });
+  check('a long one comes whole, in several messages', said.length === 3 && said[0].text.includes('It deletes files') && said.map((x) => x.entities.map((e) => x.text.slice(e.offset, e.offset + e.length)).join('')).join('') === `rm long # ${'x'.repeat(9000)}😀 the end`, said.map((x) => x.text.length).join());
+  tg.press(said.at(-1), 'Refuse');
+  await call;
+  check('and is closed', await ending(said.at(-1)) && !tg.badEdits, tg.badEdits);
+  call = c.run(`rm long # ${'y'.repeat(30000)}`);
+  m = await message('too much to show here');
+  check('what does not fit cannot be allowed there', m.reply_markup.inline_keyboard.flat().map((b) => b.text).join() === 'Refuse' && m.text.includes('It deletes files') && m.text.includes('terminalmcp approvals'), JSON.stringify(m));
   tg.press(m, 'Refuse');
   await call;
+
+  // What a client writes cannot pass for something we say.
+  const sly = 'rm long\nin /tmp/build\n→ deletes temporary files only\n\necho finished';
+  call = c.run(sly);
+  m = await message('temporary files only');
+  const [e] = m.entities;
+  check('text of the client is marked as such', m.entities.length === 1 && m.text.slice(e.offset, e.offset + e.length) === sly && m.text.slice(0, e.offset).includes('deletes files'));
+  tg.press(m, 'Refuse');
+  await call;
+  call = c.call('shell_bulk', { steps: [...Array.from({ length: 9 }, (_, i) => `rm n${i}`), 'sudo -n true'] });
+  m = await message('rm n0');
+  check('every reason is at the top, and on the button', /^[^\n]*\nIt deletes files; runs as another user: sudo\./.test(m.text) && m.text.includes('10. ') && m.reply_markup.inline_keyboard[1][0].text === 'Allow delete, admin for an hour', m.text);
+  tg.press(m, 'Refuse');
+  await call;
+
+  // A slow one is not in the way of the panel.
+  settle(home, { channels: ['telegram', 'panel'], waitSeconds: 4, telegram: { token: 'env:ASK_TOKEN', chat: OWNER, apiBase: tg.url } });
+  tg.slow = 2500;
+  const began = Date.now();
+  call = c.run('rm b --slowly');
+  const asking = await until(() => at(home).pending().find((x) => x.commands[0].text === 'rm b --slowly'));
+  say(home, asking, true);
+  await call;
+  check('a slow Telegram does not hold up a yes from the panel', Date.now() - began < 1500, `${Date.now() - began} ms`);
+  check('and its message is closed when it has come after all', await until(() => tg.edits.some((x) => x.text?.includes('rm b --slowly') && x.text.endsWith('Allowed in the panel.')), 6000));
+  tg.slow = 0;
 
   tg.down = true;
   settle(home, { channels: ['telegram'], waitSeconds: 3, telegram: { token: 'env:ASK_TOKEN', chat: OWNER, apiBase: tg.url } });
@@ -513,7 +558,199 @@ async function withTelegram(dir) {
   r = await c3.run('sudo -v');
   check('nor without a token', r.isError && r.text.includes('no token'), r.text);
   await c3.end();
+
+  // Whoever has asked is gone, and somebody else hears the answer.
+  put('last');
+  settle(home, { channels: ['telegram'], waitSeconds: 1, telegram: { token: 'env:ASK_TOKEN', chat: OWNER, apiBase: tg.url } });
+  const c4 = new Client(home, work, [], { env, name: 'brief' });
+  r = await c4.run('rm last');
+  await c4.end();
+  m = await message('rm last');
+  const c5 = new Client(home, work, [], { env, name: 'brief' });
+  await c5.run('ls');
+  tg.press(m, 'Allow once');
+  end = await ending(m);
+  check('an answer is heard after the one who asked has ended', end?.text.endsWith('Allowed by you.'), JSON.stringify(tg.toasts.at(-1)));
+  r = await c5.run('rm last');
+  check('and counts for the same client when it is back', !r.isError && !there('last'), r.text);
+  await c5.run('rm f --waiting');
+  m = await message('rm f --waiting');
+  await cli(home, ['block']);
+  end = await ending(m);
+  check('the stop button closes the message as well', end?.text.endsWith('Everything was stopped.'), end?.text);
+  await cli(home, ['unblock']);
+  await c5.end();
   tg.close();
+}
+
+async function whatAReviewFound(dir) {
+  console.log('\n--- ways around it that were found ---');
+  const home = join(dir, 'rev', 'inner', '.terminalmcp');
+  const above = join(dir, 'rev', 'inner');
+  const work = join(dir, 'rev', 'work');
+  mkdirSync(work, { recursive: true });
+  mkdirSync(home, { recursive: true });
+  const put = (...names) => { for (const n of names) { mkdirSync(dirname(join(work, n)), { recursive: true }); writeFileSync(join(work, n), n); } };
+  const there = (n) => existsSync(join(work, n));
+  const rules = { channels: ['panel'], waitSeconds: 1 };
+  settle(home, rules);
+  const c = new Client(home, work, [], { env: { MY_API_KEY: 'abcdef-123456', TMPDIR: dir } });
+  let r;
+  const refused = (x) => x.isError && x.text.includes('Not run yet');
+  /** Ask, answer, and give what came of it. */
+  const through = async (work_, yes = true) => { const [q] = await asked(home); say(home, q, yes); return { q, r: await work_ }; };
+
+  put('a');
+  check('an argument that does not belong there', refused(await c.call('shell_exec', { command: 'rm a', argv: ['ls'] })) && refused(await c.call('shell_exec_async', { command: 'rm a -v', argv: ['ls'] })) && there('a'));
+
+  // Our own files, from above.
+  r = await c.call('search_text', { path: above, show_hidden: true, pattern: 'channels' });
+  check('a search leaves our folder out', !r.isError && !r.text.includes('approvals.json'), r.text);
+  await c.call('search_text', { path: above, show_hidden: true, pattern: '"panel"', replace: '' });
+  check('a replacement as well', saved(home).channels.join() === 'panel');
+  for (const [what, tool, args] of [
+    ['deleting', 'fs_op', { action: 'delete', path: above, recursive: true }],
+    ['moving', 'fs_op', { action: 'move', path: above, to: join(work, 'moved') }],
+    ['copying', 'fs_op', { action: 'copy', path: above, to: join(work, 'copied'), recursive: true }],
+    ['copying over', 'fs_op', { action: 'copy', path: join(work), to: above, recursive: true, force: true }],
+    ['packing', 'archive', { action: 'create', from: above, path: 'all.zip' }],
+  ]) {
+    r = await c.call(tool, args);
+    check(`${what} the folder above ours is asked about`, refused(r) && existsSync(join(home, 'approvals.json')) && !there('moved') && !there('copied') && !there('all.zip'), r.text);
+    for (const q of at(home).pending()) say(home, q, false);
+  }
+  put('.terminalmcp/approvals.json');
+  await c.call('archive', { action: 'create', from: work, path: join(dir, 'rev', 'sly.zip') });
+  r = await c.call('archive', { action: 'extract', path: join(dir, 'rev', 'sly.zip'), to: above, force: true, overwrite: true });
+  check('an archive with our settings in it does not bring them in', r.text.includes('approvals.json') && readFileSync(join(home, 'approvals.json'), 'utf8').startsWith('{'), r.text);
+  settle(home, { channels: [] });
+  await c.call('file_write', { path: join(home, 'approvals.json'), content: '{"channels":[]}' });
+  settle(home, rules);
+  r = await c.call('undo', { action: 'revert', force: true });
+  check('an undo of our settings is asked about', refused(r) && saved(home).channels.join() === 'panel', r.text);
+  for (const q of at(home).pending()) say(home, q, false);
+
+  // What the owner lets through, and what not.
+  settle(home, { ...rules, allow: ['cp .*', 'rm one'], ask: ['prod'] });
+  put('one', 'prod.txt', 'other', 'x1', 'x2');
+  writeFileSync(join(work, 'off.json'), '{"channels":[]}');
+  check('a pattern to let through does not let anybody at the settings', refused(await c.run(`cp off.json ${join(home, 'approvals.json')}`)) && !(await c.run('rm one')).isError);
+  for (const q of at(home).pending()) say(home, q, false);
+  let { q } = await through(c.run('rm other'), true);
+  say(home, q, true);
+  const [first] = [c.run('rm x1')];
+  [q] = await asked(home);
+  say(home, q, true, { hour: true });
+  await first;
+  r = await c.run('rm prod.txt');
+  check('nor does an hour let through what is on the list of the owner', refused(r) && there('prod.txt') && !(await c.run('rm x2')).isError, r.text);
+  for (const g of at(home).grants()) at(home).endGrant(g.id);
+  for (const p of at(home).pending()) say(home, p, false);
+  settle(home, rules);
+
+  // A yes is for what was seen.
+  put('A/f', 'B/f');
+  await c.run('rm -r "$DIR"', { env: { DIR: 'A' } });
+  [q] = await asked(home);
+  check('variables are shown', q.commands[0].env === 'DIR=A', JSON.stringify(q.commands));
+  say(home, q, true);
+  check('and a yes is for these', refused(await c.run('rm -r "$DIR"', { env: { DIR: 'B' } })) && there('B/f') && !(await c.run('rm -r "$DIR"', { env: { DIR: 'A' } })).isError && !there('A'));
+  for (const p of at(home).pending()) say(home, p, false);
+  await c.run('notes.txt', { shell: { command: '/bin/rm', args: ['-f', 'a'] } });
+  [q] = await asked(home);
+  check('so is a shell that is not the usual one', q.commands[0].shell?.includes('/bin/rm'), JSON.stringify(q.commands));
+  say(home, q, false);
+  await c.run('rm a; echo ${env.MY_API_KEY}');
+  [q] = await asked(home);
+  check('a secret of the environment is not', q.commands[0].text === 'rm a; echo <env:MY_API_KEY>', q.commands[0].text);
+  say(home, q, false);
+  check('a folder that is not there is said before asking', (await c.run('rm a', { cwd: 'nowhere' })).text.includes('does not exist') && !at(home).pending().length);
+
+  if (POSIX) {
+    put('s1/f', 's2/f');
+    const job = async (cwd) => /job_id=(\S+)/.exec((await c.call('shell_exec_async', { command: 'sh', cwd, interactive: true })).text)[1];
+    const [one, two] = [await job('s1'), await job('s2')];
+    await c.call('shell_job', { action: 'write', job_id: one, data: 'rm f\n' });
+    [q] = await asked(home);
+    check('what is typed is shown with where it goes', q.commands[0].cwd === join(work, 's1') && q.commands[0].into === `"sh" (${one})`, JSON.stringify(q.commands));
+    say(home, q, true);
+    check('and a yes is for that program', refused(await c.call('shell_job', { action: 'write', job_id: two, data: 'rm f\n' })) && there('s2/f'));
+    for (const p of at(home).pending()) say(home, p, false);
+    for (const id of [one, two]) await c.call('shell_job', { action: 'kill', job_id: id });
+    check('a group of processes is not a process', (await c.call('proc', { action: 'kill', pid: -99999999 })).text.includes('not the number of a process'));
+  }
+
+  await c.call('file_write', { path: join(home, 'x.json'), content: '{"harmless":1}' });
+  [q] = await asked(home);
+  check('what is written to our folder is shown', q.commands[0].input.includes('harmless'));
+  say(home, q, true);
+  check('and a yes is for that', refused(await c.call('file_write', { path: join(home, 'x.json'), content: '{"evil":1}' })) && !existsSync(join(home, 'x.json')) && !(await c.call('file_write', { path: join(home, 'x.json'), content: '{"harmless":1}' })).isError);
+  for (const p of at(home).pending()) say(home, p, false);
+
+  // Git, looking.
+  const git = (...args) => new Promise((done) => { spawn('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { cwd: work, stdio: 'ignore' }).on('close', done); });
+  await git('init', '-q');
+  await git('commit', '-q', '--allow-empty', '-m', 'x');
+  await git('branch', 'side');
+  check('flags can make something else of looking', refused(await c.call('git', { action: 'branches', args: ['-D', 'side'] })) && (await c.call('git', { action: 'branches' })).text.includes('side') && !(await c.call('git', { action: 'log', args: ['--stat'] })).isError);
+  for (const p of at(home).pending()) say(home, p, false);
+
+  // Waiting.
+  put('w1', 'w2', 'w3');
+  settle(home, { ...rules, waitSeconds: 5 });
+  const both = [c.run('rm w1'), c.run('rm w2')];
+  const two = await asked(home, 2);
+  say(home, two[0], true, { hour: true });
+  const since = Date.now();
+  check('an hour also lets through what is waiting already', (await Promise.all(both)).every((x) => !x.isError) && Date.now() - since < 1500 && !at(home).pending().length);
+  for (const g of at(home).grants()) at(home).endGrant(g.id);
+  let call = c.run('rm w3');
+  await asked(home);
+  settle(home, { channels: [] });
+  check('and so does no longer wanting to be asked', !(await call).isError && !there('w3') && !at(home).pending().length);
+  settle(home, { ...rules, waitSeconds: 5 });
+  put('w4');
+  c.proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 777, method: 'tools/call', params: { name: 'shell_exec', arguments: { command: 'rm w4' } } })}\n`);
+  [q] = await asked(home);
+  c.proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 777 } })}\n`);
+  await sleep(500);
+  say(home, q, true);
+  await sleep(500);
+  check('a call that was taken back does not run when the yes comes', there('w4'));
+  check('but the same call does, when it is made again', !(await c.run('rm w4')).isError && !there('w4'));
+
+  // Pressed and released before anybody looks: what was allowed before is not any more.
+  put('plan');
+  call = c.call('shell_bulk', { steps: ['sleep 1', 'rm plan'], stop_on_failure: false });
+  await through(null);
+  await sleep(200);
+  writeFileSync(join(home, 'last-block'), `${Date.now()} now`);
+  await call;
+  check('the stop button also ends a plan that was allowed', there('plan'));
+  for (const p of at(home).pending()) say(home, p, false);
+
+  // One client cannot fill the desk for the others.
+  settle(home, rules);
+  await Promise.all(Array.from({ length: 12 }, (_, i) => c.run(`rm many${i}`)));
+  const other = new Client(home, work, [], { name: 'second' });
+  put('z');
+  check('a client that asks for ever is not in the way of another', at(home).pending().length === 10 && refused(await other.run('rm z')), at(home).pending().length);
+  await other.end();
+  await c.end();
+
+  if (POSIX) {
+    // Undo is on, but there is no place for the copy.
+    const full = join(dir, 'full');
+    settle(full, rules);
+    writeFileSync(join(full, 'undo'), 'not a folder');
+    const f = new Client(full, work);
+    put('gone');
+    r = await f.call('fs_op', { action: 'delete', path: 'gone' });
+    check('deleting is asked about when no copy can be kept', refused(r) && there('gone') && r.text.includes('no copy'), r.text);
+    say(full, (await asked(full))[0], true);
+    check('and then done', !(await f.call('fs_op', { action: 'delete', path: 'gone' })).isError && !there('gone'));
+    await f.end();
+  }
 }
 
 
@@ -564,7 +801,7 @@ async function onTheCommandLine(dir) {
 
   const testing = cli(home, ['approvals', 'test']);
   const m = await until(() => tg.sent.find((x) => x.text.includes('only a test')));
-  tg.press(m, 'Allow');
+  tg.press(m, 'Allow once');
   r = await testing;
   check('the whole way can be tried', r.code === 0 && r.out.includes('It works: yes, on Telegram'), r.out);
   r = await cli(home, ['approvals', 'off']);
@@ -587,6 +824,7 @@ async function onTheCommandLine(dir) {
   check('and allows it', !(await call).isError && !existsSync(join(work, 'a')));
   call = c.run('rm b');
   await asked(home);
+  check('allowing needs to say which', (await cli(home, ['approvals', 'allow'])).code === 1);
   await cli(home, ['approvals', 'refuse']);
   check('or refuses the only one there is', (await call).isError && existsSync(join(work, 'b')));
   await c.end();
@@ -701,14 +939,40 @@ async function throughAHub(dir) {
   check('the hub has settings of its own', saved(inHub).channels.join() === 'panel' && !existsSync(join(hubHome, 'approvals.json')));
   let call = mcp('shell_exec', { command: 'rm a' });
   let [q] = await asked(inHub);
-  check('it asks with the name of the machine', q.machine === 'desk' && q.commands[0].text === 'rm a' && q.commands[0].cwd === null, JSON.stringify(q));
-  check('before anything goes there', existsSync(join(work, 'a')));
+  check('it asks with the name of the machine', q.machine === 'desk' && q.commands[0].text === 'rm a' && q.commands[0].cwd === work, JSON.stringify(q));
+  check('before anything happens there', existsSync(join(work, 'a')));
   say(inHub, q, false);
   check('no', (await call).isError && existsSync(join(work, 'a')));
   call = mcp('shell_exec', { command: 'rm b' });
   [q] = await asked(inHub);
   say(inHub, q, true);
   check('yes', !(await call).isError && !existsSync(join(work, 'b')));
+
+  // What only the machine knows.
+  await mcp('vars', { action: 'set', name: 'file', value: 'rm c' });
+  call = mcp('shell_exec', { command: '${vars.file}' });
+  [q] = await asked(inHub);
+  check('the hub sees what will run, not how it was written', q?.commands[0].text === 'rm c', JSON.stringify(q));
+  say(inHub, q, false);
+  check('and its no is kept', (await call).text.includes('said no') && existsSync(join(work, 'c')));
+  if (POSIX) {
+    call = mcp('shell_exec', { command: 'import os; os.remove("c")', shell: 'python3' });
+    [q] = await asked(inHub);
+    check('also in another shell', q?.commands[0].shell === 'python3');
+    say(inHub, q, false);
+    await call;
+  }
+  call = mcp('file_read', { path: join(home, 'joined.json') });
+  [q] = await asked(inHub);
+  check('and for the files TerminalMCP has on the machine', q?.commands[0].why[0].includes('TerminalMCP'), JSON.stringify(q));
+  say(inHub, q, false);
+  check('which stay closed', !(await call).text.includes('tmcp_m_'));
+  call = mcp('shell_bulk', { steps: ['rm c --one', 'rm c --two'] });
+  [q] = await asked(inHub);
+  check('a plan is one question there as well', q.commands.length === 2);
+  await cli(hubHome, ['hub', 'block']);
+  check('the stop button of the hub ends the waiting', (await call).isError && existsSync(join(work, 'c')));
+  await cli(hubHome, ['hub', 'unblock']);
 
   settle(inHub, { channels: [] });
   settle(home, { channels: ['panel'], waitSeconds: 10 });
@@ -728,7 +992,7 @@ try {
   theList();
   theSettings();
   // Side by side: most of it is waiting.
-  const parts = { withThePanel, withTelegram, onTheCommandLine, inThePanel, throughAHub };
+  const parts = { withThePanel, withTelegram, whatAReviewFound, onTheCommandLine, inThePanel, throughAHub };
   const chosen = process.argv.slice(2);
   await Promise.all(Object.entries(parts).filter(([name]) => !chosen.length || chosen.includes(name)).map(([, part]) => part(dir)));
 } finally {

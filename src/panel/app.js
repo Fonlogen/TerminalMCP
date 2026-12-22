@@ -215,6 +215,11 @@ function notices() {
 
 // ---------------------------------------------------------- asking the owner
 
+/** Text of a client's. A long one scrolls, and says so: its end matters as much as its beginning. */
+const code = (text) => {
+  const n = text.split('\n').length;
+  return [h('pre', { tabindex: n > 9 ? 0 : null }, text), n > 9 && h('p', { class: 'soft small' }, `${n} lines: scroll to see all of it.`)];
+};
 const nameOf = (x) => `${x.client}${!x.user || x.user === 'local' ? '' : ` (${x.user.replace(/^hub:/, '')})`}`;
 
 function drawAsking() {
@@ -229,14 +234,18 @@ function drawAsking() {
     const buttons = h('div', { class: 'tools' },
       h('button', { type: 'button', class: 'main', onclick: () => reply({ yes: true }) }, 'Allow once'),
       h('button', { type: 'button', onclick: () => reply({ yes: false }) }, 'Refuse'),
-      q.kinds.length > 0 && h('button', { type: 'button', class: 'quiet', onclick: () => reply({ yes: true, hour: true }) }, 'Allow this kind for an hour'));
+      q.kinds.length > 0 && h('button', { type: 'button', class: 'quiet', onclick: () => reply({ yes: true, hour: true }) }, `Allow ${q.kinds.join(', ')} for an hour`));
     return [
       h('li', {},
         h('p', { class: 'title' }, q.test ? 'A test: whatever you press, nothing happens' : `${nameOf(q)} wants to do this${q.machine ? ` on ${q.machine}` : ''}`),
         q.commands.map((c) => h('div', { class: 'command' },
-          h('pre', {}, c.text),
-          c.input && h('div', {}, h('p', { class: 'soft small' }, 'reading'), h('pre', {}, c.input)),
-          h('p', { class: 'small' }, h('strong', {}, c.why.join('; ')), c.cwd && h('span', { class: 'soft' }, ' in ', h('code', {}, c.cwd))))),
+          h('p', { class: 'small' }, h('strong', {}, c.why.join('; ')),
+            c.into && h('span', { class: 'soft' }, ', typed into ', h('code', {}, c.into)),
+            c.cwd && h('span', { class: 'soft' }, ', in ', h('code', {}, c.cwd)),
+            c.shell && h('span', { class: 'soft' }, ', with the shell ', h('code', {}, c.shell))),
+          code(c.text),
+          c.env && [h('p', { class: 'soft small' }, 'with these variables'), code(c.env)],
+          c.input && [h('p', { class: 'soft small' }, c.inputIs ?? 'it reads'), code(c.input)])),
         h('div', { class: 'head' }, buttons, time)),
       (now) => { time.textContent = `asked ${ago(now.at)}`; },
     ];
@@ -274,6 +283,8 @@ async function approvals() {
       draw();
     } catch (err) {
       if (err.status === 401) return;
+      // As it is, not as it was meant to be.
+      if (!field) put();
       const at = field ?? box.querySelector('fieldset');
       at.append(h('p', { class: 'error', role: 'alert' }, err.message));
       said.textContent = 'Not saved.';
@@ -307,7 +318,7 @@ async function approvals() {
       ...(on ? [
         h('fieldset', {}, h('legend', {}, 'Ask before'),
           h('div', { class: 'checks' }, data.kinds.map((k) => h('label', { class: 'check' },
-            h('input', { type: 'checkbox', checked: k.on, disabled: k.fixed, onchange: () => change({ kinds: data.kinds.filter((x) => (x === k ? !x.on : x.on)).map((x) => x.name) }) }),
+            h('input', { type: 'checkbox', checked: k.on, disabled: k.fixed, onchange: () => change({ kinds: data.kinds.filter((x) => (x.name === k.name ? !x.on : x.on)).map((x) => x.name) }) }),
             h('span', {}, k.label, k.fixed && h('small', {}, 'Always. It is what guards the rest.')))))),
         h('fieldset', {}, h('legend', {}, 'Patterns of your own'),
           list('ask', 'Ask about these as well', 'One regular expression per line. A command with it anywhere is asked about.'),
@@ -319,7 +330,7 @@ async function approvals() {
     h('h1', {}, 'Ask before something dangerous'),
     h('p', { class: 'soft' }, data.isHub
       ? 'Before a command goes to a machine. A machine can ask on its own as well: that is set there.'
-      : `Clients have to wait for your yes: all of them, also those on this machine that start the server themselves. After ${data.waitSeconds ?? 80} seconds they are told to come back, and your yes still counts for 10 minutes.`),
+      : `Clients have to wait for your yes: all of them, also those on this machine that start the server themselves. After ${data.waitSeconds} seconds they are told to come back, and your yes still counts for 10 minutes.`),
     box, said,
     h('p', { class: 'soft small' }, 'It reads the commands and stops mistakes. It is no wall against a client that runs commands and wants to hide one: for that, give it fewer permissions.')),
   h('section', { id: 'let-through', hidden: true }, h('h2', {}, 'Let through for now'), h('div', { class: 'card', id: 'grants' }))];
@@ -358,10 +369,12 @@ function connectBot(done) {
         h('p', { class: 'soft', role: 'status' }, 'Waiting for your message. Whoever sends it is the one who will be asked.'),
         h('div', { class: 'tools' }, h('a', { class: 'button', href: begun.link, target: '_blank', rel: 'noreferrer' }, 'Open Telegram here'), closeButton('Cancel')));
       dialog(here);
+      const watch = setInterval(() => { if (!here.isConnected || !$('dialog').open) { clearInterval(watch); call('unpair', {}).catch(() => {}); } }, 300);
       while (here.isConnected && $('dialog').open) {
         let out;
-        try { out = await call('paired', { code: begun.code }); } catch (err) { if (here.isConnected && err.status !== 401) tell('It did not work', err.message); return; }
+        try { out = await call('paired', { code: begun.code }); } catch (err) { clearInterval(watch); if (here.isConnected && err.status !== 401) tell('It did not work', err.message); return; }
         if (out.waiting) continue;
+        clearInterval(watch);
         state = out.state;
         done(out.approvals);
         draw();

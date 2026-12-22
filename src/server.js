@@ -12,7 +12,7 @@ import { JobManager } from './jobs.js';
 import { authHome } from './home.js';
 import { Monitor } from './monitor.js';
 import { blockCommand } from './block.js';
-import { drain, killRuns } from './running.js';
+import { drain, expectCall, killRuns } from './running.js';
 import { Approvals } from './approvals.js';
 import { History } from './undo.js';
 import { ToolView } from './view.js';
@@ -304,9 +304,16 @@ export class Server {
           return result(id, { prompts: [] });
 
         case 'tools/call':
-          return await this.callTool(id, params, principal, session.clientInfo);
+          return await this.callTool(id, params, principal, session.clientInfo, session.calls ??= new Map());
 
-        case 'notifications/cancelled':
+        case 'notifications/cancelled': {
+          // What runs is not ended by this. What waits for the owner is: nobody
+          // would hear what came of it.
+          const call = session.calls?.get(params?.requestId);
+          if (call) call.gone = true;
+          return null;
+        }
+
         case 'notifications/roots/list_changed':
           return null;
 
@@ -375,12 +382,12 @@ export class Server {
     }
   }
 
-  async callTool(id, params, principal = null, clientInfo = null) {
+  async callTool(id, params, principal = null, clientInfo = null, calls = null) {
     const view = this.viewFor(principal);
     // Nobody has proved anything here: it is what the client calls itself.
     const name = String(clientInfo?.name ?? 'unknown client').slice(0, 80);
     const who = principal ?? { id: `open:${name}`, user: LOCAL_USER, client: name, via: 'open' };
-    const out = await view.call(params?.name, params?.arguments ?? {}, who);
+    const out = await expectCall((call) => { calls?.set(id, call); }, () => view.call(params?.name, params?.arguments ?? {}, who)).finally(() => calls?.delete(id));
     if (!out) {
       return errorResponse(
         id,

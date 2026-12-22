@@ -6,19 +6,23 @@
 // questions and answers are files in a folder of the owner's:
 //
 //   approvals.json              what is asked about, and where
-//   approvals/<id>.json         a question
+//   approvals/<id>.json         a question. When it was last asked is its date
 //   approvals/<id>.answer       yes or no, by whom
-//   approvals/grants            "and don't ask again for an hour"
+//   approvals/<id>.sent         its message on Telegram, until that is closed
+//   approvals/<id>.grant        "and don't ask again for an hour"
 //   approvals/telegram.lock     who is listening to the bot; it can be one only
 //   approvals/telegram.offset   how far that one has got, and with which bot
+//
+// Each is written by one side and as a whole, and what may happen once — using
+// a yes, closing a message — is done by whoever manages to delete the file.
 //
 // No answer is no. A question stays open for a while after the call has given
 // up waiting for it, so that a late yes is not lost: the client is told to make
 // the same call again, and then it is let through, once.
 
-import { createHash, randomBytes, randomInt } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import {
-  mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync,
+  linkSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync,
 } from 'node:fs';
 import { hostname } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -26,7 +30,8 @@ import process from 'node:process';
 import { isLoopbackName } from './auth/store.js';
 import { lastBlock } from './block.js';
 import { KINDS, dangersOf } from './danger.js';
-import { isInside, realPathOf } from './guards.js';
+import { buttonsFor, compose, telegram } from './approvals-telegram.js';
+import { isOwnFile, realPathOf } from './guards.js';
 import { resolveSecret } from './plugins.js';
 import { tester } from './regex.js';
 import { PolicyError } from './policy.js';
@@ -34,36 +39,68 @@ import { currentCall, haltReason } from './running.js';
 import { visible } from './undo.js';
 
 export const CHANNELS = ['panel', 'telegram'];
-/** How long a call waits. Below what proxies and clients allow for an answer. */
-const WAIT_SECONDS = 80;
+/** How long a call waits. Clients give up on an answer after a minute, many of them. */
+export const WAIT_SECONDS = 50;
 /** How long a question can be answered, and a yes be used, after it was last asked. */
 const OPEN_MS = 10 * 60 * 1000;
 const HOUR_MS = 60 * 60 * 1000;
 /** How long a no that has been passed on still counts. */
 const HEARD_MS = 60 * 1000;
 const LOCK_STALE_MS = 45 * 1000;
+const LOOK_MS = 1000;
+/** Of one client, and of all together. */
+const MAX_EACH = 10;
 const MAX_OPEN = 50;
 
 const ID_RE = /^[a-f0-9]{12}$/;
+const rest = (ms) => new Promise((r) => { setTimeout(r, ms); });
 
 const readJson = (file) => JSON.parse(readFileSync(file, 'utf8'));
 const readJsonIfThere = (file) => {
   try { return readJson(file); } catch { return null; }
 };
+const besides = (file) => `${file}.${process.pid}.${randomBytes(3).toString('hex')}.tmp`;
+const inWords = (value) => (typeof value === 'string' ? value : `${JSON.stringify(value, null, 2)}\n`);
+
 function writeWhole(file, value) {
-  const tmp = `${file}.${process.pid}.${randomBytes(3).toString('hex')}.tmp`;
-  writeFileSync(tmp, typeof value === 'string' ? value : `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
+  const tmp = besides(file);
+  writeFileSync(tmp, inWords(value), { mode: 0o600 });
   renameSync(tmp, file);
 }
+
+/** The same, for a file that must not be there yet. False when it is. */
+function writeFirst(file, value) {
+  const tmp = besides(file);
+  writeFileSync(tmp, inWords(value), { mode: 0o600 });
+  try {
+    linkSync(tmp, file);
+    return true;
+  } catch (err) {
+    if (err.code === 'EEXIST') return false;
+    // No hard links on this file system.
+    try {
+      writeFileSync(file, inWords(value), { flag: 'wx', mode: 0o600 });
+      return true;
+    } catch (second) {
+      if (second.code === 'EEXIST') return false;
+      throw second;
+    }
+  } finally {
+    rmSync(tmp, { force: true });
+  }
+}
+
+const hash = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+/** This run of the program: two clients of the same name are not one if they have started a server each. */
+const RUN = randomBytes(8).toString('hex');
 
 // ----------------------------------------------------------------- what is set
 
 const patterns = (list, what) => {
   if (list === undefined) return [];
-  if (!Array.isArray(list)) throw new Error(`"${what}" must be a list of patterns`);
-  return list.map((p) => {
-    try { return String(p); } catch { throw new Error(`"${what}" has something that is not a pattern`); }
-  });
+  if (!Array.isArray(list) || list.some((p) => typeof p !== 'string')) throw new Error(`"${what}" must be a list of patterns`);
+  for (const p of list) try { new RegExp(p, 'i'); } catch (err) { throw new Error(`"${what}": ${err.message}`); }
+  return list;
 };
 
 export function validateApprovals(raw) {
@@ -83,7 +120,6 @@ export function validateApprovals(raw) {
     allow: patterns(raw.allow, 'allow'),
     telegram: null,
   };
-  for (const [what, list] of [['ask', out.ask], ['allow', out.allow]]) for (const p of list) try { new RegExp(p, 'i'); } catch (err) { throw new Error(`"${what}": ${err.message}`); }
   if (raw.telegram) {
     const { token, chat, bot = null, who = null, apiBase } = raw.telegram;
     if (typeof token !== 'string' || !token) throw new Error('"telegram" has no token');
@@ -100,82 +136,105 @@ function checkApiBase(value) {
   if (url.protocol !== 'https:' && !isLoopbackName(url.hostname)) throw new Error('"telegram.apiBase" must be https');
 }
 
-// -------------------------------------------------------------------- telegram
+// ----------------------------------------------------------- what is dangerous
 
-/** One request to the Bot API. The token is in the address, so that is never in a message. */
-async function telegram({ token, apiBase = 'https://api.telegram.org' }, method, params = {}, { timeout = 15000, signal } = {}) {
-  const secret = resolveSecret(token);
-  if (!secret) throw new Error('Telegram: there is no token; the environment variable it is in is not set');
-  const control = new AbortController();
-  const timer = setTimeout(() => control.abort(), timeout);
-  const stop = () => control.abort();
-  signal?.addEventListener('abort', stop);
-  let res;
-  let json;
-  try {
-    res = await fetch(`${apiBase.replace(/\/+$/, '')}/bot${secret}/${method}`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(params), redirect: 'error', signal: control.signal,
-    });
-    json = await res.json().catch(() => null);
-  } catch (err) {
-    if (signal?.aborted) throw Object.assign(new Error('stopped'), { stopped: true });
-    throw new Error(`Telegram cannot be reached (${control.signal.aborted ? 'it does not answer' : err.cause?.code ?? 'no connection'})`);
-  } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener('abort', stop);
-  }
-  if (json?.ok) return json.result;
-  const why = String(json?.description ?? `it answered ${res.status}`).split(secret).join('<token>');
-  throw Object.assign(new Error(`Telegram: ${res.status === 401 || res.status === 404 ? 'the token is not that of a bot' : why}`), { status: res.status });
-}
-
-/**
- * The first half of connecting a bot: who it is, and a code that the owner has
- * to send it. Whoever sends that is who will be asked.
- */
-export async function startPairing(bot) {
-  const me = await telegram(bot, 'getMe');
-  const code = String(randomInt(10 ** 7, 10 ** 8));
-  // What is queued from before is not an answer to this.
-  await telegram(bot, 'getUpdates', { offset: -1, timeout: 0 });
-  return { name: me.username, code, link: `https://t.me/${me.username}?start=${code}` };
-}
-
-/** The other half. Resolves to { chat, who } or, when nothing has come in time, null. */
-export async function finishPairing(bot, code, ms = 25000) {
-  const until = Date.now() + ms;
-  let offset;
-  while (Date.now() < until) {
-    let updates;
-    try {
-      updates = await telegram(bot, 'getUpdates', { offset, timeout: Math.max(0, Math.min(10, Math.floor((until - Date.now()) / 1000))), allowed_updates: ['message'] }, { timeout: 20000 });
-    } catch (err) {
-      // Somebody is still listening for answers with this bot; they will let go.
-      if (err.status !== 409 || /webhook/i.test(err.message)) throw err;
-      await new Promise((r) => setTimeout(r, 1000));
-      continue;
-    }
-    for (const u of updates) {
-      offset = u.update_id + 1;
-      const m = u.message;
-      if (m?.chat?.type !== 'private' || m.from?.id !== m.chat.id || !new RegExp(`(^|\\s)${code}\\s*$`).test(m.text ?? '')) continue;
-      await telegram(bot, 'getUpdates', { offset, timeout: 0 }).catch(() => {});
-      await telegram(bot, 'sendMessage', { chat_id: m.chat.id, text: `Connected. I will ask you here before a client does something dangerous on ${hostname()}.` });
-      return { chat: m.chat.id, who: visible([m.from.first_name, m.from.last_name].filter(Boolean).join(' ') || m.from.username || String(m.from.id)).slice(0, 80) };
-    }
-    if (!updates.length) await new Promise((r) => setTimeout(r, 300));
-  }
-  return null;
-}
-
-// ------------------------------------------------------------------ the engine
-
-const cut = (text, max) => (text.length > max ? `${text.slice(0, max)}… (${text.length - max} more characters)` : text);
 /** A pattern of the owner's against text of a client's. One that takes too long decides for asking. */
 const matches = (pattern, text, otherwise) => {
   try { return tester(new RegExp(pattern, 'i'))(text); } catch { return otherwise; }
 };
-const hash = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const same = (value) => (value === undefined ? null : value);
+
+/**
+ * What of these is worth asking about, by these rules: [{ id, thing, why, kinds, own }].
+ *
+ * A thing is a command with everything that decides what it does — the folder,
+ * the shell, the variables, what it reads, the job it is typed into — and `id`
+ * stands for all of that. A yes is for an id, never just for a text.
+ */
+export function judge(things, rules, { home, from }) {
+  const out = [];
+  for (const thing of things) {
+    const { text, argv, shell, cwd, env, stdin, typed, job, given } = thing;
+    const input = stdin === undefined || stdin === null ? null : String(stdin);
+    const vars = Object.entries(env ?? {}).map(([k, v]) => [k, String(v)]).sort(([a], [b]) => (a < b ? -1 : 1));
+    const id = hash([text, same(argv), same(cwd), same(thing.shellName), vars, input, Boolean(typed), same(job?.id), same(given?.kind)]);
+    const found = given ? [given] : dangersOf(argv ?? text, { shell, stdin: input, typed, home });
+    if (typeof cwd === 'string' && cwd && isOwnFile(home, realPathOf(resolve(from, cwd)))) found.push({ kind: 'self', why: 'runs in the folder where TerminalMCP keeps its settings and keys' });
+    let kept = found.filter((d) => rules.kinds.includes(d.kind));
+    let own = rules.ask.some((p) => matches(p, text, true) || (input !== null && matches(p, input, true)));
+    // The owner's word, for the whole of it — except for what that word is kept in.
+    if (input === null && rules.allow.some((p) => matches(`^(?:${p})$`, text, false))) {
+      kept = kept.filter((d) => d.kind === 'self');
+      own = false;
+    }
+    if (!kept.length && !own) continue;
+    out.push({ id, thing, input, vars, own, kinds: kept.map((d) => d.kind), why: [...kept.map((d) => d.why), ...(own ? ['is on your own list'] : [])] });
+  }
+  return out;
+}
+
+const SECRET_NAME = /KEY|TOKEN|SECRET|PASS|CREDENTIAL|PRIVATE|COOKIE|DSN|AUTH(?!OR)/i;
+
+/** The environment has secrets of its own, and `${env.NAME}` puts them into commands. */
+function withoutSecrets(text) {
+  let out = text;
+  for (const [name, value] of Object.entries(process.env)) {
+    if (!value || value.length < 8 || !out.includes(value)) continue;
+    if (SECRET_NAME.test(name) || /:\/\/[^/\s]*:[^/\s]*@/.test(value)) out = out.split(value).join(`<env:${name}>`);
+  }
+  return out;
+}
+
+/**
+ * What the owner gets to see of these. Line breaks stay, or a script would be
+ * hard to read; the rest of what could make it look like something else does
+ * not.
+ */
+export function present(dangers, { scrub = (t) => t, from }) {
+  const show = (t) => withoutSecrets(scrub(String(t))).split('\n').map(visible).join('\n');
+  return dangers.map(({ thing, input, vars, why }) => ({
+    text: show(thing.text),
+    why,
+    cwd: show(thing.job?.cwd ?? resolve(from, thing.cwd ?? '.')),
+    shell: thing.shellName ? show(typeof thing.shellName === 'string' ? thing.shellName : JSON.stringify(thing.shellName)) : null,
+    env: vars.length ? show(vars.map(([k, v]) => `${k}=${v}`).join('\n')) : null,
+    input: input === null || input === '' ? null : show(input),
+    ...(thing.inputIs ? { inputIs: thing.inputIs } : {}),
+    into: thing.job ? show(`"${thing.job.command}" (${thing.job.name})`) : null,
+  }));
+}
+
+/**
+ * Which of these have had their yes within a call: several steps of one are
+ * asked about together, and then each is started on its own.
+ */
+export class Allowed {
+  constructor(home) {
+    this.home = home;
+    this.calls = new WeakMap();
+  }
+
+  without(top, dangers) {
+    const has = top && this.calls.get(top);
+    const since = lastBlock(this.home) ?? 0;
+    return has ? dangers.filter((d) => !(has.get(d.id) > since)) : dangers;
+  }
+
+  add(top, dangers) {
+    if (!top) return;
+    if (!this.calls.has(top)) this.calls.set(top, new Map());
+    for (const d of dangers) this.calls.get(top).set(d.id, Date.now());
+  }
+}
+
+/** The call that a step is part of. */
+export function topOf(call) {
+  let top = call;
+  while (top?.parent) top = top.parent;
+  return top ?? null;
+}
+
+// ------------------------------------------------------------------ the engine
 
 export class Approvals {
   constructor({ home, log = () => {}, told = () => {}, command = 'terminalmcp', from = () => process.cwd() }) {
@@ -189,9 +248,11 @@ export class Approvals {
     // What came of a question, for the audit log and the panel.
     this.told = told;
     this.cache = null;
+    this.allowed = new Allowed(home);
     this.listening = null;
-    // Asked by this process and not over yet: id -> what to do when it is.
-    this.mine = new Map();
+    // Messages on their way to Telegram, and which questions they are for.
+    this.work = new Set();
+    this.sending = new Map();
     this.outcomes = new Map();
   }
 
@@ -221,6 +282,17 @@ export class Approvals {
     try { return Boolean(this.settings()?.channels.length); } catch { return true; }
   }
 
+  /** What is asked about, for whoever has to look for it. Null when nothing is. */
+  rules() {
+    try {
+      const s = this.settings();
+      return s?.channels.length ? { kinds: s.kinds, ask: s.ask, allow: s.allow } : null;
+    } catch {
+      // Whoever broke it, asking was wanted. What is harmless may go on.
+      return { kinds: Object.keys(KINDS), ask: [], allow: [] };
+    }
+  }
+
   save(raw) {
     const value = validateApprovals(raw);
     mkdirSync(this.home, { recursive: true, mode: 0o700 });
@@ -231,18 +303,24 @@ export class Approvals {
 
   // --------------------------------------------------------------- the files
 
-  _read(id) {
+  _path(id, end) { return join(this.dir, `${id}.${end}`); }
+
+  /** A question as it is, or null. What was open when the stop button was pressed is over, a yes included. */
+  _read(id, { stopped = false } = {}) {
     if (typeof id !== 'string' || !ID_RE.test(id)) return null;
-    const q = readJsonIfThere(join(this.dir, `${id}.json`));
-    // What was open when the stop button was pressed is over, a yes included.
-    if (!q || q.at <= (lastBlock(this.home) ?? 0)) return null;
-    return { ...q, answer: readJsonIfThere(join(this.dir, `${id}.answer`)) };
+    const file = this._path(id, 'json');
+    let q;
+    try { q = { ...readJson(file), until: statSync(file).mtimeMs + OPEN_MS }; } catch { return null; }
+    if (!stopped && q.at <= (lastBlock(this.home) ?? 0)) return null;
+    return { ...q, answer: readJsonIfThere(this._path(id, 'answer')) };
   }
 
-  _all() {
-    let names;
-    try { names = readdirSync(this.dir); } catch { return []; }
-    return names.filter((n) => n.endsWith('.json')).map((n) => this._read(n.slice(0, -5))).filter(Boolean);
+  _names() {
+    try { return readdirSync(this.dir); } catch { return []; }
+  }
+
+  _all(options) {
+    return this._names().filter((n) => n.endsWith('.json')).map((n) => this._read(n.slice(0, -5), options)).filter(Boolean);
   }
 
   /** What is waiting for an answer, oldest first. */
@@ -251,35 +329,38 @@ export class Approvals {
     return this._all().filter((q) => !q.answer && q.until > now).sort((a, b) => a.at - b.at);
   }
 
+  /** Take what nobody will come back for. */
   _tidy() {
-    for (const name of readdirSync(this.dir)) {
+    const now = Date.now();
+    for (const name of this._names()) {
       const [id, end] = name.split('.');
-      if (!ID_RE.test(id) || !['json', 'answer'].includes(end)) continue;
-      const q = this._read(id);
-      if (q && q.until > Date.now() - HOUR_MS && !(q.answer && q.answer.until < Date.now())) continue;
-      // It may be being written this moment.
-      try { if (Date.now() - statSync(join(this.dir, name)).mtimeMs > 5000) this._forget(id); } catch { /* gone already */ }
+      try {
+        const age = now - statSync(join(this.dir, name)).mtimeMs;
+        if (name.endsWith('.tmp') ? age > 60000 : end === 'grant' ? age > HOUR_MS : ID_RE.test(id) && ['json', 'answer', 'sent'].includes(end) && age > HOUR_MS) rmSync(join(this.dir, name), { force: true });
+      } catch { /* gone already */ }
     }
   }
 
   _forget(id) {
-    for (const end of ['json', 'answer']) rmSync(join(this.dir, `${id}.${end}`), { force: true });
+    for (const end of ['json', 'answer']) rmSync(this._path(id, end), { force: true });
+  }
+
+  /** It is over without an answer: say so where it was asked. */
+  _end(id, outcome) {
+    this._forget(id);
+    this._close(id, outcome);
   }
 
   /** The owner's word. False when there is nothing (any more) to say it to. */
   answer(id, { yes, hour = false, by }) {
     const q = this._read(id);
-    if (!q || q.answer || q.until <= Date.now()) return false;
-    try {
-      writeFileSync(join(this.dir, `${id}.answer`), JSON.stringify({ yes: yes === true, by, at: Date.now(), until: Date.now() + OPEN_MS }), { flag: 'wx', mode: 0o600 });
-    } catch (err) {
-      if (err.code === 'EEXIST') return false;
-      throw err;
-    }
-    if (yes === true && hour && q.kinds.length) {
-      const now = Date.now();
-      this._writeGrants([...this.grants(), { id: randomBytes(4).toString('hex'), whose: q.whose, client: q.client, user: q.user, machine: q.machine ?? null, kinds: q.kinds, at: now, until: now + HOUR_MS }]);
-    }
+    const now = Date.now();
+    if (!q || q.answer || q.until <= now) return false;
+    const grant = yes === true && hour && q.kinds.length > 0;
+    const outcome = `${yes === true ? 'Allowed' : 'Refused'} ${by === 'Telegram' ? 'by you' : `in the ${by}`}${grant ? `, and so is ${q.kinds.join(', ')} by this client for an hour` : ''}.`;
+    if (!writeFirst(this._path(id, 'answer'), { yes: yes === true, by, at: now, until: now + OPEN_MS, outcome })) return false;
+    if (grant) writeWhole(this._path(randomBytes(6).toString('hex'), 'grant'), { whose: q.grantee, client: q.client, user: q.user, machine: q.machine ?? null, kinds: q.kinds, at: now, until: now + HOUR_MS });
+    this._close(id, outcome);
     return true;
   }
 
@@ -287,165 +368,167 @@ export class Approvals {
 
   /** What is let through for now. The stop button ends all of it. */
   grants() {
-    const list = readJsonIfThere(join(this.dir, 'grants'));
     const since = lastBlock(this.home) ?? 0;
-    return (Array.isArray(list) ? list : []).filter((g) => g.until > Date.now() && g.at > since);
+    return this._names().filter((n) => n.endsWith('.grant') && ID_RE.test(n.slice(0, -6)))
+      .map((n) => ({ ...readJsonIfThere(join(this.dir, n)), id: n.slice(0, -6) }))
+      .filter((g) => g.until > Date.now() && g.at > since)
+      .sort((a, b) => a.at - b.at);
   }
 
-  _writeGrants(list) { writeWhole(join(this.dir, 'grants'), list); }
-
   endGrant(id) {
-    const list = this.grants();
-    this._writeGrants(list.filter((g) => g.id !== id));
-    return list.some((g) => g.id === id);
+    if (typeof id !== 'string' || !ID_RE.test(id)) return false;
+    try { unlinkSync(this._path(id, 'grant')); return true; } catch { return false; }
+  }
+
+  _isGranted(grantee, kinds) {
+    return this.grants().some((g) => g.whose === grantee && kinds.every((k) => g.kinds.includes(k)));
   }
 
   // ---------------------------------------------------------------- asking
 
-  /** What of these is worth asking about: [{ id, text, cwd, input, why: [], kinds: [] }]. */
-  _dangers(things, s, windows) {
-    const out = [];
-    for (const { text, argv, shell, shellName, cwd, stdin, typed, why: given } of things) {
-      // Where it runs is part of what it does: `rm -rf *` is not one command.
-      const id = hash([text, cwd ?? null, shellName ?? null, stdin ?? null]);
-      const input = stdin === undefined || stdin === null ? null : String(stdin);
-      if (input === null && !given && s.allow.some((p) => matches(`^(?:${p})$`, text, false))) continue;
-      const found = given ? [given] : dangersOf(argv ?? text, { shell, stdin: input, typed, home: this.home, ...(windows === undefined ? {} : { windows }) });
-      if (typeof cwd === 'string' && cwd && isInside(realPathOf(this.home), realPathOf(resolve(this.from(), cwd)))) found.push({ kind: 'self', why: 'runs in the folder where TerminalMCP keeps its settings and keys' });
-      const kept = found.filter((d) => s.kinds.includes(d.kind));
-      if (s.ask.some((p) => matches(p, text, true))) kept.push({ kind: null, why: 'is on your own list' });
-      if (kept.length) out.push({ id, text, cwd: typeof cwd === 'string' ? cwd : null, input, why: kept.map((d) => d.why), kinds: kept.map((d) => d.kind).filter(Boolean) });
-    }
-    return out;
+  /**
+   * Return when these commands may run, throw when they may not. `scrub` takes
+   * secrets out of what is shown.
+   */
+  async check(things, { call = currentCall(), scrub } = {}) {
+    if (!things.length) return;
+    const rules = this.rules();
+    if (!rules) return;
+    const top = topOf(call);
+    const from = this.from();
+    const dangers = this.allowed.without(top, judge(things, rules, { home: this.home, from }));
+    if (!dangers.length) return;
+    await this.decide({
+      ids: dangers.map((d) => d.id),
+      kinds: [...new Set(dangers.flatMap((d) => d.kinds))],
+      own: dangers.some((d) => d.own),
+      commands: present(dangers, { scrub, from }),
+      tool: call?.shown?.tool ?? null,
+    }, { call });
+    this.allowed.add(top, dangers);
   }
 
-  /**
-   * Return when these commands may run, throw when they may not. `call` is the
-   * one they are part of, `scrub` takes secrets out of what is shown.
-   */
-  async check(things, { call = currentCall(), scrub = (t) => t, machine = null, windows } = {}) {
-    if (!things.length) return;
+  /** Have it decided, whoever has found it: this process, or a machine of a hub. */
+  async decide({ ids, kinds, own, commands, tool }, { call = currentCall(), machine = null } = {}) {
     let s;
     try {
       s = this.settings();
-      if (!s?.channels.length) return;
     } catch (err) {
-      // Whoever broke it, asking was wanted. What is harmless may go on.
-      s = { channels: [], kinds: Object.keys(KINDS), ask: [], allow: [], broken: err.message };
+      throw new PolicyError(`This needs the owner's approval, and the settings for that cannot be read: ${err.message}`);
     }
-    let top = call;
-    while (top?.parent) top = top.parent;
-    const dangers = this._dangers(things, s, windows).filter((d) => !top?.approved?.has(d.id));
-    if (!dangers.length) return;
-    if (s.broken) throw new PolicyError(`This needs the owner's approval, and the settings for that cannot be read: ${s.broken}`);
+    if (!s?.channels.length) return;
 
     const who = call?.who ?? { id: 'local', user: 'local', client: 'this machine' };
     const whose = hash([who.user, who.id, who.realm ?? null, machine]).slice(0, 16);
-    const kinds = [...new Set(dangers.flatMap((d) => d.kinds))];
+    // Without a login a client is called what it calls itself.
+    const grantee = who.via === 'open' || who.via === 'local' || who.via === undefined ? hash([whose, RUN]).slice(0, 16) : whose;
     // What is on a list of the owner's own is not of a kind that can be let
     // through, and what guards the rest is asked about every time.
-    const mayGrant = dangers.every((d) => d.kinds.length) && !kinds.includes('self');
-    if (mayGrant && this.grants().some((g) => g.whose === whose && kinds.every((k) => g.kinds.includes(k)))) return;
+    const grantable = !own && kinds.length > 0 && !kinds.includes('self');
+    if (grantable && this._isGranted(grantee, kinds)) return;
 
-    const q = this._question({ whose, kinds: mayGrant ? kinds : [], who, dangers, scrub, machine, call, s });
-    if (q.answer) { this._use(q, top, dangers); return; }
+    const q = this._question({ ids, kinds: grantable ? kinds : [], commands, tool, whose, grantee, who, machine });
+    if (q.answer) { this._use(q); return; }
     if (call) call.shown.waiting = q.id;
     try {
-      await this._wait(q, s, top, dangers);
+      await this._wait(q, call);
     } finally {
       if (call) delete call.shown.waiting;
     }
   }
 
   /** The question as it is, if it has been asked already, or a new one. */
-  _question({ whose, kinds, who, dangers, scrub, machine, call, s }) {
+  _question({ ids, kinds, commands, tool, whose, grantee, who, machine }) {
     mkdirSync(this.dir, { recursive: true, mode: 0o700 });
     this._tidy();
-    // What was said about it counts for the very same commands by the same client.
-    const key = hash([whose, dangers.map((d) => d.id)]);
+    // What was said about it counts for the very same thing by the same client.
+    const key = hash([whose, ids]);
     const now = Date.now();
     const all = this._all();
     const old = all.find((q) => q.key === key && (q.answer ? q.answer.until > now : q.until > now));
-    if (old) {
-      const file = join(this.dir, `${old.id}.json`);
-      const still = old.answer ? null : readJsonIfThere(file);
-      if (still) writeWhole(file, { ...still, until: now + OPEN_MS });
-      return old;
-    }
-    if (all.filter((q) => !q.answer && q.until > now).length >= MAX_OPEN) throw new PolicyError(`${MAX_OPEN} questions are waiting for the owner already. Nothing was run.`);
-    // Line breaks stay, or a script would be hard to read; the rest of what
-    // could make it look like something else does not.
-    const show = (t) => scrub(t).split('\n').map(visible).join('\n');
+    if (old && (old.answer || this._touch(old.id))) return old;
+    const open = all.filter((q) => !q.answer && q.until > now);
+    if (open.length >= MAX_OPEN || open.filter((q) => q.whose === whose).length >= MAX_EACH) throw new PolicyError('Too many questions are waiting for the owner already. Nothing was run. Ask them to answer those first.');
     const q = {
-      id: randomBytes(6).toString('hex'), key, whose, kinds,
-      at: now, until: now + OPEN_MS, pid: process.pid,
+      id: randomBytes(6).toString('hex'), key, whose, grantee, kinds, at: now,
       user: String(who.user ?? ''), client: visible(who.client ?? 'unknown client').slice(0, 80), via: who.via ?? null,
-      tool: call?.shown?.tool ?? null, machine, host: hostname(),
-      commands: dangers.map((d) => ({
-        text: show(d.text), why: d.why,
-        // On another machine, only what was said.
-        cwd: machine ? d.cwd && show(d.cwd) : show(resolve(this.from(), d.cwd ?? '.')),
-        ...(d.input ? { input: show(d.input) } : {}),
-      })),
+      tool, machine, host: hostname(), commands,
     };
-    writeWhole(join(this.dir, `${q.id}.json`), q);
+    writeWhole(this._path(q.id, 'json'), q);
     return { ...q, answer: null };
   }
 
+  /** It is still wanted. False when it is gone. */
+  _touch(id) {
+    const now = new Date();
+    try { utimesSync(this._path(id, 'json'), now, now); return true; } catch { return false; }
+  }
+
   /** Take the answer, which can be done once. */
-  _use(q, top, dangers) {
+  _use(q) {
     const { answer } = q;
-    this.told({ what: answer.yes ? 'allowed' : 'refused', q, by: answer.by });
+    // If whoever answered could not: the token may be in the environment of this one only.
+    this._close(q.id, answer.outcome);
+    const tell = (what) => this.told({ what, q, by: answer.by });
     if (!answer.yes) {
+      tell('refused');
       // Heard. A client that asks once more is told the same; later than that,
       // the owner may have changed their mind.
-      const file = join(this.dir, `${q.id}.answer`);
-      if (answer.until > Date.now() + HEARD_MS) writeWhole(file, { ...answer, until: Date.now() + HEARD_MS });
+      if (answer.until > Date.now() + HEARD_MS) writeWhole(this._path(q.id, 'answer'), { ...answer, until: Date.now() + HEARD_MS });
       throw new PolicyError(`The owner of this machine said no to this${this._about(q)}. Do not try it in another way. Ask them what they want instead.`);
     }
-    if (this.mine.has(q.id)) this.outcomes.set(q.id, answer.by === 'Telegram' ? 'Allowed by you.' : `Allowed in the ${answer.by}.`);
     try {
-      unlinkSync(join(this.dir, `${q.id}.json`));
+      unlinkSync(this._path(q.id, 'json'));
     } catch {
       throw new PolicyError('This was approved once, and another call has just used that. Make the call again to ask for this one.');
     }
-    rmSync(join(this.dir, `${q.id}.answer`), { force: true });
-    // Several steps of one call were asked about together.
-    if (top) { top.approved ??= new Set(); for (const d of dangers) top.approved.add(d.id); }
+    rmSync(this._path(q.id, 'answer'), { force: true });
+    tell('allowed');
   }
 
   _about(q) {
     return q.commands.length === 1 ? ` (it ${q.commands[0].why.join(', ')})` : '';
   }
 
-  async _wait(q, s, top, dangers) {
-    const ways = [];
+  async _wait(q, call) {
+    const began = Date.now();
+    let touched = began;
+    // Not waited for: a yes from the panel does not depend on Telegram.
     let trouble = null;
-    if (s.channels.includes('telegram')) {
-      try {
-        await this._send(q, s.telegram);
-        ways.push('on Telegram');
-      } catch (err) {
+    let sent = false;
+    const s0 = this.settings();
+    if (s0.channels.includes('telegram')) {
+      this._later(this._send(q, s0.telegram).then(() => { sent = true; }, (err) => {
         trouble = err.message;
         this.log(`approvals: ${err.message}`);
-      }
+      }));
     }
-    if (s.channels.includes('panel')) ways.push(`in the panel ("${this.command} panel" on ${q.host})`);
-    if (!ways.length) {
-      this._forget(q.id);
-      throw new PolicyError(`This needs the owner's approval${this._about(q)}, and they could not be asked. ${trouble}. Nothing was run.`);
-    }
-
-    const end = Date.now() + s.waitSeconds * 1000;
+    let s = s0;
     for (;;) {
-      const halted = haltReason();
-      if (halted) { this._forget(q.id); throw new PolicyError(halted); }
+      const halted = haltReason(call ?? undefined);
+      if (halted) { this._end(q.id, 'It was stopped.'); throw new PolicyError(halted); }
       const now = this._read(q.id);
       if (!now) throw new PolicyError('The question to the owner is gone. Make the call again to ask once more. Nothing was run.');
-      if (now.answer) { this._use(now, top, dangers); return; }
-      if (Date.now() >= end) break;
-      await new Promise((r) => setTimeout(r, 200));
+      if (now.answer) { this._use(now); return; }
+      try { s = this.settings(); } catch (err) { throw new PolicyError(`This needs the owner's approval, and the settings for that cannot be read: ${err.message}`); }
+      if (!s?.channels.length) { this._end(q.id, 'You are not asked any more, so it was let through.'); return; }
+      if (q.kinds.length && this._isGranted(q.grantee, q.kinds)) { this._end(q.id, 'Let through with what you have allowed for an hour.'); return; }
+      if (trouble && !s.channels.includes('panel')) {
+        this._end(q.id, '');
+        throw new PolicyError(`This needs the owner's approval${this._about(q)}, and they could not be asked. ${trouble}. Nothing was run.`);
+      }
+      // Whoever wanted it is not there to hear of it. The question stays, for
+      // when they come back.
+      if (isGone(call)) throw new PolicyError('The client has given up waiting. Nothing was run.');
+      if (Date.now() - began >= s.waitSeconds * 1000) break;
+      if (Date.now() - touched > 20000) { this._touch(q.id); touched = Date.now(); }
+      await rest(200);
     }
+    this._touch(q.id);
+    const ways = [
+      s.channels.includes('telegram') && (sent || !trouble) && 'on Telegram',
+      s.channels.includes('panel') && `in the panel ("${this.command} panel" on ${q.host})`,
+    ].filter(Boolean);
     throw new PolicyError(
       `Not run yet: this needs the approval of the owner${this._about(q)}, who has not answered. They can do so ${ways.join(' or ')}. ` +
       'Tell them what you want to do and why. Once they have agreed, make the very same call again within 10 minutes and it goes through. ' +
@@ -458,89 +541,143 @@ export class Approvals {
     const s = this.settings();
     if (!s?.channels.length) throw new Error('Nothing is asked at the moment. Choose where first.');
     mkdirSync(this.dir, { recursive: true, mode: 0o700 });
-    const now = Date.now();
     const q = {
-      id: randomBytes(6).toString('hex'), key: randomBytes(8).toString('hex'), whose: '', kinds: [], test: true,
-      at: now, until: now + ms, pid: process.pid, user: 'local', client: 'you', via: null, tool: null, machine: null, host: hostname(),
-      commands: [{ text: 'echo "this is only a test"', why: ['does nothing'], cwd: null }],
+      id: randomBytes(6).toString('hex'), key: randomBytes(8).toString('hex'), whose: 'test', grantee: 'test', kinds: [], test: true,
+      at: Date.now(), user: 'local', client: 'you', via: null, tool: null, machine: null, host: hostname(),
+      commands: [{ text: 'echo "this is only a test"', why: ['does nothing'], cwd: null, shell: null, env: null, input: null, into: null }],
     };
-    writeWhole(join(this.dir, `${q.id}.json`), q);
+    writeWhole(this._path(q.id, 'json'), q);
     try {
       if (s.channels.includes('telegram')) await this._send(q, s.telegram);
-      while (Date.now() < q.until) {
-        const now_ = this._read(q.id);
-        if (!now_ || now_.answer) return now_?.answer ?? null;
-        await new Promise((r) => setTimeout(r, 200));
+      for (const until = Date.now() + ms; Date.now() < until;) {
+        const now = this._read(q.id);
+        if (!now || now.answer) return now?.answer ?? null;
+        await rest(200);
       }
       return null;
     } finally {
-      setTimeout(() => this._forget(q.id), 3000).unref();
+      this._end(q.id, 'Nobody answered in time.');
+      await this.settled();
     }
   }
 
   // --------------------------------------------------------------- telegram
 
-  _text(q) {
-    const lines = [
-      q.test ? 'A test. Whatever you press, nothing happens.' : `${q.client}${q.user && q.user !== 'local' ? ` (${q.user.replace(/^hub:/, '')})` : ''} wants to do this on ${q.machine ?? q.host}:`,
-      '',
-    ];
-    // First what it is about: a long one can be cut, and then not that.
-    const room = Math.floor(3000 / Math.min(q.commands.length, 8));
-    for (const c of q.commands.slice(0, 8)) {
-      lines.push(cut(c.text, room), ...(c.input ? [`reading: ${cut(c.input, room)}`] : []), ...(c.cwd ? [`in ${cut(c.cwd, 200)}`] : []), `→ ${c.why.join('; ')}`, '');
-    }
-    if (q.commands.length > 8) lines.push(`and ${q.commands.length - 8} more. See the panel for all of them.`);
-    return lines.join('\n').trim();
+  /** Something that goes on by itself. settled() is when nothing does. */
+  _later(promise) {
+    this.work.add(promise);
+    promise.catch(() => {}).finally(() => this.work.delete(promise));
   }
 
-  async _send(q, bot) {
+  async settled() { while (this.work.size) await Promise.allSettled([...this.work]); }
+
+  /** Once, also when the same thing is wanted twice at the same time. */
+  _send(q, bot) {
+    if (!this.sending.has(q.id)) this.sending.set(q.id, this._sendNow(q, bot).finally(() => { this.sending.delete(q.id); this.outcomes.delete(q.id); }));
+    return this.sending.get(q.id);
+  }
+
+  async _sendNow(q, bot) {
     // Asked already, and the message is still there.
-    if (!this._read(q.id)?.telegram) {
-      const message = await telegram(bot, 'sendMessage', {
-        chat_id: bot.chat,
-        text: this._text(q),
-        link_preview_options: { is_disabled: true },
-        reply_markup: { inline_keyboard: [
-          [{ text: 'Allow', callback_data: `yes ${q.id}` }, { text: 'Refuse', callback_data: `no ${q.id}` }],
-          ...(q.kinds.length ? [[{ text: 'Allow this kind for an hour', callback_data: `hour ${q.id}` }]] : []),
-        ] },
-      });
-      const file = join(this.dir, `${q.id}.json`);
-      const now = readJsonIfThere(file);
-      if (now) writeWhole(file, { ...now, telegram: message.message_id });
-      this.mine.set(q.id, { message: message.message_id, text: this._text(q) });
+    if (!readJsonIfThere(this._path(q.id, 'sent'))) {
+      const { whole, parts } = compose(q, this.command);
+      let last = null;
+      for (const [i, part] of parts.entries()) {
+        last = await telegram(bot, 'sendMessage', {
+          chat_id: bot.chat,
+          ...part,
+          link_preview_options: { is_disabled: true },
+          ...(i === parts.length - 1 ? { reply_markup: buttonsFor(q, whole) } : {}),
+        });
+        // Over in the meantime: the rest is of no use to anybody. Under the last
+        // one are the buttons, and those have to go.
+        if (i < parts.length - 1 && !this._read(q.id)) return;
+      }
+      writeWhole(this._path(q.id, 'sent'), { message: last.message_id, chat: bot.chat, ...parts.at(-1) });
+      const now = this._read(q.id);
+      const outcome = this.outcomes.get(q.id) ?? (now ? now.answer?.outcome : 'This is over.');
+      this.outcomes.delete(q.id);
+      if (outcome !== undefined) this._close(q.id, outcome);
     }
-    this.listening ??= this._listen().catch((err) => this.log(`approvals: ${err.message}`)).finally(() => { this.listening = null; });
+    this._listenIfNeeded();
+  }
+
+  /** Write under a message what came of it, and take its buttons away. By one process, once. */
+  _close(id, outcome) {
+    const file = this._path(id, 'sent');
+    const sent = readJsonIfThere(file);
+    if (!sent) {
+      // It is on its way. Then this is for when it is there.
+      if (this.sending.has(id)) this.outcomes.set(id, outcome);
+      return;
+    }
+    let bot = null;
+    try { bot = this.settings()?.telegram; } catch { /* then it stays as it is */ }
+    if (!bot || !resolveSecret(bot.token)) return;
+    try { unlinkSync(file); } catch { return; }
+    this._later(this._edit(bot, sent, outcome));
+  }
+
+  _edit(bot, { message, chat, text, entities }, outcome) {
+    return telegram(bot, 'editMessageText', { chat_id: chat, message_id: message, text: `${text}\n\n${outcome}`, entities, link_preview_options: { is_disabled: true } }).catch(() => {});
+  }
+
+  /**
+   * Look after what is open, for as long as this process lives: whoever has
+   * asked may be gone by the time there is an answer. Returns how to stop.
+   */
+  start() {
+    const timer = setInterval(() => {
+      try {
+        if (!this._names().length) return;
+        const since = lastBlock(this.home) ?? 0;
+        for (const name of this._names()) {
+          if (!name.endsWith('.sent')) continue;
+          const id = name.slice(0, -5);
+          const q = this._read(id, { stopped: true });
+          if (!q) this._close(id, 'This is over.');
+          else if (q.at <= since) this._end(id, 'Everything was stopped.');
+          else if (q.answer) this._close(id, q.answer.outcome);
+          else if (q.until <= Date.now()) this._end(id, 'Nobody answered in time. Nothing was done.');
+        }
+        this._listenIfNeeded();
+      } catch (err) { this.log(`approvals: ${err.message}`); }
+    }, LOOK_MS);
+    timer.unref();
+    return () => clearInterval(timer);
+  }
+
+  _isHeard() { return this.pending().some((q) => readJsonIfThere(this._path(q.id, 'sent'))); }
+
+  _listenIfNeeded() {
+    if (this.listening || !this._isHeard()) return;
+    this.listening = this._listen().catch((err) => this.log(`approvals: ${err.message}`)).finally(() => { this.listening = null; });
   }
 
   /** Take what the owner presses to the questions, for as long as there are any. */
   async _listen() {
     const lock = join(this.dir, 'telegram.lock');
     const offsetFile = join(this.dir, 'telegram.offset');
-    const rest = (ms) => new Promise((r) => { setTimeout(r, ms).unref(); });
+    const later = (ms) => new Promise((r) => { setTimeout(r, ms).unref(); });
     let complained = '';
-    for (;;) {
-      this._closeMine();
-      const open = () => this.pending().some((q) => q.telegram);
-      if (!open()) { this._closeMine(); return; }
-      let s;
-      try { s = this.settings(); } catch { return; }
-      if (!s?.telegram) return;
-      if (!this._takeLock(lock)) { await rest(700); continue; }
+    while (this._isHeard()) {
+      let bot = null;
+      // Being written this moment, perhaps.
+      try { bot = this.settings()?.telegram; } catch { /* asked again below */ }
+      if (!bot || !this._takeLock(lock)) { await later(700); continue; }
       const control = new AbortController();
       // Nothing left to hear: then there is no reason to hold the line.
-      const watch = setInterval(() => { if (!open()) control.abort(); this._closeMine(); }, 400);
+      const watch = setInterval(() => { if (!this._isHeard()) control.abort(); }, 400);
       watch.unref();
       try {
         // The numbers are the bot's, and after a week of silence it starts anew.
         const last = readJsonIfThere(offsetFile);
-        const bot = hash(resolveSecret(s.telegram.token));
-        const offset = last?.bot === bot && last.at > Date.now() - 24 * HOUR_MS ? last.offset : undefined;
-        const updates = await telegram(s.telegram, 'getUpdates', { offset, timeout: 20, allowed_updates: ['callback_query'] }, { timeout: 30000, signal: control.signal });
+        const which = hash(resolveSecret(bot.token));
+        const offset = last?.bot === which && last.at > Date.now() - 24 * HOUR_MS ? last.offset : undefined;
+        const updates = await telegram(bot, 'getUpdates', { offset, timeout: 20, allowed_updates: ['callback_query'] }, { timeout: 30000, signal: control.signal });
         for (const u of updates) {
-          writeWhole(offsetFile, { bot, offset: u.update_id + 1, at: Date.now() });
-          if (u.callback_query) await this._pressed(u.callback_query, s.telegram);
+          writeWhole(offsetFile, { bot: which, offset: u.update_id + 1, at: Date.now() });
+          if (u.callback_query) await this._pressed(u.callback_query, bot);
         }
         complained = '';
       } catch (err) {
@@ -548,7 +685,7 @@ export class Approvals {
           const text = err.status === 409 ? 'Telegram: something else is reading the messages of this bot. Give the approvals a bot of their own.' : err.message;
           if (text !== complained) this.log(`approvals: ${text}`);
           complained = text;
-          await rest(3000);
+          await later(3000);
         }
       } finally {
         clearInterval(watch);
@@ -559,12 +696,7 @@ export class Approvals {
   }
 
   _takeLock(lock) {
-    try {
-      writeFileSync(lock, String(process.pid), { flag: 'wx', mode: 0o600 });
-      return true;
-    } catch (err) {
-      if (err.code !== 'EEXIST') throw err;
-    }
+    if (writeFirst(lock, String(process.pid))) return true;
     try {
       const pid = Number(readFileSync(lock, 'utf8'));
       let alive = true;
@@ -583,30 +715,15 @@ export class Approvals {
     // The buttons are in a private chat, but a message can be forwarded.
     if (cb.from?.id !== bot.chat) { await say('This is not for you.'); return; }
     const [what, id] = String(cb.data ?? '').split(' ');
-    const q = this._read(id);
     const done = ['yes', 'no', 'hour'].includes(what) && this.answer(id, { yes: what !== 'no', hour: what === 'hour', by: 'Telegram' });
     await say(done ? { yes: 'Allowed', no: 'Refused', hour: 'Allowed, for an hour' }[what] : 'Too late: this is over.');
-    if (!done && cb.message && !this.mine.has(id)) await this._over(bot, cb.message.message_id, q ? this._text(q) : cb.message.text ?? '', 'This is over.');
+    // One that nobody has closed, since whoever asked has crashed.
+    if (!done && cb.message && ID_RE.test(id) && !this._read(id)) await telegram(bot, 'editMessageReplyMarkup', { chat_id: bot.chat, message_id: cb.message.message_id }).catch(() => {});
   }
+}
 
-  /** Write under a message what came of it, and take its buttons away. */
-  _over(bot, message, text, outcome) {
-    return telegram(bot, 'editMessageText', { chat_id: bot.chat, message_id: message, text: `${text}\n\n${outcome}`, link_preview_options: { is_disabled: true } }).catch(() => {});
-  }
-
-  /** The messages of this process whose questions have been answered or have run out. */
-  _closeMine() {
-    for (const [id, { message, text }] of this.mine) {
-      const q = this._read(id);
-      const outcome = q?.answer
-        ? `${q.answer.yes ? 'Allowed' : 'Refused'} ${q.answer.by === 'Telegram' ? 'by you' : `in the ${q.answer.by}`}.`
-        : !q ? this.outcomes.get(id) ?? 'This is over.' : q.until <= Date.now() ? 'Nobody answered in time. Nothing was done.' : null;
-      if (!outcome) continue;
-      this.mine.delete(id);
-      this.outcomes.delete(id);
-      let s = null;
-      try { s = this.settings(); } catch { /* then the message stays as it is */ }
-      if (s?.telegram) this._over(s.telegram, message, text, outcome);
-    }
-  }
+/** Whether the client has hung up, or taken the call back. */
+export function isGone(call) {
+  for (let c = call; c; c = c.parent) if (c.gone) return true;
+  return false;
 }

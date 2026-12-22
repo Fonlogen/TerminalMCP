@@ -135,7 +135,7 @@ export async function runBulk(cfg, params, { store = null } = {}) {
     }
 
     try {
-      await mayRun(cfg, { command, cwd: stepCwd, shell: spec.shell ?? baseShell, stdin });
+      await mayRun(cfg, { command, cwd: stepCwd, shell: spec.shell ?? baseShell, env: { ...baseEnv, ...(spec.env || {}) }, stdin });
     } catch (err) {
       // Label policy refusals the same way single-tool errors are, so the
       // caller recognises "the operator forbade this" in either place.

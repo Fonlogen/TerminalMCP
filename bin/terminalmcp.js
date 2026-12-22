@@ -665,6 +665,7 @@ async function main() {
   }
   // Switched off, what is still there goes when its time has come all the same.
   if (!isHub) (server.history ?? new History({ ...cfg.undo, dir: join(store.home, 'undo'), log })).start();
+  server.approvals.start();
   if (blockedSince() !== null) log(`BLOCKED by the owner: nothing runs until "${store.command} unblock"`);
   onBlocked((at) => {
     log('blocked by the owner: stopping everything');

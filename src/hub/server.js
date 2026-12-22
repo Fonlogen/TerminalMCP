@@ -22,23 +22,29 @@
 
 import { randomUUID } from 'node:crypto';
 import { LEVELS, assertAllowed, filterTools, levelsOn } from '../access.js';
-import { commandsIn } from '../approve.js';
+import { detailsOf } from '../approvals-telegram.js';
+import { KINDS } from '../danger.js';
 import { sha256 } from '../auth/store.js';
 import { blockedMessage, lastBlock } from '../block.js';
 import { PolicyError } from '../policy.js';
+import { visible } from '../undo.js';
 import { STOPPED_MESSAGE, currentCall } from '../running.js';
 import { Server } from '../server.js';
 import { redact } from '../view.js';
 
 export const HUB_PORT = 8790;
 /** Raised when the two sides would misunderstand each other. */
-export const HUB_PROTOCOL = 1;
+export const HUB_PROTOCOL = 2;
 
 const PING_MS = 20 * 1000;
 const SILENCE_MS = 60 * 1000;
 /** How long a call waits for a machine that has dropped off to come back. */
 const GRACE_MS = 30 * 1000;
 const JOIN_BODY = 16 * 1024;
+/** What a question may come to, how many of them one call may have, and how long one request waits. */
+const ASK_BODY = 4 * 1024 * 1024;
+const MAX_ASKS = 200;
+const ASK_MS = 20000;
 /** On one machine at a time. The machine holds on to a hub that sends more for a bad one. */
 export const MAX_CALLS = 64;
 /** Connecting is cheap for a machine and not for a hub: so many at once, then one in a while. */
@@ -71,10 +77,11 @@ class HttpProblem extends Error {
 
 /** The machines that are connected, and what is being asked of them. */
 export class Machines {
-  constructor({ store, log = () => {}, note = () => {}, maxBodyBytes = 32 * 1024 * 1024, graceMs = GRACE_MS, pingMs = PING_MS }) {
+  constructor({ store, log = () => {}, note = () => {}, approvals = null, maxBodyBytes = 32 * 1024 * 1024, graceMs = GRACE_MS, pingMs = PING_MS }) {
     this.store = store;
     this.log = log;
     this.note = note;
+    this.approvals = approvals;
     this.maxBodyBytes = maxBodyBytes;
     this.graceMs = graceMs;
     // By name; but what a connection belongs to is the token it came with. The
@@ -118,7 +125,7 @@ export class Machines {
    * Run a tool on a machine. Resolves to { out, logged }: MCP content, and for
    * a failure what may be written down about it.
    */
-  call(name, { tool, args, who }) {
+  call(name, { tool, args, who, rules = null }) {
     this._forgetRemoved();
     const link = this.links.get(name);
     if (!link?.stream) {
@@ -128,10 +135,10 @@ export class Machines {
     if (link.pending.size >= MAX_CALLS) return Promise.reject(new Error(`${name} has ${MAX_CALLS} calls running already. Wait for some of them.`));
     const id = randomUUID();
     return new Promise((resolve, reject) => {
-      link.pending.set(id, { resolve, reject, since: Date.now() });
       const call = currentCall();
+      link.pending.set(id, { resolve, reject, since: Date.now(), call, rules, tool, asks: new Map() });
       if (call) call.abort = () => this._cancel(link, id, new PolicyError(STOPPED_MESSAGE));
-      if (this._send(link, { type: 'call', id, tool, args, who })) return;
+      if (this._send(link, { type: 'call', id, tool, args, who, ...(rules ? { rules } : {}) })) return;
       link.pending.delete(id);
       reject(new Error(`${name} does not keep up with what it is sent. The call did not run.`));
     });
@@ -261,6 +268,7 @@ export class Machines {
       if (path === '/machines/join') await this._join(req, res);
       else if (path === '/machines/connect') await this._connect(req, res);
       else if (path === '/machines/reply') await this._reply(req, res);
+      else if (path === '/machines/ask') await this._ask(req, res);
       else if (path === '/machines/leave') { this.remove(this._machineOf(req).name); this._json(res, 200, {}); } else throw new HttpProblem(404, 'Not found.');
     } catch (err) {
       if (res.headersSent) { res.destroy(); return true; }
@@ -384,6 +392,35 @@ export class Machines {
     this._json(res, 200, {});
   }
 
+  /**
+   * A machine has found something in a call of this hub that its owner wants to
+   * be asked about. Only there it is known what will run: the variables are on
+   * the machine, and so are the shells and the folders. It asks again until
+   * there is an answer, since no request may stay open for as long as that takes.
+   */
+  async _ask(req, res) {
+    const { name, hash } = this._machineOf(req);
+    const link = this.links.get(name);
+    if (!link || link.hash !== hash || link.instance !== req.headers['x-terminalmcp-instance']) throw new HttpProblem(409, 'Not connected.');
+    link.heard = Date.now();
+    const waiting = link.pending.get(req.headers['x-terminalmcp-call']);
+    if (!waiting?.rules) throw new HttpProblem(404, 'Nobody is waiting for that.');
+    const body = await this._body(req, ASK_BODY, 60000);
+    const n = String(body.n ?? '').slice(0, 64);
+    if (!waiting.asks.has(n)) {
+      if (waiting.asks.size >= MAX_ASKS) throw new HttpProblem(429, 'Too many questions in one call.');
+      const question = questionOf(body, waiting.tool);
+      if (!question) throw new HttpProblem(400, 'That is not a question.');
+      // Whose call it is, is known here; what the machine says does not matter.
+      waiting.asks.set(n, this.approvals.decide(question, { call: waiting.call, machine: name }).then(() => ({ ok: true }), (err) => {
+        if (!(err instanceof PolicyError)) this.log(`${name}: ${err.stack || err.message}`);
+        return { no: err instanceof PolicyError ? err.message : 'The hub could not ask its owner.' };
+      }));
+    }
+    const answer = await Promise.race([waiting.asks.get(n), new Promise((r) => { setTimeout(r, ASK_MS, null).unref(); })]);
+    this._json(res, 200, answer ?? { waiting: true });
+  }
+
   _body(req, max, ms) {
     return new Promise((resolve, reject) => {
       const chunks = [];
@@ -413,6 +450,20 @@ export class Machines {
     res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(text), 'Cache-Control': 'no-store' });
     res.end(text);
   }
+}
+
+/** A question as a machine has put it, reduced to what one consists of. */
+function questionOf(body, tool) {
+  if (!Array.isArray(body.commands) || !body.commands.length || body.commands.length > 1000 || !Array.isArray(body.ids) || body.ids.length !== body.commands.length) return null;
+  const lines = (v) => (typeof v === 'string' && v ? v.split('\n').map(visible).join('\n') : null);
+  const kinds = Object.keys(KINDS).filter((k) => Array.isArray(body.kinds) && body.kinds.includes(k));
+  const commands = body.commands.map((c) => ({
+    text: lines(c?.text) ?? '',
+    why: (Array.isArray(c?.why) ? c.why : []).slice(0, 20).map((w) => clean(w, 200)),
+    ...Object.fromEntries(['cwd', 'shell', 'env', 'input', 'inputIs', 'into'].map((k) => [k, lines(c?.[k])]).filter(([k, v]) => v !== null || k !== 'inputIs')),
+  }));
+  if (!commands.every((c) => detailsOf(c).length)) return null;
+  return { ids: body.ids.map((x) => clean(x, 64)), kinds, own: body.own === true || !kinds.length, commands, tool };
 }
 
 /** What a machine sent back, reduced to what a tool may return. */
@@ -510,9 +561,7 @@ class HubView {
         const levels = this.on(where);
         assertAllowed(levels, name, args);
         const { id, user, client } = this.principal;
-        // The machine may ask its own owner besides.
-        await this.hub.approvals.check(commandsIn(name, args), { machine: where, windows: /^Windows/.test(this.machines().find((m) => m.name === where)?.platform ?? '') });
-        const { out, logged: told } = await this.hub.machines.call(where, { tool: name, args: oneMachine(args, where), who: { id, user, client, levels } });
+        const { out, logged: told } = await this.hub.machines.call(where, { tool: name, args: oneMachine(args, where), who: { id, user, client, levels }, rules: this.hub.approvals.rules() });
         if (!out.isError) return out;
         // So that it counts as what it was, here as well.
         const text = String(out.content[0]?.text ?? '');
@@ -562,7 +611,7 @@ export class HubServer extends Server {
     this.schemas = new Map(this.tools.map((t) => [t.name, t.inputSchema]));
     this.instructions = INSTRUCTIONS + this.instructions;
     this.machines = new Machines({
-      store, log, maxBodyBytes: cfg.http.maxBodyBytes,
+      store, log, maxBodyBytes: cfg.http.maxBodyBytes, approvals: this.approvals,
       note: (machine, summary) => this.monitor.note({ user: '', client: machine, tool: null, summary, ok: true }),
     });
   }

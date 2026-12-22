@@ -16,6 +16,9 @@ import { LEVELS, expandLevels, grantableFolders, intersectLevels, normaliseLevel
 import { parsePublicUrl } from '../auth/store.js';
 import { expectCall } from '../running.js';
 import { viaHub } from '../server.js';
+import { Allowed, isGone, judge, present, topOf } from '../approvals.js';
+import { PolicyError } from '../policy.js';
+import { haltReason } from '../running.js';
 import { HUB_PROTOCOL, MAX_CALLS, clean } from './server.js';
 
 /** The hub says something every 20 seconds. After this long it is not there. */
@@ -147,6 +150,54 @@ export async function leaveHub(home) {
     try { told = (await post(link, 'leave', {}, { timeout: 8000 })).ok; } catch { /* not there */ }
   }
   return link && { ...link, told };
+}
+
+/**
+ * The owner of a hub, as somebody to be asked. What is dangerous is found here,
+ * where it is known what will run; the hub has it decided.
+ */
+class HubAsks {
+  constructor({ agent, link, id, rules }) {
+    this.agent = agent;
+    this.link = link;
+    this.id = id;
+    const list = (v) => (Array.isArray(v) ? v.filter((x) => typeof x === 'string') : []);
+    this.rules = { kinds: list(rules.kinds), ask: list(rules.ask), allow: list(rules.allow) };
+    this.home = agent.home;
+    this.allowed = new Allowed(agent.home);
+    this.asked = 0;
+  }
+
+  isOn() { return true; }
+
+  async check(things, { call, scrub }) {
+    const from = this.agent.server.cfg.cwd;
+    const top = topOf(call);
+    const dangers = this.allowed.without(top, judge(things, this.rules, { home: this.home, from }));
+    if (!dangers.length) return;
+    const n = `${++this.asked}`;
+    let body = {
+      n, ids: dangers.map((d) => d.id), kinds: [...new Set(dangers.flatMap((d) => d.kinds))], own: dangers.some((d) => d.own), commands: present(dangers, { scrub, from }),
+    };
+    for (let failures = 0; ;) {
+      const halted = haltReason(call);
+      if (halted) throw new PolicyError(halted);
+      if (isGone(call)) throw new PolicyError('The client has given up waiting. Nothing was run.');
+      let res = null;
+      try {
+        res = await post(this.link, 'ask', body, { timeout: 45000, headers: this.agent._headers(this.id) });
+      } catch { /* the line; it may be back in a moment */ }
+      if (res?.ok && res.data?.ok === true) break;
+      if (res?.ok && typeof res.data?.no === 'string') throw new PolicyError(clean(res.data.no, 2000));
+      // It has the rest of it already.
+      if (res?.ok && res.data?.waiting) { body = { n }; failures = 0; continue; }
+      if (res?.status === 400 || res?.status === 404 || res?.status === 413 || res?.status === 429 || ++failures > 20) {
+        throw new PolicyError('The owner of the hub has to approve this, and could not be asked. Nothing was run.');
+      }
+      await new Promise((r) => { setTimeout(r, 1000); });
+    }
+    this.allowed.add(top, dangers);
+  }
 }
 
 export class Agent {
@@ -426,7 +477,7 @@ export class Agent {
     this._run(link, message, size);
   }
 
-  async _run(link, { id, tool, args, who }, size) {
+  async _run(link, { id, tool, args, who, rules }, size) {
     const { server } = this;
     const entry = { call: null, cancelled: false, since: Date.now(), size };
     this.running.set(id, entry);
@@ -446,6 +497,7 @@ export class Agent {
       const view = server.viewFor(principal);
       const result = await expectCall((call) => {
         entry.call = call;
+        if (rules) call.asker = new HubAsks({ agent: this, link, id, rules });
         // Told to stop before it had started.
         if (entry.cancelled) call.stopped = true;
       }, () => view.call(tool, args ?? {}, principal))

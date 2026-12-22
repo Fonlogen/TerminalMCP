@@ -26,7 +26,7 @@ import { randomUUID } from 'node:crypto';
 import process from 'node:process';
 import { hostname } from 'node:os';
 import { isIP } from 'node:net';
-import { drain } from './running.js';
+import { drain, expectCall } from './running.js';
 import { META, SERVER_NAME, SERVER_VERSION, STATELESS_PROTOCOLS, isStateless, log } from './server.js';
 import { isLoopbackName } from './auth/store.js';
 
@@ -304,14 +304,25 @@ export function serveHttp(server, options = {}) {
     return { session: implicitFor(user), isNew: false };
   }
 
-  /** Run a batch of messages and collect the replies that are actually owed. */
-  async function dispatch(messages, session, principal) {
+  // Zero switches it off; what is not a time is not one.
+  const slowMs = Number.isFinite(opts.slowReplyMs) && opts.slowReplyMs >= 0 ? Math.min(opts.slowReplyMs, 2 ** 31 - 1) : 20000;
+
+  /**
+   * Run a batch of messages and collect the replies that are actually owed.
+   * `res` is where they go. When that is closed first, nobody is waiting for
+   * them any more.
+   */
+  async function dispatch(messages, session, principal, res) {
     const replies = [];
+    let current = null;
+    const closed = () => { if (!res.writableFinished && current) current.gone = true; };
+    res?.once('close', closed);
     for (const msg of messages) {
-      const reply = await server.handle(msg, session, principal).catch((err) => {
+      const reply = await expectCall((call) => { current = call; if (res?.destroyed) call.gone = true; }, () => server.handle(msg, session, principal)).catch((err) => {
         log(`handler crash: ${err.stack || err.message}`);
         return rpcError(msg?.id ?? null, -32603, err.message);
       });
+      current = null;
       if (reply) replies.push(reply);
     }
     return replies;
@@ -467,11 +478,11 @@ export function serveHttp(server, options = {}) {
           accept === '' || accept.includes('application/json') || accept.includes('*/*');
         const useSse = acceptsSse && (!acceptsJson || opts.sseReplies);
 
-        const working = dispatch(messages, session, principal);
+        const working = dispatch(messages, session, principal, res);
         // One that takes long, because of what it does or because the owner is
         // being asked, becomes a stream after all: a tunnel gives up on a
         // connection on which nothing has come for a minute and a half.
-        const quick = useSse ? null : await (acceptsSse ? Promise.race([working, slow(opts.slowReplyMs)]) : working);
+        const quick = useSse ? null : await (acceptsSse && slowMs ? Promise.race([working, slow(slowMs)]) : working);
         if (quick) {
           const replies = quick;
           const body = Array.isArray(parsed) ? replies : replies[0];

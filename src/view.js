@@ -6,15 +6,19 @@
 // authentication, use a single view with everything in it.
 
 import { appendFile } from 'node:fs/promises';
-import process from 'node:process';
 import { buildToolset } from './tools/index.js';
 import { applyInterpolation, maskedContext, unresolvedNote, varContext } from './tools/interpolate.js';
 import { PolicyError } from './policy.js';
 import { commandsIn, goesFor, mayDo } from './approve.js';
+import { isOwnFile, realPathOf } from './guards.js';
 import { summarise } from './monitor.js';
+import { topOf } from './approvals.js';
 import { currentCall } from './running.js';
 import { checkArguments } from './validate.js';
 import { LEVELS, assertAllowed, expandLevels, filterTools, restrictConfig } from './access.js';
+
+// What they start is looked at where they start it.
+const RUNS_COMMANDS = new Set(['shell_exec', 'shell_exec_async', 'shell_bulk', 'shell_job', 'tool_bulk']);
 
 export class ToolView {
   /**
@@ -124,19 +128,28 @@ export class ToolView {
    * the whole call before anything of it is done.
    */
   async _ask(name, args) {
-    if (!this.approvals) return;
     const call = currentCall();
-    const check = (things) => this.approvals.check(things, { call: currentCall() ?? call, scrub: (t) => this.vars.scrub(t) });
-    call.gate = { check, isOn: () => this.approvals.isOn() };
+    // A hub that has sent this may want to ask its owner as well.
+    const askers = [this.approvals, topOf(call).asker].filter(Boolean);
+    const isOn = () => askers.some((a) => a.isOn());
+    // Whether the owner has let this call at our own files.
+    let mayTouchOwn = false;
+    call.gate = {
+      home: this.approvals?.home,
+      isOn,
+      letIn: () => { mayTouchOwn = true; },
+      check: async (things) => { for (const a of askers) await a.check(things, { call: currentCall() ?? call, scrub: (t) => this.vars.scrub(t) }); },
+      keepsOut: (path) => !mayTouchOwn && this.approvals !== null && isOn() && isOwnFile(this.approvals.home, realPathOf(path)),
+    };
     // Those with fewer permissions cannot get there, nor run anything.
-    if (!this.trusted || !this.approvals.isOn()) return;
-    if (!commandsIn(name, args).length && goesFor(args, this.approvals.home, this.cfg.cwd ?? process.cwd())) {
-      await mayDo(`${name} ${summarise(args)}`, 'self', 'goes for the settings and keys of TerminalMCP');
+    if (!this.trusted || !isOn()) return;
+    if (!RUNS_COMMANDS.has(name) && goesFor(name, args, this.approvals.home, this.cfg.cwd)) {
+      await mayDo(`${name} ${summarise(args)}`, 'self', 'goes for the settings and keys of TerminalMCP', args);
     }
     if (call.parent || !Array.isArray(args?.steps)) return;
-    const later = (v) => typeof v === 'string' && v.includes('${');
-    const things = commandsIn(name, args, this.cfg).filter((c) => ![c.text, c.cwd, c.stdin].some(later));
-    if (things.length) await check(things);
+    const later = (v) => (v && typeof v === 'object' ? Object.values(v).some(later) : typeof v === 'string' && v.includes('${'));
+    const things = commandsIn(name, args, this.cfg).filter((c) => ![c.text, c.cwd, c.stdin, c.env].some(later));
+    if (things.length) await call.gate.check(things);
   }
 
   /** The handler, with everything it does to files kept as one change. */

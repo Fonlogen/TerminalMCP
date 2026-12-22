@@ -68,6 +68,8 @@ button:disabled { opacity: .55; cursor: default; }
 #asking .rows { display: grid; gap: 10px; }
 #asking .rows > li { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; padding: 16px; background: var(--card); border: 2px solid var(--warn); border-radius: 12px; box-shadow: 0 6px 18px rgb(0 0 0 / .12); }
 #asking .title { font-size: 16px; }
+/* The answer is always at hand, also under a long question. */
+#asking .head { position: sticky; bottom: 0; background: var(--card); padding-block: 8px; }
 .command { display: grid; gap: 6px; }
 .command pre { background: var(--bg); border-radius: 8px; padding: 10px 12px; max-height: 220px; overflow: auto; }
 .command strong { color: var(--warn); }

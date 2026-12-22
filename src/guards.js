@@ -6,7 +6,7 @@ import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { lstatSync, readlinkSync, realpathSync } from 'node:fs';
 import process from 'node:process';
 import { PolicyError } from './policy.js';
-import { checkpoint } from './running.js';
+import { checkpoint, gateOf } from './running.js';
 
 export { PolicyError };
 
@@ -29,6 +29,7 @@ export function resolveSafePath(cfg, p, { forWrite = false } = {}) {
     }
   }
   assertInRoots(cfg, abs);
+  assertNotOwn(abs);
   if (forWrite && cfg.writeRoots) {
     const target = realPathOf(abs);
     if (!cfg.writeRoots.some((root) => isInside(root, target))) throw new PolicyError(`This account may look at ${abs}, but not change it.`);
@@ -49,6 +50,26 @@ export function assertInRoots(cfg, abs) {
       `Path is outside allowedRoots: ${abs}\nallowedRoots: ${cfg.allowedRoots.join(', ')}`,
     );
   }
+}
+
+// Below a home folder as the working folder, these two are for everybody.
+const FOR_ALL = ['shots', 'downloads'];
+const spelled = (path) => (process.platform === 'win32' || process.platform === 'darwin' ? path.toLowerCase() : path);
+
+/** Whether a (real) path is one of our own: settings, keys, approvals, copies. */
+export function isOwnFile(home, path) {
+  const root = spelled(realPathOf(home));
+  const target = spelled(path);
+  return isInside(root, target) && !FOR_ALL.some((d) => isInside(join(root, d), target));
+}
+
+/**
+ * The backstop for our own files while the owner wants to be asked about them.
+ * Calls that name them have been asked about by now. One that comes across them
+ * — a path inside an archive, a file in an undo — is told to name them.
+ */
+function assertNotOwn(abs) {
+  if (gateOf()?.keepsOut(abs)) throw new PolicyError(`${abs} belongs to TerminalMCP itself, and its owner wants to be asked about that. Make a call for just this path.`);
 }
 
 /** Whether `target` is `root` or below it. Both must already be real paths. */

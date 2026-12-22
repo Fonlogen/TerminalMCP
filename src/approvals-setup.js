@@ -2,9 +2,9 @@
 // question of `terminalmcp setup`.
 
 import { hostname } from 'node:os';
-import { CHANNELS, finishPairing, startPairing } from './approvals.js';
+import { CHANNELS } from './approvals.js';
+import { askerOf, detailsOf, finishPairing, startPairing } from './approvals-telegram.js';
 import { KINDS } from './danger.js';
-import { visible } from './undo.js';
 
 const PAIR_MS = 5 * 60 * 1000;
 
@@ -124,9 +124,13 @@ export async function runApprovals({ approvals, args, say, askToken }) {
 
   if (first === 'allow' || first === 'refuse') {
     const open = approvals.pending();
-    const q = id === undefined && open.length === 1 ? open[0] : open.find((x) => x.id === id);
-    if (!q) throw new Error(open.length ? `Which one? ${me} ${first} <id>, with an id from "${me}".` : 'Nothing is waiting for an answer.');
+    if (!open.length) throw new Error('Nothing is waiting for an answer.');
+    // Refusing the only one there is needs no name. Allowing does: it may be
+    // another one by now than the one that was read.
+    const q = id === undefined && first === 'refuse' && open.length === 1 ? open[0] : open.find((x) => x.id === id);
+    if (!q) throw new Error(`Which one? ${me} ${first} <id>, with an id from "${me}".`);
     if (!approvals.answer(q.id, { yes: first === 'allow', by: 'terminal' })) throw new Error('That is over already.');
+    await approvals.settled();
     say(first === 'allow' ? 'Allowed, once.' : 'Refused.');
     return 0;
   }
@@ -163,8 +167,16 @@ export async function runApprovals({ approvals, args, say, askToken }) {
   for (const g of approvals.grants()) say(`Let through until ${new Date(g.until).toLocaleTimeString()}: ${g.kinds.join(', ')} by ${g.client}. "${me} end" ends it.`);
   for (const q of approvals.pending()) {
     say();
-    say(`${q.id}  ${q.client} on ${q.machine ?? hostname()} wants to:`);
-    for (const c of q.commands) say(`    ${visible(c.text)}   (${c.why.join('; ')}${c.cwd ? `; in ${c.cwd}` : ''})`);
+    say(`${q.id}  ${askerOf(q)} wants to do this on ${q.machine ?? hostname()}:`);
+    for (const c of q.commands) {
+      say(`  ${detailsOf(c).join(', ')}:`);
+      for (const [name, text] of [[null, c.text], ['with these variables', c.env], [c.inputIs ?? 'it reads', c.input]]) {
+        if (!text) continue;
+        if (name) say(`  ${name}:`);
+        // Marked, so that nothing in it passes for a line of ours.
+        for (const line of text.split('\n')) say(`    | ${line}`);
+      }
+    }
     say(`  ${me} allow ${q.id}`);
   }
   return 0;

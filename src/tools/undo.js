@@ -1,7 +1,8 @@
 // Group: undo — take back what the file tools did.
 
 import { relative } from 'node:path';
-import { resolveSafePath } from '../guards.js';
+import { mayDo } from '../approve.js';
+import { isOwnFile, realPathOf, resolveSafePath } from '../guards.js';
 import { truncateMiddle } from '../format.js';
 import { isPureUndo, visible } from '../undo.js';
 
@@ -88,6 +89,8 @@ export function createHandlers({ cfg, vars, server }) {
           }
           if (!ids.length) return none();
           const list = new Map(history.list(mine).map((c) => [c.id, c]));
+          const ours = ids.flatMap((id) => list.get(id)?.paths ?? []).flatMap((x) => x.split(' -> ')).filter((x) => server.approvals && isOwnFile(server.approvals.home, realPathOf(x)));
+          if (ours.length) await mayDo(`undo ${ids.join(', ')}: ${ours.join(', ')}`, 'self', 'goes for the settings and keys of TerminalMCP');
           let out;
           try {
             out = await history.revert(ids, {

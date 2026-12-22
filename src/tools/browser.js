@@ -12,6 +12,7 @@ import path from 'node:path';
 import { PolicyError, resolveSafePath, assertCommandAllowed } from '../guards.js';
 import { imageSize, toImageContent } from '../image.js';
 import { ms, truncateMiddle } from '../format.js';
+import { willReplace } from '../undo.js';
 import {
   BrowserManager,
   clearCookies,
@@ -199,6 +200,7 @@ async function deliverImage(cfg, buf, a, { ext = 'png', kind = 'screenshot', ext
     }
     if (!cfg.readOnly) {
       const abs = resolveSafePath(cfg, a.path ?? defaultShotPath(cfg, ext), { forWrite: true });
+      await willReplace(abs);
       saved = await saveBuffer(abs, buf);
       const size = imageSize(buf);
       lines.push(`saved ${saved} (${buf.length} bytes${size ? `, ${size.width}x${size.height}` : ''})`);
@@ -539,6 +541,7 @@ export function createHandlers({ cfg, owner = null }) {
           });
           if (cfg.readOnly) throw new PolicyError('readOnly is on, so the PDF cannot be written');
           const abs = resolveSafePath(cfg, a.path ?? defaultShotPath(cfg, 'pdf'), { forWrite: true });
+          await willReplace(abs);
           await saveBuffer(abs, buf);
           const info = await pageInfo(page);
           return `saved ${abs} (${buf.length} bytes) from ${shortUrl(info.url)}`;

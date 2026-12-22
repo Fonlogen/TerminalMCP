@@ -57,7 +57,7 @@ constraint the whole design answers:
 | Find the button on a web page | read the page's HTML | **`browser snapshot`** lists what you can click |
 | Tools you don't need this session | pay for them anyway | **`--tools` profiles** |
 
-Everything else — 28 tools, two transports, cross-platform shells — exists so
+Everything else — 32 tools, two transports, cross-platform shells — exists so
 the agent never has to fall back to an expensive pattern to get something done.
 
 ---
@@ -442,7 +442,7 @@ saved .terminalmcp/shots/2026-04-11_18-22-03.png (184320 bytes, 1280x800)
 
 ## Tool reference
 
-28 tools in 13 groups. Most use an `action` parameter rather than one tool per
+32 tools in 15 groups. Most use an `action` parameter rather than one tool per
 verb — `git` alone would otherwise be twenty tools, and `browser` thirty.
 
 ### `core` — always on
@@ -465,6 +465,39 @@ verb — `git` alone would otherwise be twenty tools, and `browser` thirty.
 | Tool | Purpose |
 | --- | --- |
 | `vars` | `set`, `get`, `list`, `delete`, `clear`, `append`, `incr`, `load`, `save`. |
+
+### `undo` — always on
+
+| Tool | Purpose |
+| --- | --- |
+| `undo` | `list` recent changes to files, `diff` one, `revert` the last, one by `id`, or everything `since` one. |
+
+Before `file_write`, `file_edit`, `fs_op`, `json_tool`, `archive`, `diff apply`
+or a replacement with `search_text` changes, moves or deletes something, a copy
+is kept. So "undo that" is something the model can do, and so can you, in the
+panel under *Changes* or with:
+
+```bash
+node bin/terminalmcp.js undo                 # what was changed lately
+node bin/terminalmcp.js undo mxyqcf8j        # take one back
+node bin/terminalmcp.js undo --since mxyqcf8j
+```
+
+- **One call is one change**, however many files it touched: a `tool_bulk`, or a
+  replacement across a project, goes back as a whole.
+- **It does not overwrite blindly.** If a file was changed again since, it says
+  which and by what, and touches nothing. `force` does it all the same.
+- **An undo can be undone.** What it replaced is kept too.
+- **Not covered: what a command does.** `rm` in a shell, `git checkout`, an
+  installer. The file tools cannot know about those.
+- Everybody sees and undoes only their own changes; the owner of the machine, in
+  the panel and on the command line, everybody's.
+
+The copies are in `~/.terminalmcp/undo`, for 7 days and up to 500 MB, the oldest
+going first. **That includes deleted files**: to be rid of one at once, delete it
+with a command, or run `undo clear`. A file too large to keep (100 MB for one
+call) is changed all the same, and the answer says that it cannot be undone.
+`--no-undo` switches it off.
 
 ### `search`
 
@@ -1025,7 +1058,8 @@ node bin/terminalmcp.js panel
 
 It opens a page on this machine that shows who is connected, what is running and
 a live log of every call. From there you can stop one command, revoke a client,
-make a key, change the settings — and **stop everything**, with one button.
+make a key, take back what was changed in files, change the settings — and
+**stop everything**, with one button.
 
 The stop button (also `block` and `unblock` on the command line) ends what is
 running and refuses whatever comes next, for every client and every TerminalMCP
@@ -1287,6 +1321,8 @@ multi-line scripts and quoting behave the way you expect.
 | `screenshots.dir` | `null` | Where captures are saved. `null` = `<cwd>/.terminalmcp/shots`. |
 | `screenshots.maxWidth` | `1200` | Scale images to this width before returning them. The real token dial. |
 | `screenshots.maxImageBytes` | `5242880` | Refuse to return an image larger than this. |
+| `undo.enabled` | `true` | Keep copies of what the file tools change — see [`undo`](#undo--always-on). |
+| `undo.days` / `undo.maxBytes` / `undo.maxChangeBytes` | `7` / `500MB` / `100MB` | How long, how much in all, how much for one call. |
 
 ### Command-line options
 
@@ -1296,7 +1332,7 @@ node bin/terminalmcp.js --help
 
 `--cwd`, `--shell`, `--config`, `--timeout-ms`, `--max-output-bytes`,
 `--login`, `--tools`, `--vars-file`, `--persist-secrets`, `--max-vars`,
-`--max-var-bytes`, `--read-only`, `--allowed-root`, `--log-file`.
+`--max-var-bytes`, `--read-only`, `--allowed-root`, `--log-file`, `--no-undo`.
 
 Browser and screen: `--browser-path`, `--no-headless`, `--shots-dir`,
 `--max-image-width`.
@@ -1307,7 +1343,7 @@ HTTP: `--http`, `--host`, `--port`, `--path`, `--no-cors`, `--allowed-origin`,
 `--strict-sessions`, `--sse-replies`, `--max-body-bytes`, `--tunnel`,
 `--no-tunnel`, `--no-auth`, `--panel-port`, `--no-panel`.
 
-Commands: `setup`, `key create|list|revoke`, `panel`, `block`, `unblock`, `service`,
+Commands: `setup`, `key create|list|revoke`, `panel`, `block`, `unblock`, `undo`, `service`,
 `hub …`, `join`, `agent`, `leave`, `--doctor`, `--print-config`, `--list-tools`, `--help`, `--version`.
 
 ### Environment variables
@@ -1317,7 +1353,7 @@ Commands: `setup`, `key create|list|revoke`, `panel`, `block`, `unblock`, `servi
 `TERMINALMCP_READ_ONLY`, `TERMINALMCP_LOG_FILE`, `TERMINALMCP_ALLOWED_ROOTS`,
 `TERMINALMCP_CONFIG`, `TERMINALMCP_TOOLS`, `TERMINALMCP_VARS_FILE`,
 `TERMINALMCP_BROWSER_PATH`, `TERMINALMCP_BROWSER_HEADLESS`,
-`TERMINALMCP_SHOTS_DIR`, `TERMINALMCP_PLUGINS`, `TERMINALMCP_HTTP`,
+`TERMINALMCP_SHOTS_DIR`, `TERMINALMCP_UNDO`, `TERMINALMCP_PLUGINS`, `TERMINALMCP_HTTP`,
 `TERMINALMCP_HTTP_HOST`, `TERMINALMCP_HTTP_PORT`, `TERMINALMCP_HTTP_PATH`,
 `TERMINALMCP_HTTP_CORS`, `TERMINALMCP_HTTP_ALLOWED_ORIGINS`, `TERMINALMCP_HOME`.
 
@@ -1449,6 +1485,7 @@ src/running.js            every process that was started, and the checkpoint bef
 src/block.js              the owner's stop button
 src/panel/                the panel: its own listener, and the page
 src/service.js            starting at login, and the supervisor that keeps it up
+src/undo.js               copies of what the file tools change, and putting them back
 src/regex.js              a time limit for patterns that come from a caller
 src/hub/server.js         the hub: machines, routing, who may use which
 src/hub/agent.js          a machine's side: joining, staying connected, answering
@@ -1534,7 +1571,7 @@ quietly disappear:
 ## Testing
 
 ```bash
-npm test                 # 1468 assertions
+npm test                 # 1560 assertions
 npm run test:smoke       # stdio protocol, exec, jobs, bulk, files, profiles (102)
 npm run test:guards      # guardrails: readOnly, allowedRoots, deny*         (14)
 npm run test:tools       # extended tools: search, git, fs, archive, bulk   (172)
@@ -1548,6 +1585,7 @@ npm run test:http        # HTTP transport: streamable, legacy SSE, tunnel     (8
 npm run test:auth        # keys, the OAuth flow, permissions, isolation      (191)
 npm run test:panel       # the panel, the stop button, the service           (93)
 npm run test:hub         # several machines, a bad line, a hub gone bad       (117)
+npm run test:undo        # every file tool there and back, random runs of them (92)
 ```
 
 The tests spawn the **real server** and speak MCP to it — over stdio for the

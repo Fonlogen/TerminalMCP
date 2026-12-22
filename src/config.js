@@ -98,6 +98,17 @@ export const DEFAULTS = {
     maxImageBytes: 5242880,
   },
 
+  // --- Undo. ---
+  // Before a file tool changes, moves or deletes something, a copy goes to
+  // ~/.terminalmcp/undo, and the "undo" tool or the panel can put it back.
+  // Commands are not covered. The oldest copies go first when it gets too much.
+  undo: {
+    enabled: true,
+    days: 7,
+    maxBytes: 524288000,
+    maxChangeBytes: 104857600,
+  },
+
   // --- Optional plugins: integrations that are off unless asked for. ---
   // Names of built-in plugins (fivem, discord, telegram), or paths to your
   // own .js files. A plugin is never part of "all": naming it here is what
@@ -179,6 +190,7 @@ function envOverrides() {
     out.browser = { ...(out.browser || {}), headless: truthy(e.TERMINALMCP_BROWSER_HEADLESS) };
   }
   if (e.TERMINALMCP_SHOTS_DIR) out.screenshots = { dir: e.TERMINALMCP_SHOTS_DIR };
+  if (e.TERMINALMCP_UNDO) out.undo = { enabled: truthy(e.TERMINALMCP_UNDO) };
   if (e.TERMINALMCP_PLUGINS) out.plugins = e.TERMINALMCP_PLUGINS;
   if (e.TERMINALMCP_ALLOWED_ROOTS) {
     out.allowedRoots = e.TERMINALMCP_ALLOWED_ROOTS.split(/[;:](?![\\/])/).filter(Boolean);
@@ -242,6 +254,7 @@ export function loadConfig({ cwd = process.cwd(), overrides = {}, files = null, 
     ...(envCfg.screenshots || {}),
     ...(overrides.screenshots || {}),
   };
+  cfg.undo = { ...DEFAULTS.undo, ...(fileCfg.undo || {}), ...(envCfg.undo || {}), ...(overrides.undo || {}) };
   // Per-plugin settings merge one level down, so setting a Discord token in a
   // config file does not erase the Telegram block next to it.
   cfg.pluginConfig = { ...(fileCfg.pluginConfig || {}) };

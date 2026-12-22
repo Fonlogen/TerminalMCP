@@ -9,6 +9,7 @@ import { compileGlobList } from '../glob.js';
 import { walk, looksBinaryPath, looksBinaryBuffer, DEFAULT_SKIP_DIRS } from '../walk.js';
 import { truncateMiddle } from '../format.js';
 import { unifiedDiff } from '../diff.js';
+import { willWrite } from '../undo.js';
 import { isQuick, patienceOf, tester, within } from '../regex.js';
 
 const P = {
@@ -207,6 +208,7 @@ export function createHandlers({ cfg }) {
               totalMatches -= count;
               continue;
             }
+            await willWrite(entry.absPath);
             await writeFile(entry.absPath, updated, 'utf8');
             filesChanged++;
             perFile.push({ relPath: entry.relPath, count });

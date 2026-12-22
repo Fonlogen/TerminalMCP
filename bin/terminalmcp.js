@@ -28,6 +28,7 @@ import { checkFolder, describeSettings, listOf, runKeys, runSetup } from '../src
 import { resolveSecret } from '../src/plugins.js';
 import { detectAvailable, resolveShell } from '../src/shells.js';
 import { buildToolset, describeGroups, GROUP_NAMES, ALIASES } from '../src/tools/index.js';
+import { History } from '../src/undo.js';
 import { findBrowser } from '../src/cdp.js';
 import { LINUX_CAPTURERS, sessionType } from '../src/screen.js';
 import { BUILTIN_PLUGINS, describePlugins, loadPlugins, parsePluginList } from '../src/plugins.js';
@@ -79,6 +80,10 @@ On this machine:
                                      (--no-open: only print the address)
   terminalmcp block                  stop everything and run nothing more, for anybody
   terminalmcp unblock                release it
+  terminalmcp undo                   what clients have changed in files lately; then
+                                     undo <id>, undo diff <id>, undo --since <id>
+                                     (--force: also where a file was changed again),
+                                     undo clear to delete the copies
   terminalmcp service install        start with the computer; server options may follow
   terminalmcp service status | logs | start | stop | restart | uninstall
 
@@ -154,6 +159,7 @@ Options:
   --max-output-bytes <n> byte cap per returned stream
   --login                run commands through a login shell
   --read-only            block writes and command execution
+  --no-undo              keep no copies of what the file tools change
   --allowed-root <dir>   restrict file tools to this directory (repeatable)
   --log-file <file>      append a JSONL audit log of tool calls
   --vars-file <file>     mirror the server variable store to this file so it survives a restart
@@ -203,6 +209,7 @@ function overridesFrom(args) {
   if (args.login) o.login = true;
   if (args.keep_ansi) o.keepAnsi = true;
   if (args.read_only) o.readOnly = true;
+  if (args.no_undo) o.undo = { enabled: false };
   if (typeof args.log_file === 'string') o.logFile = args.log_file;
   if (args.allowed_root) {
     o.allowedRoots = Array.isArray(args.allowed_root) ? args.allowed_root : [args.allowed_root];
@@ -412,6 +419,7 @@ function doctor(cfg, plugins, settings, store) {
     `read-only   ${cfg.readOnly}`,
     `allowedRoots ${cfg.allowedRoots.length ? cfg.allowedRoots.join(', ') : '(unrestricted)'}`,
     `denyCommands ${cfg.denyCommands.length || 0} pattern(s)`,
+    `undo        ${cfg.undo.enabled ? `copies kept for ${cfg.undo.days} day(s), up to ${Math.round(cfg.undo.maxBytes / 1048576)} MB, in ${join(store.home, 'undo')}` : 'off'}`,
     `vars store  ${cfg.varsFile ? `mirrored to ${cfg.varsFile}` : 'memory only'}, max ${cfg.maxVars} x ${cfg.maxVarBytes}B`,
     `browser     ${describeBrowser(cfg)}`,
     `screen      ${describeScreen()}`,
@@ -496,14 +504,16 @@ async function main() {
   try { ({ port } = configure(args).http); } catch { /* said when it matters */ }
   const store = new AuthStore(authHome(), { hub: isHub, port: port ?? (isHub ? HUB_PORT : 8787) });
   setBlockCommand(store.command);
+  const copies = () => (isHub ? null : new History({ ...configure(args).undo, dir: join(store.home, 'undo') }));
   const commands = {
     ...(isHub ? hubCommands(store, args) : {
+      undo: () => undo(copies(), args),
       join: () => join_(store, args),
       leave: () => leave(store),
     }),
-    setup: () => (args.web ? openPanel(store, args, 'settings') : runSetup({ store, args })),
+    setup: () => (args.web ? openPanel(store, args, 'settings', copies()) : runSetup({ store, args })),
     key: () => runKeys({ store, args }),
-    panel: () => openPanel(store, args),
+    panel: () => openPanel(store, args, '', copies()),
     block: () => { setBlocked(true); process.stdout.write(`Blocked: nothing runs until "${store.command} unblock".\n`); return 0; },
     unblock: () => { setBlocked(false); process.stdout.write('Released.\n'); return 0; },
     service: () => runService({
@@ -630,6 +640,7 @@ async function main() {
     `${cfg.readOnly ? ' [READ-ONLY]' : ''}`,
   );
 
+  server.history?.start();
   if (blockedSince() !== null) log(`BLOCKED by the owner: nothing runs until "${store.command} unblock"`);
   onBlocked((at) => {
     log('blocked by the owner: stopping everything');
@@ -776,6 +787,7 @@ const COMMAND_OPTIONS = {
   ],
   key: ['name', 'person', 'levels', 'machines', 'days'],
   panel: ['no_open', 'panel_port'],
+  undo: ['since', 'force'],
   invite: ['name'],
   join: ['name', 'levels', 'folder'],
 };
@@ -817,6 +829,50 @@ function hubCommands(store, args) {
       return 0;
     },
   };
+}
+
+/** The same as the tool and the panel, for whoever sits at this machine. */
+async function undo(history, args) {
+  const say = (line = '') => process.stdout.write(`${line}\n`);
+  const [, first, second] = args._;
+  // A flag takes the word after it: "undo --force <id>".
+  const force = args.force !== undefined;
+  const id = typeof args.force === 'string' ? args.force : first;
+  const line = (c) => `${c.id}  ${new Date(c.at).toLocaleString()}  ${c.client}${c.user === 'local' ? '' : ` (${c.user})`}  ` +
+    `${c.reverts.length ? `undo of ${c.reverts.join(', ')}` : `${c.tool}, ${c.did}`}\n${c.paths.map((p) => `    ${p}`).join('\n')}${c.files > c.paths.length ? `\n    … ${c.files} in all` : ''}` +
+    `${c.undone ? `\n    undone by ${c.undone}` : ''}${c.complete ? '' : '\n    interrupted'}`;
+
+  if (id === 'clear') {
+    const { bytes } = history.usage();
+    say(`Deleted the copies of ${history.clear()} change(s), ${Math.round(bytes / 1048576)} MB. They cannot be undone any more.`);
+    return 0;
+  }
+  if (id === 'diff') {
+    const change = history.get(second);
+    if (!change) throw new Error('Which one? terminalmcp undo diff <id>, with an id from "terminalmcp undo".');
+    say(await history.describe(change));
+    return 0;
+  }
+  const since = one(args.since, 'since');
+  if (id === undefined && since === undefined) {
+    const all = history.list();
+    if (!all.length) say(`Nothing. What clients do to files with the file tools is kept for ${history.days} day(s); what commands do is not.`);
+    for (const c of all.slice(0, 30).reverse()) say(line(c));
+    if (all.length > 30) say(`and ${all.length - 30} older`);
+    return 0;
+  }
+  const plan = since === undefined ? [id] : history.since(since)?.map((c) => c.id);
+  if (!plan) throw new Error(`There is no change ${since}.`);
+  if (!plan.length) { say('There is nothing to undo.'); return 0; }
+  try {
+    const out = await history.revert(plan, { force, meta: { user: 'local', owner: 'local', client: 'command line' } });
+    say(`Undone: ${out.undone.join(', ')}. To take that back: terminalmcp undo ${out.id}`);
+    for (const path of out.left) say(`Left as it is: ${path}`);
+    return 0;
+  } catch (err) {
+    if (err.done?.length) say(`Undone before that: ${err.done.join(', ')} (as ${err.by}).`);
+    throw err.problems ? new Error(`${err.message}\nNothing of it was touched. See "terminalmcp undo diff ${err.change}"; --force undoes it anyway.`) : err;
+  }
 }
 
 async function join_(store, args) {
@@ -865,11 +921,11 @@ function commandHint() {
  * Open the panel of the server that is running. When none is, there is still
  * something to set up, so a panel without a server is started for that.
  */
-async function openPanel(store, args, view = '') {
+async function openPanel(store, args, view = '', history = null) {
   let [info] = await runningServers(store.home);
   let alone = false;
   if (!info) {
-    ({ info } = await startPanel({ store, port: args.panel_port === undefined ? PANEL_PORT : Number(args.panel_port) }));
+    ({ info } = await startPanel({ store, history, port: args.panel_port === undefined ? PANEL_PORT : Number(args.panel_port) }));
     alone = true;
     // An interrupted program does not run its exit handlers.
     process.on('SIGINT', () => process.exit(0));

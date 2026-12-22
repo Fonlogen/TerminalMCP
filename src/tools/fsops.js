@@ -1,14 +1,15 @@
 // Group: fs — the filesystem verbs that are not reading or writing content.
 
 import {
-  copyFile, cp, rename, rm, mkdir, stat, lstat, chmod, symlink, readlink,
+  copyFile, cp, rename, rm, lstat, chmod, symlink, readlink,
   utimes, open, readdir,
 } from 'node:fs/promises';
 import { createReadStream } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 import process from 'node:process';
-import { resolveSafePath } from '../guards.js';
+import { isInside, realPathOf, resolveSafePath } from '../guards.js';
+import { didMove, discard, makeDir, willChangeMode, willCreateTree, willPut, willWrite } from '../undo.js';
 import { walk, walkAll } from '../walk.js';
 import { truncateMiddle } from '../format.js';
 
@@ -93,13 +94,24 @@ export function createHandlers({ cfg }) {
           if (exists && !p.force) {
             throw new Error(`Destination exists: ${dest} (pass force:true to overwrite)`);
           }
-          await mkdir(dirname(dest), { recursive: true });
+          await makeDir(dirname(dest));
           if (st.isDirectory()) {
             if (!p.recursive) throw new Error(`${src} is a directory — pass recursive:true`);
+            // Into what is there already it goes file by file.
+            const announce = async (from, to) => {
+              await makeDir(to);
+              for (const e of await readdir(from, { withFileTypes: true })) {
+                if (e.isDirectory()) await announce(join(from, e.name), join(to, e.name));
+                else await willPut(join(to, e.name));
+              }
+            };
+            if (exists) await announce(src, dest);
+            else await willCreateTree(dest);
             await cp(src, dest, { recursive: true, force: true });
             const { items } = await walkAll(dest, { showHidden: true, maxDepth: 64 });
             return `copied directory ${src} -> ${dest} (${items.length} file(s))`;
           }
+          await willWrite(dest);
           await copyFile(src, dest);
           return `copied ${src} -> ${dest} (${humanBytes(st.size)})`;
         }
@@ -111,8 +123,13 @@ export function createHandlers({ cfg }) {
           if (exists && !p.force) {
             throw new Error(`Destination exists: ${dest} (pass force:true to overwrite)`);
           }
-          await mkdir(dirname(dest), { recursive: true });
-          if (exists && p.force) await rm(dest, { recursive: true, force: true });
+          // Before making room for it: what if there is nothing to put there?
+          if (!await lstat(src).catch(() => null)) throw new Error(`Source not found: ${src}`);
+          const [from, to] = [realPathOf(src), realPathOf(dest)];
+          if (from === to) throw new Error(`${src} and ${dest} are the same place`);
+          if (exists && (isInside(from, to) || isInside(to, from))) throw new Error(`One of ${src} and ${dest} is inside the other`);
+          await makeDir(dirname(dest));
+          if (exists) await discard(dest);
           try {
             await rename(src, dest);
           } catch (err) {
@@ -120,8 +137,10 @@ export function createHandlers({ cfg }) {
             if (err.code !== 'EXDEV') throw err;
             await cp(src, dest, { recursive: true, force: true });
             await rm(src, { recursive: true, force: true });
+            await didMove(src, dest);
             return `moved ${src} -> ${dest} (across filesystems: copied then removed)`;
           }
+          await didMove(src, dest);
           return `moved ${src} -> ${dest}`;
         }
 
@@ -139,22 +158,23 @@ export function createHandlers({ cfg }) {
               );
             }
             const { items } = await walkAll(src, { showHidden: true, maxDepth: 64, maxEntries: 100000 });
-            await rm(src, { recursive: true, force: true });
-            return `deleted directory ${src} (${items.length} file(s))`;
+            const kept = await discard(src);
+            return `deleted directory ${src} (${items.length} file(s))${kept ? ', kept for undo' : ''}`;
           }
-          await rm(src, { force: true });
-          return `deleted ${src} (${humanBytes(st.size)})`;
+          const kept = await discard(src);
+          return `deleted ${src} (${humanBytes(st.size)})${kept ? ', kept for undo' : ''}`;
         }
 
         case 'mkdir': {
-          await mkdir(src, { recursive: true, ...(p.mode ? { mode: parseInt(p.mode, 8) } : {}) });
+          await makeDir(src, p.mode ? { mode: parseInt(p.mode, 8) } : {});
           return `created directory ${src}`;
         }
 
         case 'touch': {
           const existed = await lstat(src).then(() => true, () => false);
           if (!existed) {
-            await mkdir(dirname(src), { recursive: true });
+            await makeDir(dirname(src));
+            await willWrite(src);
             await (await open(src, 'a')).close();
             return `created empty file ${src}`;
           }
@@ -196,6 +216,7 @@ export function createHandlers({ cfg }) {
           }
           const parsed = parseInt(p.mode, 8);
           if (Number.isNaN(parsed)) throw new Error(`mode must be octal digits, got ${JSON.stringify(p.mode)}`);
+          await willChangeMode(src);
           await chmod(src, parsed);
           return `chmod ${p.mode} ${src}`;
         }
@@ -203,8 +224,9 @@ export function createHandlers({ cfg }) {
         case 'symlink': {
           if (!p.to) throw new Error('symlink needs "to" (the link to create)');
           const link = resolveSafePath(cfg, p.to, { forWrite: true });
-          await mkdir(dirname(link), { recursive: true });
+          await makeDir(dirname(link));
           const st = await lstat(src).catch(() => null);
+          if (!await lstat(link).catch(() => null)) await willCreateTree(link);
           await symlink(src, link, st?.isDirectory() && process.platform === 'win32' ? 'dir' : undefined);
           return `symlinked ${link} -> ${src}`;
         }

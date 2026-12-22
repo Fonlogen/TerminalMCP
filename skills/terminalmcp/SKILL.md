@@ -5,13 +5,22 @@ description: Drive a machine through the TerminalMCP server — run shell comman
 
 # TerminalMCP
 
-Full terminal, filesystem, browser and system control over MCP. Up to 28 tools
-in thirteen groups, built so a whole task fits in as few calls — and as few
+Full terminal, filesystem, browser and system control over MCP. Up to 32 tools
+in fifteen groups, built so a whole task fits in as few calls — and as few
 tokens — as possible.
 
 Not every group is always enabled. Call `shell_info` once if you need to know
 what you have; it reports the active profile. Anything not exposed as a tool is
 still reachable through `shell_exec`.
+
+## Undoing
+
+Changes made with the file tools can be taken back with `undo` (`list`, `diff`,
+`revert`); one call is one change. What a command did cannot. So prefer
+`file_write`, `file_edit` and `fs_op` over `echo >`, `sed -i`, `mv` and `rm` when
+the user might want it back, and use `revert` instead of retyping the old
+content. If it says that a file was changed again since, look at the `diff` and
+ask before using `force`.
 
 ## When there is a `machines` tool
 
@@ -53,6 +62,7 @@ GOOD: shell_bulk { steps: [
 | See a file's shape before reading it | `code` action `outline` |
 | Create or replace a whole file | `file_write` |
 | Change a few lines of an existing file | `file_edit` |
+| Take back a change to a file, or several | `undo` |
 | Apply a patch someone gave you | `diff` action `apply` |
 | See what is in a directory | `fs_list`, or `fs_op` action `tree` |
 | Copy, move, delete, chmod, hash, disk usage | `fs_op` |

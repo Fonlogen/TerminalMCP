@@ -23,7 +23,7 @@ let state = null;
 let lost = false;
 
 class Refused extends Error {
-  constructor(message, status, field) { super(message); this.status = status; this.field = field; }
+  constructor(message, status, field, more) { super(message); this.status = status; this.field = field; this.more = more; }
 }
 
 async function call(name, body) {
@@ -34,7 +34,7 @@ async function call(name, body) {
   });
   const data = await res.json();
   if (res.status === 401) { leave(); throw new Refused(data.error, 401); }
-  if (!res.ok) throw new Refused(data.error, res.status, data.field);
+  if (!res.ok) throw new Refused(data.error, res.status, data.field, data);
   return data;
 }
 
@@ -72,6 +72,7 @@ async function refresh() {
     lost = true;
   }
   draw();
+  loadChanges();
 }
 
 // ------------------------------------------------------------ small pieces
@@ -170,6 +171,7 @@ function syncRows(box, items, key, empty, make) {
 
 function dialog(...content) {
   const d = $('dialog');
+  d.classList.remove('wide');
   d.replaceChildren(...content);
   if (!d.open) d.showModal();
   return d;
@@ -230,7 +232,8 @@ function logRow(e, isNew = false) {
   h('div', { class: 'more' },
     h('p', { class: 'soft small' }, [e.user, e.machine && `on ${e.machine}`, moment.format(e.at), e.ms !== undefined && `took ${span(e.ms)}`, e.via && `inside ${e.via}`].filter(Boolean).join(' · ')),
     e.error && h('p', { class: e.refused ? '' : 'error' }, e.error),
-    e.args && e.args !== '{}' && h('pre', {}, e.args)));
+    e.args && e.args !== '{}' && h('pre', {}, e.args),
+    e.change && h('div', {}, h('button', { type: 'button', onclick: () => showChange(e.change) }, 'What it changed in files'))));
 }
 
 const matches = (e) => (!filter.failed || !e.ok || e.exit) && (filter.steps || !e.parent)
@@ -330,6 +333,112 @@ function drawActivity() {
     fact('Folder', !state.isHub && h('code', {}, s.cwd)),
     fact('Running since', `${moment.format(s.startedAt)}${s.service ? ', as a service' : ''}`),
     fact('Version', `${s.version}, ${s.tools} tools${s.readOnly ? ', read-only' : ''}`))));
+}
+
+// ----------------------------------------------------------------- changes
+
+let changes = null;
+
+function changesView() {
+  return [h('section', {},
+    h('div', { class: 'head' },
+      h('div', {}, h('h2', {}, 'Changes to files'), h('p', { class: 'soft' }, 'By the file tools. What a command does is not here: a shell, git, a package manager.')),
+      sureButton('Delete all copies', 'Then nothing can be undone. Delete?', async () => { await act('forget', {}); await loadChanges(); })),
+    h('div', { class: 'card', id: 'changes' }),
+    h('p', { class: 'soft small', id: 'changes-room' }))];
+}
+
+async function loadChanges() {
+  if (current !== 'changes') return;
+  try { changes = await call('changes', {}); } catch { return; }
+  drawChanges();
+}
+
+const place = (p) => h('code', {}, p);
+const verb = (c) => (c.reverts.length ? 'Undone' : c.did[0].toUpperCase() + c.did.slice(1));
+
+function drawChanges() {
+  if (!$('changes') || !changes) return;
+  const all = changes.changes;
+  // An undo is shown at what it has undone, for as long as that is here.
+  const here = new Set(all.map((c) => c.id));
+  const shown = all.filter((c) => !c.reverts.length || !c.reverts.some((r) => here.has(r)));
+  syncRows($('changes'), shown, (c) => c.id, 'None yet. When a client writes, moves or deletes a file, it can be taken back here.', (c) => {
+    const state_ = h('p', { class: 'soft small' });
+    const tools = h('div', { class: 'tools' });
+    let drawn = null;
+    return [
+      h('li', {},
+        h('div', {}, h('p', { class: 'title' }, verb(c), ' ', h('span', { class: 'soft' }, `by ${c.client}${c.user === 'local' ? '' : `, ${c.user.replace(/^hub:/, '')}`}${c.reverts.length ? '' : ` with ${c.tool}`}`)),
+          h('div', { class: 'places' }, c.paths.slice(0, 3).map(place), c.files > 3 && h('span', { class: 'soft small' }, `and ${c.files - 3} more`)), state_),
+        tools),
+      (now) => {
+        const by = now.undone && changes.changes.find((x) => x.id === now.undone);
+        state_.textContent = `${ago(now.at)}${now.undone ? ` · undone${by ? ` ${ago(by.at)}` : ''}` : ''}${now.complete ? '' : ' · interrupted'}`;
+        if (drawn === String(now.undone)) return;
+        drawn = String(now.undone);
+        const together = by ? by.reverts.length : 0;
+        tools.replaceChildren(...[
+          h('button', { type: 'button', class: 'quiet', onclick: () => showChange(c.id) }, 'What changed'),
+          now.undone
+            ? by && h('button', { type: 'button', onclick: () => takeBack([by.id]) }, together > 1 ? `Bring all ${together} back` : 'Bring back')
+            : [
+              h('button', { type: 'button', class: 'quiet', onclick: () => fromHere(c) }, 'Undo from here on'),
+              h('button', { type: 'button', onclick: () => takeBack([c.id]) }, 'Undo'),
+            ],
+        ].flat().filter(Boolean));
+      },
+    ];
+  });
+  const mb = (n) => (n < 1048576 ? `${Math.ceil(n / 1024)} KB` : `${Math.round(n / 1048576)} MB`);
+  $('changes-room').textContent = `Copies are kept for ${changes.days} days and take ${mb(changes.bytes)} of at most ${mb(changes.maxBytes)}. Deleted files are among them.`;
+}
+
+/** Undo these, or say what is in the way and ask. */
+async function takeBack(ids, force = false) {
+  try {
+    const out = await call('undo', { ids, force });
+    if ($('dialog').open) $('dialog').close();
+    if (out.left.length) tell('Most of it is undone', `Left as it is, because no copy was kept: ${out.left.join(', ')}`);
+  } catch (err) {
+    if (err.status === 401) return;
+    const { problems, change, done = [] } = err.more ?? {};
+    if (!problems) tell('It did not work', err.message);
+    else {
+      dialog(h('div', { class: 'stack' },
+        h('h2', {}, 'Something has changed since'),
+        done.length > 0 && h('p', {}, `${done.length} change${done.length === 1 ? ' is' : 's are'} undone. The next one is in the way:`),
+        h('ul', { class: 'problems' }, problems.slice(0, 12).map((p) => h('li', {}, place(p.path), h('span', { class: 'soft small' }, p.why)))),
+        problems.length > 12 && h('p', { class: 'soft small' }, `and ${problems.length - 12} more`),
+        h('p', {}, 'Undoing it anyway replaces what is there now. That is kept as well, so it can be brought back.'),
+        h('div', { class: 'tools' }, closeButton('Leave it'), h('button', { type: 'button', class: 'main', onclick: () => takeBack(ids.slice(ids.indexOf(change)), true) }, 'Undo anyway'))));
+    }
+  }
+  await loadChanges();
+}
+
+async function fromHere(c) {
+  let plan;
+  try { ({ changes: plan } = await call('plan', { since: c.id })); } catch (err) { tell('It did not work', err.message); return; }
+  if (plan.length < 2) { takeBack([c.id]); return; }
+  const who = [...new Set(plan.map((x) => x.client))].join(', ');
+  dialog(h('div', { class: 'stack' },
+    h('h2', {}, `Undo ${plan.length} changes?`),
+    h('p', {}, `This one and everything after it, by ${who}:`),
+    h('ul', { class: 'problems' }, plan.slice(0, 12).map((x) => h('li', {}, place(x.paths[0] ?? x.tool), h('span', { class: 'soft small' }, `${verb(x)}, ${ago(x.at)}${x.files > 1 ? `, and ${x.files - 1} more` : ''}`)))),
+    plan.length > 12 && h('p', { class: 'soft small' }, `and ${plan.length - 12} more changes`),
+    h('div', { class: 'tools' }, closeButton('Cancel'), h('button', { type: 'button', class: 'main', onclick: () => takeBack(plan.map((x) => x.id)) }, `Undo ${plan.length} changes`))));
+}
+
+async function showChange(id) {
+  let text;
+  try { ({ text } = await call('diff', { id })); } catch (err) { tell('It cannot be shown', err.message); return; }
+  const kind = (l) => (/^(\+\+\+|---) /.test(l) ? 'soft' : l.startsWith('+') ? 'ins' : l.startsWith('-') ? 'del' : l.startsWith('@@') ? 'soft' : null);
+  dialog(h('div', { class: 'stack' },
+    h('h2', {}, 'What changed'),
+    h('pre', { class: 'diff' }, text.split('\n').slice(0, 3000).map((l) => h('span', { class: kind(l) }, `${l}\n`))),
+    h('div', { class: 'tools' }, closeButton())));
+  $('dialog').classList.add('wide');
 }
 
 // ---------------------------------------------------------------- machines
@@ -748,7 +857,7 @@ function showError(root, err) {
 
 // ------------------------------------------------------------ putting it up
 
-const views = { activity, machines: machinesView, access, settings };
+const views = { activity, changes: changesView, machines: machinesView, access, settings };
 let current = null;
 
 async function show(name) {
@@ -760,7 +869,9 @@ async function show(name) {
   if (current !== name) return;
   $('view').replaceChildren(...content);
   drawLog();
+  drawChanges();
   draw();
+  loadChanges();
 }
 
 function draw() {
@@ -771,6 +882,7 @@ function draw() {
   $('machine').textContent = state.machine;
   document.title = `${state.blockedSince ? 'Stopped · ' : ''}TerminalMCP ${state.isHub ? '' : 'on '}${state.machine}`;
   $('block').hidden = Boolean(state.blockedSince) || !session;
+  $('nav-changes').hidden = !state.undo;
   $('nav-machines').hidden = !state.isHub;
   if (state.server.running) drawActivity();
   drawAccess();

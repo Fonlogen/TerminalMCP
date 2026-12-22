@@ -21,7 +21,7 @@ function check(name, cond, detail = '') {
 function client(extraArgs, env = {}) {
   const proc = spawn(process.execPath, [ENTRY, ...extraArgs], {
     stdio: ['pipe', 'pipe', 'pipe'],
-    env: { ...process.env, TERMINALMCP_CONFIG: join(tmpdir(), 'no-such-terminalmcp.json'), ...env },
+    env: { ...process.env, TERMINALMCP_HOME: join(tmpdir(), 'tmcp-guards-home'), TERMINALMCP_CONFIG: join(tmpdir(), 'no-such-terminalmcp.json'), ...env },
   });
   let buf = '';
   let id = 0;
@@ -114,6 +114,7 @@ async function main() {
 
   await rm(dir, { recursive: true, force: true }).catch(() => {});
   await rm(outside, { recursive: true, force: true }).catch(() => {});
+  await rm(join(tmpdir(), 'tmcp-guards-home'), { recursive: true, force: true }).catch(() => {});
 
   console.log(`\n${passed} passed, ${failures.length} failed`);
   if (failures.length) { failures.forEach((f) => console.log(`  - ${f}`)); process.exit(1); }

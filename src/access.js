@@ -67,6 +67,7 @@ const ACTION_LEVEL = {
     ...each('files', ['copy', 'move', 'delete', 'mkdir', 'touch', 'chmod']),
   },
   archive: { list: 'read', ...each('files', ['create', 'extract', 'gzip', 'gunzip']) },
+  undo: { ...each('read', ['list', 'diff']), revert: 'files' },
   json_tool: { ...each('read', ['get', 'keys', 'validate']), ...each('files', ['set', 'delete', 'merge', 'format']) },
   diff: { ...each('read', ['files', 'text']), apply: 'files' },
   // Everything else here starts the package manager, which runs scripts.
@@ -75,7 +76,7 @@ const ACTION_LEVEL = {
   sys_info: each('read', ['overview', 'cpu', 'memory', 'disk', 'uptime']),
 };
 
-const DEFAULT_ACTION = { pkg: 'detect', sys_info: 'overview' };
+const DEFAULT_ACTION = { pkg: 'detect', sys_info: 'overview', undo: 'list' };
 
 /** Known levels only, without duplicates, in a stable order. */
 export function normaliseLevels(input) {

@@ -9,6 +9,7 @@ import { appendFile } from 'node:fs/promises';
 import { buildToolset } from './tools/index.js';
 import { applyInterpolation, maskedContext, unresolvedNote, varContext } from './tools/interpolate.js';
 import { PolicyError } from './policy.js';
+import { summarise } from './monitor.js';
 import { currentCall } from './running.js';
 import { checkArguments } from './validate.js';
 import { LEVELS, assertAllowed, expandLevels, filterTools, restrictConfig } from './access.js';
@@ -19,8 +20,9 @@ export class ToolView {
    * `principal` is who is calling and with which permissions; null means the
    * local user, who has them all.
    */
-  constructor({ cfg, plugins, workspace, monitor, principal = null, privateDirs = [] }) {
+  constructor({ cfg, plugins, workspace, monitor, history = null, principal = null, privateDirs = [] }) {
     this.monitor = monitor;
+    this.history = history;
     this.principal = principal;
     this.levels = principal ? expandLevels(principal.levels) : LEVELS;
     const trusted = this.levels.includes('shell');
@@ -31,6 +33,8 @@ export class ToolView {
     // variables or, worse, change one that ends up in a command they run.
     const corner = trusted ? workspace : workspace.corner(JSON.stringify([this.levels, this.cfg.allowedRoots, this.cfg.writeRoots]));
     this.owner = corner.owner;
+    this.user = workspace.owner;
+    this.trusted = trusted;
     this.jobs = corner.jobs;
     this.vars = corner.vars;
 
@@ -46,6 +50,14 @@ export class ToolView {
     const same = this.tools === toolset.tools;
     this.toolBytes = same ? toolset.bytes : JSON.stringify({ tools: this.tools }).length;
     this.toolTokens = same ? toolset.estimatedTokens : Math.round(this.toolBytes / 3.6);
+  }
+
+  /**
+   * Whether a change to files is this caller's business: its own, and with
+   * `shell` also what the weaker clients of the same person did.
+   */
+  sees(change) {
+    return change.user === this.user && (this.trusted || change.owner === this.owner);
   }
 
   async audit(entry, principal = this.principal) {
@@ -78,7 +90,7 @@ export class ToolView {
         if (this.principal) assertAllowed(this.levels, name, args);
         if (this.cfg.restricted) checkArguments(this.schemas.get(name), args);
         try {
-          return await this.handlers[name](args);
+          return await this._recorded(name, args, logged, caller);
         } catch (err) {
           // Before it is kept or shown anywhere: errors quote what went wrong.
           const scrubbed = this.vars.scrub(err.message);
@@ -92,6 +104,22 @@ export class ToolView {
       record({ ok: false, error: this.vars.scrub(err.message) });
       throw err;
     }
+  }
+
+  /** The handler, with everything it does to files kept as one change. */
+  async _recorded(name, args, logged, caller) {
+    const work = () => this.handlers[name](args);
+    if (!this.history || currentCall()?.parent) return work();
+    let lost = [];
+    const { shown } = currentCall();
+    const out = await this.history.record({
+      user: this.user, owner: this.owner, client: String(caller?.client ?? 'this machine').slice(0, 80), tool: name, summary: summarise(logged),
+    }, work, {
+      told: (id, notes) => { if (id) shown.change = id; lost = notes; },
+    });
+    if (!lost.length) return out;
+    const note = `Cannot be undone, no copy was kept: ${lost.slice(0, 5).join(', ')}${lost.length > 5 ? ` and ${lost.length - 5} more` : ''}`;
+    return out && typeof out === 'object' ? { ...out, text: `${out.text ?? ''}\n${note}` } : `${out}\n${note}`;
   }
 
   /**

@@ -555,7 +555,7 @@ export class HubServer extends Server {
   constructor(cfg, plugins, { store, log }) {
     // No variables are kept here, so there is no file for them either: it would
     // be the one of the server next door.
-    super({ ...cfg, varsFile: null }, plugins);
+    super({ ...cfg, varsFile: null, undo: { enabled: false } }, plugins);
     this.schemas = new Map(this.tools.map((t) => [t.name, t.inputSchema]));
     this.instructions = INSTRUCTIONS + this.instructions;
     this.machines = new Machines({

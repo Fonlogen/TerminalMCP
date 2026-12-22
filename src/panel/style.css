@@ -134,6 +134,8 @@ dialog form, dialog .stack { display: grid; gap: 16px; }
 dialog .tools { justify-content: flex-end; }
 
 @media (max-width: 700px) {
+  #changes .rows > li { grid-template-columns: minmax(0, 1fr); }
+  #changes .tools { margin-left: -10px; }
   .bar { gap: 4px 12px; }
   .brand { flex: 1; }
   nav { order: 3; width: 100%; margin: 0; }
@@ -149,3 +151,11 @@ dialog .tools { justify-content: flex-end; }
   .log details.new { animation: arrive .6s ease-out; }
   @keyframes arrive { from { background: var(--hover); } }
 }
+dialog.wide { width: min(900px, calc(100vw - 32px)); }
+.places { display: grid; gap: 1px; }
+.problems { list-style: none; display: grid; gap: 8px; max-height: 40vh; overflow: auto; }
+.problems li { display: grid; }
+.diff { background: var(--bg); border-radius: 8px; padding: 12px; max-height: 60vh; overflow: auto; }
+.diff .ins { color: var(--good); }
+.diff .del { color: var(--bad); }
+.diff .soft { color: var(--soft); }

@@ -157,7 +157,7 @@ async function main() {
     let r = await req('GET', '/health');
     check('GET /health returns ok', r.status === 200 && r.json?.status === 'ok', r.text.slice(0, 200));
     check('/health names the server', r.json?.name === 'terminalmcp', r.text.slice(0, 200));
-    check('/health lists the full toolset', r.json?.tools?.length === 31, JSON.stringify(r.json?.tools));
+    check('/health lists the full toolset', r.json?.tools?.length === 32, JSON.stringify(r.json?.tools));
     check('/health reports the tool groups', Array.isArray(r.json?.toolGroups) && r.json.toolGroups.includes('core'), JSON.stringify(r.json?.toolGroups));
     r = await req('GET', '/');
     check('GET / also serves info', r.status === 200 && r.json?.status === 'ok', String(r.status));
@@ -182,7 +182,7 @@ async function main() {
 
     // ------------------------------------------------------------ tools/list
     r = await req('POST', '/mcp', { headers: S, body: rpc(2, 'tools/list', {}) });
-    check('tools/list over HTTP works', r.json?.result?.tools?.length === 31, r.text.slice(0, 150));
+    check('tools/list over HTTP works', r.json?.result?.tools?.length === 32, r.text.slice(0, 150));
 
     // ------------------------------------------------------------ tools/call
     r = await req('POST', '/mcp', {
@@ -294,7 +294,7 @@ async function main() {
       check('server/discover says which versions there are', m.status === 200 && m.json?.result?.supportedVersions?.[0] === V && m.json.result.supportedVersions.includes('2025-06-18'), m.text.slice(0, 200));
       check('...who is answering, and for how long that holds', m.json.result._meta['io.modelcontextprotocol/serverInfo'].name === 'terminalmcp' && m.json.result.ttlMs > 0 && m.json.result.cacheScope === 'public');
       m = await send('tools/list');
-      check('tools can be listed without a handshake', m.json?.result?.tools?.length === 31 && m.json.result.resultType === 'complete' && m.json.result.cacheScope === 'private', m.text.slice(0, 120));
+      check('tools can be listed without a handshake', m.json?.result?.tools?.length === 32 && m.json.result.resultType === 'complete' && m.json.result.cacheScope === 'private', m.text.slice(0, 120));
       check('...and without a session', m.headers['mcp-session-id'] === undefined);
       const run = { name: 'shell_exec', arguments: { command: 'echo stateless-ran' } };
       m = await send('tools/call', run);

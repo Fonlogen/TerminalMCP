@@ -41,7 +41,7 @@ class Client {
     this.buf = '';
     this.proc = spawn(process.execPath, [ENTRY, '--cwd', cwd, ...extraArgs], {
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env, ...env },
+      env: { ...process.env, TERMINALMCP_HOME: `${cwd}-home`, ...env },
     });
     this.proc.stdout.setEncoding('utf8');
     this.proc.stdout.on('data', (d) => this._onData(d));
@@ -1090,6 +1090,7 @@ async function main() {
     fm.srv.close();
     rc.sock.close();
     await rm(dir, { recursive: true, force: true }).catch(() => {});
+    await rm(`${dir}-home`, { recursive: true, force: true }).catch(() => {});
   }
 
   console.log(`\n${passed} passed, ${failures.length} failed`);

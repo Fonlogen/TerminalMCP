@@ -1,9 +1,10 @@
 // Group: archive — create, inspect and extract zip / tar / tar.gz / gz.
 
-import { readFile, writeFile, mkdir, stat, lstat, chmod, utimes } from 'node:fs/promises';
+import { readFile, writeFile, stat, lstat, chmod, utimes } from 'node:fs/promises';
 import { dirname, resolve, sep, basename } from 'node:path';
 import process from 'node:process';
 import { resolveSafePath } from '../guards.js';
+import { makeDir, willWrite } from '../undo.js';
 import { walkAll } from '../walk.js';
 import { compileGlobList } from '../glob.js';
 import { truncateMiddle } from '../format.js';
@@ -154,7 +155,8 @@ export function createHandlers({ cfg }) {
         else if (format === 'tar') out = createTar(entries);
         else out = gzipSync(createTar(entries), { level: p.level ?? 6 });
 
-        await mkdir(dirname(target), { recursive: true });
+        await makeDir(dirname(target));
+        await willWrite(target);
         await writeFile(target, out);
         const ratio = rawBytes ? Math.round((1 - out.length / rawBytes) * 100) : 0;
         return (
@@ -169,6 +171,7 @@ export function createHandlers({ cfg }) {
         const dest = resolveSafePath(cfg, p.to ?? `${p.path}.gz`, { forWrite: true });
         const data = await readFile(src);
         const out = gzipSync(data, { level: p.level ?? 6 });
+        await willWrite(dest);
         await writeFile(dest, out);
         return `gzipped ${src} -> ${dest} (${humanBytes(data.length)} -> ${humanBytes(out.length)})`;
       }
@@ -181,6 +184,7 @@ export function createHandlers({ cfg }) {
           forWrite: true,
         });
         const out = gunzipSync(data);
+        await willWrite(dest);
         await writeFile(dest, out);
         return `gunzipped ${src} -> ${dest} (${humanBytes(data.length)} -> ${humanBytes(out.length)})`;
       }
@@ -209,6 +213,7 @@ export function createHandlers({ cfg }) {
           return `${archivePath} — gzip stream, ${humanBytes(buf.length)} compressed, ${humanBytes(inner.length)} raw`;
         }
         const dest = resolveSafePath(cfg, p.to ?? String(p.path).replace(/\.gz$/, ''), { forWrite: true });
+        await willWrite(dest);
         await writeFile(dest, inner);
         return `extracted gzip ${archivePath} -> ${dest} (${humanBytes(inner.length)})`;
       }
@@ -232,7 +237,7 @@ export function createHandlers({ cfg }) {
       }
 
       const destRoot = resolveSafePath(cfg, p.to ?? '.', { forWrite: true });
-      await mkdir(destRoot, { recursive: true });
+      await makeDir(destRoot);
       const include = compileGlobList(p.glob);
       const exclude = compileGlobList(p.exclude);
       const hasExclude = Boolean(p.exclude && p.exclude.length);
@@ -263,15 +268,16 @@ export function createHandlers({ cfg }) {
         }
 
         if (entry.isDir) {
-          await mkdir(safe.abs, { recursive: true });
+          await makeDir(safe.abs);
           continue;
         }
 
         const exists = await lstat(safe.abs).then(() => true, () => false);
         if (exists && !p.overwrite) { skipped++; continue; }
 
-        await mkdir(dirname(safe.abs), { recursive: true });
+        await makeDir(dirname(safe.abs));
         const data = entry.read();
+        await willWrite(safe.abs);
         await writeFile(safe.abs, data);
         bytes += data.length;
         written++;

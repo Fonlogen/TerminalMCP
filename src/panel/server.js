@@ -190,7 +190,7 @@ function settingsForPage(store) {
  * about it that this module cannot know.
  */
 export async function startPanel({
-  store, server = null, machines = null, status = () => ({}), port = PANEL_PORT, httpPort = null, log = () => {}, restart = null, fetch: fetchImpl,
+  store, server = null, machines = null, history = server?.history ?? null, status = () => ({}), port = PANEL_PORT, httpPort = null, log = () => {}, restart = null, fetch: fetchImpl,
 }) {
   const key = panelKey(store);
   const usedTickets = new Map();
@@ -225,6 +225,7 @@ export async function startPanel({
     return {
       machine: store.hub ? `hub on ${hostname()}` : hostname(),
       isHub: store.hub,
+      undo: Boolean(history),
       machines: store.hub ? (machines?.list() ?? store.state().machines.map((m) => ({ name: m.name, platform: m.platform, lastSeenAt: m.lastSeenAt, online: false }))) : null,
       server: server ? { running: true, ...status(settings) } : { running: false },
       canRestart: Boolean(restart),
@@ -272,6 +273,38 @@ export async function startPanel({
         }
       }
       throw new Problem(404, 'That is already over.');
+    },
+    changes() {
+      if (!history) throw new Problem(404, 'Undo is switched off.');
+      return { changes: history.list().slice(0, 300), days: history.days, maxBytes: history.maxBytes, bytes: history.usage().bytes };
+    },
+    async diff({ id }) {
+      const change = history?.get(id);
+      if (!change) throw new Problem(404, 'It is not kept any more.');
+      return { text: (await history.describe(change)).slice(0, 400000) };
+    },
+    /** What "undo everything from here on" comes to, before it is done. */
+    plan({ since }) {
+      const plan = history?.since(String(since));
+      if (!plan) throw new Problem(404, 'It is not kept any more.');
+      return { changes: plan };
+    },
+    async undo({ ids, force }) {
+      if (!history || !Array.isArray(ids) || !ids.length || ids.length > 1000) throw new Problem(400, 'Which ones?');
+      try {
+        const out = await history.revert(ids.map(String), { force: force === true, meta: { user: 'local', owner: 'local', client: 'panel' } });
+        note(`undid ${out.undone.length === 1 ? 'a change' : `${out.undone.length} changes`} to files`);
+        return { id: out.id, left: out.left };
+      } catch (err) {
+        if (err.done?.length) note(`undid ${err.done.length} change(s) to files, and stopped at one that was in the way`);
+        throw Object.assign(new Problem(409, err.problems ? 'It is in the way of something.' : err.message), { more: { change: err.change ?? null, problems: err.problems ?? null, done: err.done ?? [] } });
+      }
+    },
+    forget() {
+      if (!history) throw new Problem(404, 'Undo is switched off.');
+      const n = history.clear();
+      note(`deleted the copies of ${n} change(s)`);
+      return { n };
     },
     invite({ name }) {
       if (!store.hub) throw new Problem(404, 'This is not a hub.');
@@ -380,7 +413,7 @@ export async function startPanel({
     } catch (err) {
       if (res.headersSent) { res.destroy(); return; }
       // What setup says about a wrong answer is meant to be read.
-      send(res, err.status ?? 400, { error: err.message, field: err.field ?? null });
+      send(res, err.status ?? 400, { error: err.message, field: err.field ?? null, ...(err.more ?? {}) });
     }
   });
   http.requestTimeout = 30000;

@@ -3,13 +3,16 @@
 // Implemented by hand rather than via the SDK so the whole thing runs with
 // zero dependencies — `node bin/terminalmcp.js` and it is live, no install.
 
+import { join } from 'node:path';
 import process from 'node:process';
 import { stopAllWatchers } from './tools/watch.js';
 import { killBrowserSync } from './tools/browser.js';
 import { VarStore } from './vars.js';
 import { JobManager } from './jobs.js';
+import { authHome } from './home.js';
 import { Monitor } from './monitor.js';
 import { drain, killRuns } from './running.js';
+import { History } from './undo.js';
 import { ToolView } from './view.js';
 
 export const SERVER_NAME = 'terminalmcp';
@@ -96,6 +99,7 @@ export class Server {
     this.privateDirs = [];
     this.instructions = INSTRUCTIONS;
     this.monitor = new Monitor();
+    this.history = cfg.undo?.enabled ? new History({ ...cfg.undo, dir: join(authHome(), 'undo'), log }) : null;
     // Variables and jobs, by account.
     this.workspaces = new Map();
     // Toolsets, by account and permissions.
@@ -106,7 +110,7 @@ export class Server {
     this.vars = local.vars;
     // The active toolset depends on cfg.tools, so it is built per server
     // rather than being a module-level constant.
-    this.local = new ToolView({ cfg, plugins, workspace: local, monitor: this.monitor });
+    this.local = new ToolView({ cfg, plugins, workspace: local, monitor: this.monitor, history: this.history });
     this.tools = this.local.tools;
     this.handlers = this.local.handlers;
     this.toolGroups = this.local.toolGroups;
@@ -190,6 +194,7 @@ export class Server {
       workspace: this.workspace(principal.user),
       principal,
       monitor: this.monitor,
+      history: this.history,
       privateDirs: this.privateDirs,
     });
     if (this.views.size >= MAX_VIEWS) this.views.delete(this.views.keys().next().value);

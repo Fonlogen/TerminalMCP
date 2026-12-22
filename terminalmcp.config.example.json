@@ -90,6 +90,16 @@
   // Bundles: all, minimal, dev, ops, web
   "tools": "all",
 
+  // Before a file tool changes, moves or deletes something, a copy is kept in
+  // ~/.terminalmcp/undo, so that it can be put back: with the "undo" tool, in
+  // the panel, or with "terminalmcp undo". What commands do is not covered.
+  "undo": {
+    "enabled": true,
+    "days": 7,
+    "maxBytes": 524288000,
+    "maxChangeBytes": 104857600
+  },
+
   // ---- Optional plugins. Off unless named here. ----
   // Built in: "fivem", "discord", "telegram". Or a path to your own .js file
   // exporting TOOLS + createHandlers, the same shape as src/tools/*.js.

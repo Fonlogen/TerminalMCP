@@ -2,11 +2,12 @@
 // cost far more tokens than a targeted read, and because quoting a big file
 // body through a shell command is fragile on Windows.
 
-import { lstat, readFile, writeFile, mkdir, stat, readdir } from 'node:fs/promises';
+import { lstat, readFile, writeFile, stat, readdir } from 'node:fs/promises';
 import { dirname, join, extname } from 'node:path';
 import { resolveSafePath } from './guards.js';
 import { truncateMiddle } from './format.js';
 import { patienceOf, tester, within } from './regex.js';
+import { makeDir, willWrite } from './undo.js';
 
 const BINARY_EXT = new Set([
   '.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.bmp', '.pdf', '.zip', '.gz', '.tar',
@@ -172,10 +173,11 @@ export async function fileWrite(cfg, p) {
   if (mode === 'create_new' && existed) {
     throw new Error(`Refusing to overwrite existing file (mode="create_new"): ${abs}`);
   }
-  if (p.create_dirs !== false) await mkdir(dirname(abs), { recursive: true });
+  if (p.create_dirs !== false) await makeDir(dirname(abs));
 
   if (encoding === 'base64') {
     const buf = Buffer.from(p.content, 'base64');
+    await willWrite(abs);
     await writeFile(abs, buf, { flag: mode === 'append' ? 'a' : 'w' });
     return `${mode === 'append' ? 'appended' : 'wrote'} ${humanBytes(buf.length)} (base64) -> ${abs}`;
   }
@@ -199,6 +201,7 @@ export async function fileWrite(cfg, p) {
     finalText = content + before;
   }
 
+  await willWrite(abs);
   await writeFile(abs, finalText, 'utf8');
   const lineCount = splitLines(finalText).lines.length;
   const verb = mode === 'append' ? 'appended to' : mode === 'prepend' ? 'prepended to' : existed ? 'overwrote' : 'created';
@@ -380,6 +383,7 @@ export async function fileEdit(cfg, p) {
     );
   }
 
+  await willWrite(abs);
   await writeFile(abs, finalText, 'utf8');
   return (
     `edited ${abs} — ${originalTotal} -> ${newTotal} lines, ` +

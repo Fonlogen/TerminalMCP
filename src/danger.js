@@ -221,6 +221,8 @@ const SHELLS = set('sh bash zsh dash ksh ash fish');
 const POWERSHELLS = set('powershell pwsh');
 const INTERPRETERS = { python: '-c', python2: '-c', python3: '-c', py: '-c', node: '-e --eval -p --print', nodejs: '-e --eval', bun: '-e --eval', deno: 'eval', perl: '-e -E', ruby: '-e', php: '-r', osascript: '-e', lua: '-e' };
 const DOWNLOADERS = set('curl wget fetch aria2c http https iwr irm invoke-webrequest invoke-restmethod');
+/** Variables that hold a program by custom: "$PYTHON" x.py. */
+const USUAL = /^\$\{?(PYTHON|NODE|NPM|CC|CXX|MAKE|GO|JAVA|RUBY|PIP|PHP|EDITOR|PAGER|BROWSER)\d?(:-[\w/.-]+)?\}?$/;
 const KEYWORDS = set('if then else elif do while until ! { } time coproc');
 /** Programs that run another one, and which of their options take a value. */
 const WRAPPERS = {
@@ -330,6 +332,7 @@ const RULES = {
       case 'stash': if (/^(drop|clear)$/.test(words[0]?.text)) found('git', 'throws away what was set aside'); break;
       case 'reflog': if (/^(expire|delete)$/.test(words[0]?.text)) found('git', 'deletes the way back to old commits'); break;
       case 'gc': if (rest.some((a) => /^--prune=/.test(a.text))) found('git', 'deletes the way back to old commits'); break;
+      case 'rm': if (force && !has(rest, '--cached')) found('git', 'deletes files that may not be committed'); break;
       case 'filter-branch':
       case 'filter-repo': found('git', 'rewrites the history'); break;
       case 'update-ref': if (short(rest, 'd')) found('git', 'deletes a branch'); break;
@@ -367,6 +370,7 @@ const RULES = {
   kubectl(args, found, look) {
     const w = plain(args).map((a) => a.text);
     if (/^(delete|drain|replace)$/.test(w[0])) found('outward', 'deletes something in the cluster');
+    if (w[0] === 'scale' && args.some((a, k) => /^--replicas=0$/.test(a.text) || (a.text === '--replicas' && args[k + 1]?.text === '0'))) found('outward', 'switches something in the cluster off');
     if (w[0] === 'exec') { const k = args.findIndex((a) => a.text === '--'); if (k !== -1) look(args.slice(k + 1)); }
   },
   helm(args, found) { if (/^(uninstall|delete|rollback)$/.test(plain(args)[0]?.text)) found('outward', 'removes something from the cluster'); },
@@ -409,7 +413,11 @@ alias('cargo', (args, found) => { if (/^(publish|yank|owner)$/.test(plain(args)[
 alias('poetry uv hatch flit', (args, found) => { if (plain(args)[0]?.text === 'publish') found('outward', 'publishes a package'); });
 alias('twine', (args, found) => { if (plain(args)[0]?.text === 'upload') found('outward', 'publishes a package'); });
 alias('gem', (args, found) => { if (/^(push|yank)$/.test(plain(args)[0]?.text)) found('outward', 'publishes a package'); });
-alias('aws gcloud az doctl gsutil bq oci linode-cli hcloud', (args, found) => { if (plain(args).some((a) => /^(rm|rb|delete|destroy|purge|terminate|(delete|terminate|remove|purge)-[\w-]+)$/.test(a.text))) found('outward', 'deletes something in the cloud'); });
+alias('aws gcloud az doctl gsutil bq oci linode-cli hcloud', (args, found) => { if (plain(args).some((a) => /^(rm|rb|delete|destroy|purge|terminate|(delete|terminate|remove|purge)-[\w-]+)$/.test(a.text)) || has(args, '--delete')) found('outward', 'deletes something in the cloud'); else if (args.name === 'gcloud' && plain(args).some((a) => a.text === 'deploy')) found('outward', 'deploys something'); });
+alias('semantic-release release-it np', (args, found) => { if (!has(args, '--dry-run', '-d')) found('outward', 'publishes a release'); });
+alias('lerna changeset nx', (args, found) => { if (/^(publish|release)$/.test(plain(args)[0]?.text)) found('outward', 'publishes a package'); });
+alias('pm2 forever supervisorctl', (args, found) => { if (/^(stop|stopall|delete|del|kill|shutdown)$/.test(plain(args)[0]?.text)) found('system', 'stops a service'); });
+alias('svn hg', (args, found) => { const verb = plain(args)[0]?.text; if (/^(revert|strip|rollback)$/.test(verb) || (/^(up|update|checkout|co)$/.test(verb) && (short(args, 'C') || has(args, '--clean')))) found('git', 'throws away what is not committed'); });
 alias('heroku vercel netlify fly flyctl wrangler firebase serverless sls railway render eas', (args, found) => {
   const t = plain(args).map((a) => a.text).join(' ');
   if (/(^|[ :])(deploy|publish|destroy|delete|remove|rm|promote|rollback)\b/.test(t) || has(args, '--prod', '--production') || /pg:reset|apps:destroy/.test(t)) found('outward', 'deploys or deletes something online');
@@ -431,7 +439,7 @@ const SQL = [
   [/\.(dropDatabase|drop|deleteMany\(\s*\{\s*\})\s*\(?/, 'drops or empties a collection'],
 ];
 const SQL_CLIENTS = set('psql mysql mariadb sqlite3 sqlcmd mongosh mongo cqlsh clickhouse-client duckdb usql');
-const FRAMEWORKS = /\b(db:(drop|reset|wipe|purge|schema:load)|migrate:(fresh|reset|refresh)|migrate\s+reset|schema:drop|database:drop)\b/;
+const FRAMEWORKS = /\b(db:(drop|reset|wipe|purge|schema:load)|migrate:(fresh|reset|refresh)|migrate\s+reset|schema:drop|database:drop)\b|--force-reset\b|--accept-data-loss\b/;
 const CODE_DELETES = /\b(rmtree|removedirs|rmdirSync|rmSync|unlinkSync|rimraf|FileUtils\.rm\w*|unlink(?=\s*[("' $])|fs(?:\.promises|p)?\.(?:rm|unlink|rmdir))\b|\bos\.(remove|unlink|rmdir)\b|\.unlink\(|\bshutil\.rmtree\b/;
 
 const wordOf = (text) => ({ text: String(text), hidden: false, subs: [], quoted: false });
@@ -447,7 +455,8 @@ const wordOf = (text) => ({ text: String(text), hidden: false, subs: [], quoted:
 export function dangersOf(command, { shell = null, stdin = null, typed = false, home = null, windows = process.platform === 'win32' } = {}) {
   const out = new Map();
   const found = (kind, why) => { if (!out.has(kind)) out.set(kind, why); };
-  const ctx = { found, windows, depth: 0, home };
+  // What was downloaded in this very line, to see it being run.
+  const ctx = { found, windows, depth: 0, home, fetched: new Set() };
   const input = stdin === null || stdin === undefined ? null : String(stdin);
   const length = (Array.isArray(command) ? command.join(' ') : String(command)).length + (input?.length ?? 0);
   if (length > MAX_LENGTH) found('remote', 'is too long to be looked through');
@@ -480,11 +489,16 @@ function lookAt(commands, ctx) {
     // Where its output goes is not an argument.
     const args = [];
     let given = input;
+    let reads = from;
+    const into = [];
     for (let k = 0; k < words.length; k++) {
       if (!words[k].op) { args.push(words[k]); continue; }
       const target = words[++k];
       if (words[k - 1].text === '<<<' && target) given = (given ?? '') + target.text;
-      else if (target && /^>/.test(words[k - 1].text) && /^\/dev\/(sd|hd|nvme|vd|xvd|disk|mmcblk|mapper)/.test(target.text)) found('system', 'writes straight to a disk');
+      // `bash < <(curl …)` is `curl … | bash`.
+      else if (words[k - 1].text === '<' && target?.fromCommand) reads = takeApart(target.subs[0], { windows }).at(-1) ?? null;
+      else if (target && /^>/.test(words[k - 1].text)) into.push(target.text);
+      if (target && /^>/.test(words[k - 1].text) && /^\/dev\/(sd|hd|nvme|vd|xvd|disk|mmcblk|mapper)/.test(target.text)) found('system', 'writes straight to a disk');
     }
     aboutUs(args, found, home);
     // Inside a substitution, the names are the same.
@@ -494,20 +508,29 @@ function lookAt(commands, ctx) {
         if (from && (wrapper === 'sudo' || wrapper === 'env')) return;
         return;
       }
-      one(rest, { ...ctx, from, given, deeper, simple });
+      if (DOWNLOADERS.has(nameOf(rest[0]))) for (const file of [...into, ...savedBy(rest)]) ctx.fetched.add(posix.normalize(file));
+      one(rest, { ...ctx, from: reads, given, deeper, simple });
     };
     simple(args);
   }
 }
 
 /** One program with its arguments. */
-function one(rest, { found, from, given, deeper, simple }) {
+function one(rest, { found, from, given, deeper, simple, fetched }) {
   const [first, ...args] = rest;
   const name = nameOf(first);
   args.name = name;
 
+  const isFetched = (w) => Boolean(w) && fetched.has(posix.normalize(w.text));
+  if (isFetched(first) || ((SHELLS.has(name) || Object.hasOwn(INTERPRETERS, name) || name === 'source' || name === '.') && isFetched(args.find((a) => !a.text.startsWith('-'))))) {
+    found('remote', 'runs what it has just downloaded');
+    return;
+  }
+  // `source <(tool completion bash)` is how tools are set up; from the internet it is something else.
+  if ((name === 'source' || name === '.') && args[0]?.fromCommand) { fromElsewhere(args.slice(0, 1), found, true); return; }
+
   // `$CMD x`: what that is shows when it runs. `$HOME/bin/x` is a place.
-  if ((first.hidden || first.text.includes(SOMETHING)) && !first.text.includes('/')) { found('remote', 'what it runs is only known once it runs'); return; }
+  if ((first.hidden || first.text.includes(SOMETHING)) && !first.text.includes('/') && !USUAL.test(first.text)) { found('remote', 'what it runs is only known once it runs'); return; }
 
   const source = from ? sourceOf(from) : null;
   if (SHELLS.has(name) || POWERSHELLS.has(name) || name === 'cmd' || name === 'su') {
@@ -558,12 +581,28 @@ function one(rest, { found, from, given, deeper, simple }) {
   if (/^mkfs(\.|$)/.test(name) || /^newfs/.test(name)) found('system', 'erases a disk');
 
   const all = args.map((a) => a.text).join(' ');
-  if (SQL_CLIENTS.has(name)) for (const [re, why] of SQL) if (re.test(all) || (given && re.test(given))) found('data', why);
-  // Text on its way into one of those.
+  if (SQL_CLIENTS.has(name)) {
+    const read = [all, given ?? '', from?.words.map((w) => w.text).join(' ') ?? ''];
+    for (const [re, why] of SQL) if (read.some((t) => re.test(t))) found('data', why);
+  }
   if (FRAMEWORKS.test(all) && all.length < 2000) found('data', 'drops or empties a database');
 
   const rule = Object.hasOwn(RULES, name) ? RULES[name] : null;
   rule?.(args, found, simple);
+}
+
+/** Where a download goes: -o file, or named after the address. */
+function savedBy([program, ...args]) {
+  const out = [];
+  const url = args.find((a) => /^https?:/i.test(a.text))?.text.replace(/[?#].*$/, '').split('/').pop();
+  args.forEach((a, k) => {
+    if (/^(-o|--output|-outfile|--output-document)$/i.test(a.text) && !(nameOf(program) === 'curl' && a.text === '-O') && args[k + 1]) out.push(args[k + 1].text);
+    else if (/^--(output|output-document)=/.test(a.text)) out.push(a.text.split('=').slice(1).join('='));
+    // `curl -fsSLo file`: the last of several letters may be the one with a value.
+    else if (/^-[a-zA-Z]+o$/.test(a.text) && args[k + 1]) out.push(args[k + 1].text);
+  });
+  if (url && (nameOf(program) === 'wget' || args.some((a) => /^-[a-zA-Z]*O$|^--remote-name$/.test(a.text)))) out.push(url);
+  return out;
 }
 
 const sourceOf = (command) => {

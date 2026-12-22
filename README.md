@@ -1658,7 +1658,7 @@ npm run test:auth        # keys, the OAuth flow, permissions, isolation      (19
 npm run test:panel       # the panel, the stop button, the service           (93)
 npm run test:hub         # several machines, a bad line, a hub gone bad       (120)
 npm run test:undo        # every file tool there and back, random runs of them (133)
-npm run test:approvals   # 230 commands, the questions, Telegram, a hub       (149)
+npm run test:approvals   # 270 commands, the questions, Telegram, a hub       (149)
 ```
 
 The tests spawn the **real server** and speak MCP to it — over stdio for the

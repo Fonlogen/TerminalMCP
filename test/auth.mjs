@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { LEVELS, assertAllowed, expandLevels, filterTools, intersectLevels, requiredLevel } from '../src/access.js';
 import { ClientDirectory, isMetadataUrl, isPublicAddress, redirectMatches, registerClient, validRedirect } from '../src/auth/clients.js';
 import { AuthStore, parsePublicUrl, validateSettings } from '../src/auth/store.js';
+import { overlaps } from '../src/guards.js';
 import { originAllowed } from '../src/http.js';
 import { buildToolset } from '../src/tools/index.js';
 
@@ -182,6 +183,12 @@ async function units(dir) {
   check('...and only the actions it could', gitTool.inputSchema.properties.action.enum.includes('log') && !gitTool.inputSchema.properties.action.enum.includes('push'));
   check('...without touching the original', all.find((t) => t.name === 'git').inputSchema.properties.action.enum.includes('push'));
   check('every level together changes nothing', filterTools(all, LEVELS) === all);
+
+  await mkdir(join(dir, 'Case', 'home'), { recursive: true });
+  await mkdir(join(dir, 'case'), { recursive: true });
+  check('where case does not count, a folder is recognised in any', overlaps(join(dir, 'case'), join(dir, 'Case', 'home'), 'darwin') && overlaps(join(dir, 'case'), join(dir, 'Case', 'home'), 'win32'));
+  if (process.platform === 'linux') check('...and where it does, they are two', !overlaps(join(dir, 'case'), join(dir, 'Case', 'home')));
+  check('neighbours do not overlap', !overlaps(join(dir, 'Case'), join(dir, 'Case2')));
 
   console.log('\n--- clients ---');
   check('https, loopback and app schemes can be returned to', ['https://a.example/cb', 'http://127.0.0.1:9/cb', 'http://localhost/cb', 'cursor://x.y/cb'].every(validRedirect));

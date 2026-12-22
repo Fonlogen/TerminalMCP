@@ -9,7 +9,7 @@ import { existsSync, statSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
 import process from 'node:process';
 import { LEVELS, LEVEL_LABELS, expandLevels, parseLevels } from './access.js';
-import { isInside, realPathOf } from './guards.js';
+import { overlaps } from './guards.js';
 import { Provider, providerInfo } from './auth/providers.js';
 import { DEFAULT_SESSION_DAYS, PROVIDER_NAMES, defaultSettings, parsePublicUrl, validateSettings } from './auth/store.js';
 
@@ -108,9 +108,7 @@ export function checkFolder(value, home) {
   const path = resolve(String(value).trim());
   if (!isAbsolute(String(value).trim())) throw new Error(`Give the full path (got ${JSON.stringify(value)}).`);
   if (!existsSync(path) || !statSync(path).isDirectory()) throw new Error(`There is no folder at ${path}.`);
-  const real = realPathOf(path);
-  const secret = realPathOf(home);
-  if (isInside(real, secret) || isInside(secret, real)) {
+  if (overlaps(path, home)) {
     throw new Error(`${path} contains the credentials of TerminalMCP (${home}). Choose a more specific folder.`);
   }
   return path;

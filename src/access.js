@@ -14,7 +14,7 @@
 // this file has never heard of needs `shell`, plugins included.
 
 import { basename } from 'node:path';
-import { PolicyError, isInside, realPathOf } from './guards.js';
+import { PolicyError, isInside, overlaps, realPathOf } from './guards.js';
 
 export const LEVELS = ['read', 'files', 'shell', 'desktop'];
 
@@ -166,6 +166,8 @@ export function filterTools(tools, levels) {
 const CONTROL_FILES = [
   /(^|[\\/])\.git[\s.]*(:[^\\/]*)?([\\/]|$)/i,
   /(^|[\\/])git~\d+([\\/]|$)/i,
+  // Characters HFS+ ignores in a name, so that ".g<zwnj>it" is ".git".
+  /[\u200c-\u200f\u202a-\u202e\u2060-\u2064\u206a-\u206f\ufeff]/,
   /(^|[\\/])\.?terminalmcp(\.config)?\.json[\s.]*(:[^\\/]*)?$/i,
 ];
 
@@ -175,8 +177,7 @@ const CONTROL_FILES = [
  * search through it would walk right into them.
  */
 export function grantableFolders(folders, privateDirs = []) {
-  const priv = privateDirs.map((d) => realPathOf(d));
-  return folders.map((f) => realPathOf(f)).filter((real) => !priv.some((d) => isInside(real, d) || isInside(d, real)));
+  return folders.map((f) => realPathOf(f)).filter((real) => !privateDirs.some((d) => overlaps(real, d)));
 }
 
 /**

@@ -4,6 +4,7 @@
 
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { lstatSync, readlinkSync, realpathSync } from 'node:fs';
+import process from 'node:process';
 
 export class PolicyError extends Error {
   constructor(message) {
@@ -50,6 +51,23 @@ export function assertInRoots(cfg, abs) {
 /** Whether `target` is `root` or below it. Both must already be real paths. */
 export function isInside(root, target) {
   return target === root || target.startsWith(root.endsWith(sep) ? root : root + sep);
+}
+
+/**
+ * Whether one folder contains the other, on file systems that do not tell
+ * C:\Users from c:\users as well. For deciding what to keep apart: when in
+ * doubt it says yes, which is the wrong way round for granting access.
+ */
+export function overlaps(a, b, platform = process.platform) {
+  const canonical = (p) => {
+    let real;
+    // The native call also undoes short names (PROGRA~1) and fixes the case.
+    try { real = realpathSync.native(p); } catch { real = realPathOf(p); }
+    return platform === 'win32' || platform === 'darwin' ? real.toLowerCase() : real;
+  };
+  const x = canonical(a);
+  const y = canonical(b);
+  return isInside(x, y) || isInside(y, x);
 }
 
 /**

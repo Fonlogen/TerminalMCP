@@ -333,6 +333,10 @@ export const CORE_TOOLS = [
 // ------------------------------------------------------------------ handlers
 
 export function createCoreHandlers({ cfg, jobs, vars = null, server = null }) {
+  // A command is echoed back with its variables expanded; the secret ones must
+  // not come back with it.
+  const scrub = (text) => (vars ? vars.scrub(text) : text);
+
   return {
     async shell_exec(a) {
       requireString(a, 'command');
@@ -400,7 +404,7 @@ export function createCoreHandlers({ cfg, jobs, vars = null, server = null }) {
       return (
         `job_id=${job.id}${job.name ? ` name=${job.name}` : ''} pid=${r.pid ?? '?'} ` +
         `${r.running ? 'RUNNING' : `EXITED exit=${r.exitCode}`} shell=${r.shellName} cwd=${r.cwd}\n` +
-        `$ ${a.command}\n` +
+        `$ ${scrub(a.command)}\n` +
         (r.error ? `spawn error: ${r.error}\n` : '') +
         `Read with shell_job {action:"output", job_id:"${job.id}", wait_ms:5000}`
       );
@@ -419,7 +423,7 @@ export function createCoreHandlers({ cfg, jobs, vars = null, server = null }) {
             return (
               `${j.id}${j.name ? ` (${j.name})` : ''} ` +
               `${r.running ? 'RUNNING' : `exit=${r.exitCode}`} ${ms(r.durationMs)} ` +
-              `out=${r.combined.length}B pid=${r.pid ?? '?'} $ ${flat(j.run.command)}`
+              `out=${r.combined.length}B pid=${r.pid ?? '?'} $ ${flat(scrub(j.run.command))}`
             );
           })
           .join('\n');
@@ -487,14 +491,14 @@ export function createCoreHandlers({ cfg, jobs, vars = null, server = null }) {
 
     async shell_bulk(a) {
       const out = await runBulk(cfg, a, { store: vars });
-      return renderBulk(out);
+      return renderBulk({ ...out, scrub });
     },
 
     async tool_bulk(a) {
       if (!server) throw new Error('tool_bulk needs the server it runs in');
       const out = await runToolBulk(cfg, a, {
-        call: (tool, args) => server.invoke(tool, args, 'tool_bulk'),
-        known: (tool) => typeof server.handlers[tool] === 'function',
+        call: (tool, args, shown) => server.invoke(tool, args, 'tool_bulk', shown),
+        known: (tool) => Object.hasOwn(server.handlers, tool),
         store: vars,
       });
       return { text: renderToolBulk(out), images: out.images };

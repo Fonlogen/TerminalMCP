@@ -5,8 +5,10 @@
 // compact forms are what an agent actually needs. Anything not covered has a
 // `raw` action, so the tool is never a cage.
 
+import { existsSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { runArgv } from '../exec.js';
-import { resolveSafePath, assertCommandAllowed } from '../guards.js';
+import { PolicyError, isInside, realPathOf, resolveSafePath, assertCommandAllowed } from '../guards.js';
 import { shapeOutput, truncateMiddle, ms } from '../format.js';
 
 const READ_ACTIONS = [
@@ -142,6 +144,38 @@ function renderLog(stdout) {
     .join('\n');
 }
 
+/**
+ * Git for a caller that may look but not run commands.
+ *
+ * Git is a program launcher in disguise: a repository's config names commands
+ * it will run, `diff` reads any file on the disk once a path leaves the
+ * worktree, and a flag slipped into `ref` can write one. So the repository is
+ * found here rather than by git (which would also accept a plain folder
+ * dressed up as a bare one, or a repository above the granted folder), and
+ * nothing that is not a plain name gets through.
+ */
+function restrictedGit(cfg, p) {
+  if (Array.isArray(p.args) && p.args.length) {
+    throw new PolicyError('Extra git flags ("args") need the "shell" permission.');
+  }
+  if (typeof p.ref === 'string' && p.ref.startsWith('-')) {
+    throw new PolicyError(`"${p.ref}" is a flag, not a ref.`);
+  }
+  if (p.limit !== undefined && !Number.isInteger(p.limit)) throw new PolicyError('"limit" must be a whole number.');
+
+  const cwd = realPathOf(resolveSafePath(cfg, p.cwd ?? '.'));
+  for (const path of Array.isArray(p.paths) ? p.paths : []) resolveSafePath(cfg, resolve(cwd, String(path)));
+
+  const root = cfg.allowedRoots.map((r) => realPathOf(r)).find((r) => isInside(r, cwd));
+  for (let dir = cwd; ; dir = dirname(dir)) {
+    if (existsSync(join(dir, '.git'))) {
+      return { GIT_DIR: join(dir, '.git'), GIT_WORK_TREE: dir, GIT_OPTIONAL_LOCKS: '0' };
+    }
+    if (dir === root || dirname(dir) === dir) break;
+  }
+  throw new Error(`Not a git repository (within the granted folders): ${cwd}`);
+}
+
 export function createHandlers({ cfg }) {
   async function git(p, args, { write = false, timeout } = {}) {
     const cwd = resolveSafePath(cfg, p.cwd ?? '.', { forWrite: write });
@@ -153,7 +187,7 @@ export function createHandlers({ cfg }) {
       args,
       cwd,
       timeoutMs: p.timeout_ms ?? timeout ?? cfg.timeoutMs,
-      env: { GIT_TERMINAL_PROMPT: '0', GIT_PAGER: 'cat', LC_ALL: 'C' },
+      env: { GIT_TERMINAL_PROMPT: '0', GIT_PAGER: 'cat', LC_ALL: 'C', ...(cfg.restricted ? restrictedGit(cfg, p) : {}) },
     });
     if (run.error) throw new Error(run.error);
     return run;

@@ -4,14 +4,11 @@
 // zero dependencies — `node bin/terminalmcp.js` and it is live, no install.
 
 import process from 'node:process';
-import { appendFile } from 'node:fs/promises';
-import { buildToolset } from './tools/index.js';
 import { stopAllWatchers } from './tools/watch.js';
 import { killBrowserSync } from './tools/browser.js';
 import { VarStore } from './vars.js';
-import { applyInterpolation, varContext, unresolvedNote } from './tools/interpolate.js';
 import { JobManager } from './jobs.js';
-import { PolicyError } from './guards.js';
+import { ToolView } from './view.js';
 
 export const SERVER_NAME = 'terminalmcp';
 export const SERVER_VERSION = '0.1.0';
@@ -35,6 +32,13 @@ export function log(...args) {
   process.stderr.write(`[terminalmcp] ${args.join(' ')}\n`);
 }
 
+/** The account that stdio, and HTTP without authentication, run as. */
+export const LOCAL_USER = 'local';
+
+// Accounts come from a list the owner wrote, or from an organization, so this
+// is a backstop rather than a limit anyone should meet.
+const MAX_VIEWS = 256;
+
 export class Server {
   /**
    * `plugins` is the already-loaded result of loadPlugins(), passed in rather
@@ -43,38 +47,90 @@ export class Server {
   constructor(cfg, plugins = { groups: {}, loaded: [], errors: [] }) {
     this.cfg = cfg;
     this.plugins = plugins;
-    this.jobs = new JobManager(cfg);
-    this.vars = new VarStore({
-      varsFile: cfg.varsFile,
-      persistSecrets: cfg.persistSecrets,
-      maxVars: cfg.maxVars,
-      maxVarBytes: cfg.maxVarBytes,
-      maxTotalBytes: cfg.maxVarsTotalBytes,
-    });
+    // Folders no restricted account may be given, however they are configured.
+    this.privateDirs = [];
+    // Variables and jobs, by account.
+    this.workspaces = new Map();
+    // Toolsets, by account and permissions.
+    this.views = new Map();
+
+    const local = this.workspace(LOCAL_USER);
+    this.jobs = local.jobs;
+    this.vars = local.vars;
     // The active toolset depends on cfg.tools, so it is built per server
     // rather than being a module-level constant.
-    const toolset = buildToolset(
-      cfg.tools,
-      { cfg, jobs: this.jobs, vars: this.vars, server: this },
-      plugins.groups,
-    );
-    this.tools = toolset.tools;
-    this.handlers = toolset.handlers;
-    this.toolGroups = toolset.groups;
-    this.toolTokens = toolset.estimatedTokens;
-    this.toolBytes = toolset.bytes;
+    this.local = new ToolView({ cfg, plugins, workspace: local });
+    this.tools = this.local.tools;
+    this.handlers = this.local.handlers;
+    this.toolGroups = this.local.toolGroups;
+    this.toolTokens = this.local.toolTokens;
+    this.toolBytes = this.local.toolBytes;
     this.initialized = false;
     this.clientInfo = null;
     this.protocolVersion = LATEST_PROTOCOL;
   }
 
-  async audit(entry) {
-    if (!this.cfg.logFile) return;
-    try {
-      await appendFile(this.cfg.logFile, `${JSON.stringify({ ts: new Date().toISOString(), ...entry })}\n`);
-    } catch {
-      /* never let logging break a tool call */
+  /** What belongs to one account, created the first time it shows up. */
+  workspace(user) {
+    let ws = this.workspaces.get(user);
+    if (!ws) {
+      const { cfg } = this;
+      ws = {
+        owner: user,
+        jobs: new JobManager(cfg),
+        vars: new VarStore({
+          // One file each: a shared one would put everybody's values in the
+          // hands of whoever starts first after a restart.
+          varsFile: cfg.varsFile && user !== LOCAL_USER ? `${cfg.varsFile}.${encodeURIComponent(user)}` : cfg.varsFile,
+          persistSecrets: cfg.persistSecrets,
+          maxVars: cfg.maxVars,
+          maxVarBytes: cfg.maxVarBytes,
+          maxTotalBytes: cfg.maxVarsTotalBytes,
+        }),
+      };
+      this.workspaces.set(user, ws);
     }
+    return ws;
+  }
+
+  /** The toolset for a caller. No principal means the local user. */
+  viewFor(principal) {
+    if (!principal) return this.local;
+    const key = JSON.stringify([principal.user, principal.levels, principal.folders]);
+    let view = this.views.get(key);
+    if (view) {
+      // Same permissions, maybe another client: only the audit line differs.
+      if (view.principal.client !== principal.client || view.principal.via !== principal.via) {
+        view = Object.assign(Object.create(view), { principal });
+      }
+      return view;
+    }
+    view = new ToolView({
+      cfg: this.cfg,
+      plugins: this.plugins,
+      workspace: this.workspace(principal.user),
+      principal,
+      privateDirs: this.privateDirs,
+    });
+    if (this.views.size >= MAX_VIEWS) this.views.delete(this.views.keys().next().value);
+    this.views.set(key, view);
+    return view;
+  }
+
+  /** Every job of every account. */
+  allJobs() {
+    return [...this.workspaces.values()].flatMap((ws) => ws.jobs.list());
+  }
+
+  /** Stop everything this server started. Returns the counts, for the log. */
+  stopEverything() {
+    let jobs = 0;
+    for (const ws of this.workspaces.values()) {
+      ws.vars.flush();
+      jobs += ws.jobs.killAll('SIGTERM');
+    }
+    // A browser we launched must not outlive the server that launched it.
+    return { jobs, watchers: stopAllWatchers(), browsers: killBrowserSync() };
   }
 
   /**
@@ -85,8 +141,11 @@ export class Server {
    * connection so it defaults to the server itself; the HTTP transport passes
    * a distinct session object per client, since several clients may be talking
    * to the same machine at different protocol revisions.
+   *
+   * `principal` is the authenticated account, or null when there is none to
+   * speak of: stdio, or HTTP with authentication off.
    */
-  async handle(msg, session = this) {
+  async handle(msg, session = this, principal = null) {
     if (msg === null || typeof msg !== 'object' || Array.isArray(msg)) {
       return errorResponse(null, ERR.invalidRequest, 'Request must be a JSON object');
     }
@@ -131,7 +190,7 @@ export class Server {
           return result(id, {});
 
         case 'tools/list':
-          return result(id, { tools: this.tools });
+          return result(id, { tools: this.viewFor(principal).tools });
 
         // Declared capabilities do not include these, but some clients probe
         // anyway; empty lists are friendlier than a method-not-found error.
@@ -143,7 +202,7 @@ export class Server {
           return result(id, { prompts: [] });
 
         case 'tools/call':
-          return await this.callTool(id, params);
+          return await this.callTool(id, params, principal);
 
         case 'notifications/cancelled':
         case 'notifications/roots/list_changed':
@@ -162,90 +221,18 @@ export class Server {
     }
   }
 
-  /**
-   * Run one tool on behalf of tool_bulk: the same handler a direct call
-   * reaches, audited the same way, but returning or throwing raw so the
-   * runner can decide what a failure means. Interpolation is the caller's job.
-   */
-  async invoke(name, args, via) {
-    const handler = this.handlers[name];
-    if (!handler) throw new Error(`Unknown tool "${name}"`);
-    const startedAt = Date.now();
-    try {
-      const out = await handler(args);
-      this.audit({ tool: name, via, ok: true, ms: Date.now() - startedAt, args: redact(args) });
-      return out;
-    } catch (err) {
-      this.audit({ tool: name, via, ok: false, ms: Date.now() - startedAt, error: err.message, args: redact(args) });
-      throw err;
-    }
-  }
-
-  async callTool(id, params) {
-    const name = params?.name;
-    const args = params?.arguments ?? {};
-    const handler = this.handlers[name];
-    if (!handler) {
+  async callTool(id, params, principal = null) {
+    const view = this.viewFor(principal);
+    const out = await view.call(params?.name, params?.arguments ?? {});
+    if (!out) {
       return errorResponse(
         id,
         ERR.invalidParams,
-        `Unknown tool "${name}". Available: ${this.tools.map((t) => t.name).join(', ')}`,
+        `Unknown tool "${params?.name}". Available: ${view.tools.map((t) => t.name).join(', ')}`,
       );
     }
-
-    const startedAt = Date.now();
-    // ${vars.…} is expanded here rather than in 25 handlers; see
-    // tools/interpolate.js for exactly which fields are eligible.
-    const { args: expanded, unresolved } = applyInterpolation(name, args, varContext(this.vars));
-
-    try {
-      const out = await handler(expanded);
-      const note = unresolvedNote(unresolved, this.vars);
-      this.audit({ tool: name, ok: true, ms: Date.now() - startedAt, args: redact(expanded) });
-      return result(id, { content: toContent(out, note) });
-    } catch (err) {
-      this.audit({ tool: name, ok: false, ms: Date.now() - startedAt, error: err.message, args: redact(expanded) });
-      const prefix = err instanceof PolicyError ? 'Policy' : 'Error';
-      // Tool failures come back as content with isError, not as protocol
-      // errors: the model needs to read the message and correct itself.
-      const note = unresolvedNote(unresolved, this.vars);
-      return result(id, {
-        content: [{ type: 'text', text: `${prefix}: ${err.message}${note ? `\n${note}` : ''}` }],
-        isError: true,
-      });
-    }
+    return result(id, out);
   }
-}
-
-/**
- * Shape a handler's return value into MCP content blocks.
- *
- * Handlers normally return a string, because almost everything a terminal
- * does is text. A screenshot cannot be, so a handler may instead return
- * { text, images } and get real image blocks — which is what lets the model
- * actually look at what it captured rather than be told a file exists.
- */
-function toContent(out, note) {
-  const isRich = out && typeof out === 'object' && !Array.isArray(out);
-  const text = isRich ? (out.text ?? '') : String(out);
-  const content = [{ type: 'text', text: note ? `${text}\n${note}` : text }];
-
-  if (isRich && Array.isArray(out.images)) {
-    for (const img of out.images) {
-      if (img?.type === 'image' && img.data) content.push(img);
-    }
-  }
-  return content;
-}
-
-function redact(args) {
-  const out = { ...args };
-  // A secret being stored must not land in the audit log in plain text.
-  if (out.secret === true && out.value !== undefined) out.value = '<secret>';
-  if (typeof out.content === 'string') out.content = `<${out.content.length} chars>`;
-  if (typeof out.stdin === 'string') out.stdin = `<${out.stdin.length} chars>`;
-  if (typeof out.data === 'string') out.data = `<${out.data.length} chars>`;
-  return out;
 }
 
 function result(id, value) {
@@ -296,12 +283,10 @@ export function serveStdio(server, { input = process.stdin, output = process.std
   });
 
   const shutdown = (why) => {
-    server.vars.flush();
-    const n = server.jobs.killAll('SIGTERM');
-    const w = stopAllWatchers();
-    // A browser we launched must not outlive the server that launched it.
-    const b = killBrowserSync();
-    if (n || w || b) log(`${why}: terminated ${n} job(s), closed ${w} watcher(s), killed ${b} browser(s)`);
+    const { jobs, watchers, browsers } = server.stopEverything();
+    if (jobs || watchers || browsers) {
+      log(`${why}: terminated ${jobs} job(s), closed ${watchers} watcher(s), killed ${browsers} browser(s)`);
+    }
     process.exit(0);
   };
 

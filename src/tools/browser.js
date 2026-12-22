@@ -123,22 +123,23 @@ export const TOOLS = [
 ];
 
 /**
- * One browser per process, like the job registry: this server drives one
- * machine, and "which of the four browsers did you mean" is a worse API than
- * "the browser".
+ * One browser per account, like the job registry: "which of the four browsers
+ * did you mean" is a worse API than "the browser", but a browser holds
+ * somebody's logins, so it is not shared between people.
  */
-let manager = null;
+const managers = new Map();
 
-function getManager(cfg) {
-  if (!manager) manager = new BrowserManager(cfg);
-  return manager;
+function getManager(cfg, owner) {
+  if (!managers.has(owner)) managers.set(owner, new BrowserManager(cfg));
+  return managers.get(owner);
 }
 
 /** Async, graceful: used by the `close` action. */
-export async function closeBrowser() {
+async function closeBrowser(owner) {
+  const manager = managers.get(owner);
   if (!manager) return false;
   const closed = await manager.close();
-  manager = null;
+  managers.delete(owner);
   return closed;
 }
 
@@ -147,14 +148,18 @@ export async function closeBrowser() {
  * await anything. A browser we launched must not outlive us.
  */
 export function killBrowserSync() {
-  const child = manager?.handle?.child;
-  if (!child || child.exitCode !== null) return 0;
-  try {
-    child.kill('SIGKILL');
-    return 1;
-  } catch {
-    return 0;
+  let killed = 0;
+  for (const manager of managers.values()) {
+    const child = manager.handle?.child;
+    if (!child || child.exitCode !== null) continue;
+    try {
+      child.kill('SIGKILL');
+      killed++;
+    } catch {
+      /* already gone */
+    }
   }
+  return killed;
 }
 
 function spec(a) {
@@ -219,14 +224,14 @@ async function deliverImage(cfg, buf, a, { ext = 'png', kind = 'screenshot', ext
   return { text: lines.join('\n'), images };
 }
 
-export function createHandlers({ cfg }) {
+export function createHandlers({ cfg, owner = null }) {
   const timeout = (a, fallback) => a.timeout_ms ?? fallback;
 
   return {
     async browser(a) {
       const action = a.action;
       if (!action) throw new Error('browser needs "action"');
-      const mgr = getManager(cfg);
+      const mgr = getManager(cfg, owner);
       const cap = a.max_bytes ?? cfg.maxOutputBytes;
 
       switch (action) {
@@ -279,7 +284,7 @@ export function createHandlers({ cfg }) {
         }
 
         case 'close': {
-          const closed = await closeBrowser();
+          const closed = await closeBrowser(owner);
           return closed ? 'Browser closed.' : 'No browser was running.';
         }
 

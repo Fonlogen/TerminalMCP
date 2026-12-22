@@ -61,13 +61,28 @@ export const INTERPOLATE_FIELDS = {
   input: ['text', 'window'],
 };
 
+/**
+ * The environment ${env.X} may read. A caller that cannot run commands gets
+ * none of it: API keys live there, and `encode` would print them.
+ */
+export function envFor(cfg) {
+  return cfg?.restricted ? {} : process.env;
+}
+
 /** Context every ${...} is resolved against. */
-export function varContext(store) {
+export function varContext(store, cfg = null) {
   return {
     vars: store ? store.snapshot() : {},
-    env: process.env,
+    env: envFor(cfg),
     platform: process.platform,
   };
+}
+
+/** The same context with every secret replaced, for the audit log. */
+export function maskedContext(ctx, store) {
+  const env = {};
+  for (const key of Object.keys(ctx.env ?? {})) env[key] = `<env:${key}>`;
+  return { ...ctx, vars: { ...ctx.vars, ...(store ? store.snapshot({ mask: true }) : {}) }, env };
 }
 
 function expand(value, ctx, unresolved) {

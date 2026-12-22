@@ -6,9 +6,10 @@ rem
 rem   READ THIS BEFORE USING IT
 rem
 rem   The tunnel gives out a public https://<random>.trycloudflare.com URL and
-rem   there is NO authentication. Anyone who has that URL has a full shell on
-rem   this machine. The hostname is random, but random is not secret: it goes
-rem   wherever you paste it, and a paste into the wrong window is enough.
+rem   there is NO authentication until "node bin\terminalmcp.js setup" has been run:
+rem   anyone who has that URL has a full shell on this machine. The hostname is
+rem   random, but random is not secret: it goes wherever you paste it, and a paste
+rem   into the wrong window is enough.
 rem
 rem   Close this window when you are finished. The URL dies with it, and the
 rem   next run gets a different one.

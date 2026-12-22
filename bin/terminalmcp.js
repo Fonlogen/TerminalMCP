@@ -11,7 +11,11 @@ import { existsSync } from 'node:fs';
 import { loadConfig } from '../src/config.js';
 import { Server, serveStdio, SERVER_NAME, SERVER_VERSION, log } from '../src/server.js';
 import { serveHttp } from '../src/http.js';
-import { findCloudflared, installHint, startQuickTunnel } from '../src/tunnel.js';
+import { findCloudflared, installHint, startTunnel } from '../src/tunnel.js';
+import { Authenticator } from '../src/auth/index.js';
+import { AuthStore } from '../src/auth/store.js';
+import { describeSettings, runKeys, runSetup } from '../src/setup.js';
+import { resolveSecret } from '../src/plugins.js';
 import { detectAvailable, resolveShell } from '../src/shells.js';
 import { buildToolset, describeGroups, GROUP_NAMES, ALIASES } from '../src/tools/index.js';
 import { findBrowser } from '../src/cdp.js';
@@ -52,22 +56,51 @@ Usage:
   terminalmcp --doctor               report platform, shells and config, then exit
   terminalmcp --list-tools           list the exposed tools, then exit
 
-HTTP transport (no authentication — see README):
+Who may use it over HTTP:
+  terminalmcp setup                  choose: login with GitHub or Ervisio, access keys,
+                                     people and permissions, public address
+  terminalmcp key create             make an access key (--name, --person, --levels, --days)
+  terminalmcp key list               settings, keys and logins
+  terminalmcp key revoke <id>        end one of them, at once
+  Until setup has been run there is NO authentication over HTTP.
+
+Setup without questions (terminalmcp setup --yes ...):
+  --person <name>        whose settings the next four are (default: the owner)
+  --github <login>, --ervisio <login>    their accounts (or <login>:<numeric id>)
+  --levels <list>        read, files, shell, desktop (default: all for the owner)
+  --folder <dir>         a folder their clients see without "shell" (repeatable)
+  --github-client-id <id>, --github-client-secret <secret|env:NAME>
+  --ervisio-client-id <id>, --ervisio-client-secret <secret|env:NAME>
+  --github-url <url>, --ervisio-url <url>    a self-hosted instance
+  --org <github:NAME>    let in an organization (--org-levels, --org-folder)
+  --public-url <url>     https address this machine is reached at
+  --tunnel-token <tok>   Cloudflare tunnel that serves it
+  --quick-tunnel, --no-tunnel
+  --session-days <n>     how long a login lasts (default 30, 0 = until revoked)
+  --key <name>           also create an access key
+  --disable              turn authentication off
+
+HTTP transport:
   --http                 serve over HTTP rather than stdio
   --port <n>             port to listen on (default 8787)
   --host <addr>          bind address (default 127.0.0.1; use 0.0.0.0 to expose)
   --path <path>          Streamable HTTP endpoint (default /mcp)
+  --no-auth              do not ask for the login or key that setup configured
+  --allowed-origin <o>   let web pages from this origin call the server (repeatable).
+                         Pages on this machine always may, others are refused.
   --no-cors              do not send CORS headers
   --strict-sessions      reject requests carrying an unknown Mcp-Session-Id
   --sse-replies          answer POSTs with an SSE stream even when JSON would do
                          (only needed behind a proxy that cuts idle responses)
   --max-body-bytes <n>   request body cap (default 33554432)
-  --tunnel               also open a Cloudflare quick tunnel and print its public
-                         https://<random>.trycloudflare.com URL. Needs cloudflared.
+  --tunnel               also open a Cloudflare tunnel: the one from setup, or else a
+                         quick one, printing its https://<random>.trycloudflare.com
+                         URL. Needs cloudflared. A tunnel from setup opens by itself;
+                         --no-tunnel keeps it closed.
                          Implies --http, and binds 127.0.0.1 unless --host says
                          otherwise: the tunnel reaches the server, so the port
                          does not need to be open on the network as well.
-                         THE URL IS PUBLIC AND THERE IS NO AUTHENTICATION.
+                         THE URL IS PUBLIC. Run setup first, or it is open to anyone.
   --cloudflared <path>   use this cloudflared binary instead of looking for one
 
 Options:
@@ -114,7 +147,8 @@ Env: TERMINALMCP_SHELL, TERMINALMCP_CWD, TERMINALMCP_TIMEOUT_MS, TERMINALMCP_MAX
      TERMINALMCP_BROWSER_PATH, TERMINALMCP_BROWSER_HEADLESS, TERMINALMCP_SHOTS_DIR,
      TERMINALMCP_PLUGINS,
      TERMINALMCP_HTTP, TERMINALMCP_HTTP_HOST, TERMINALMCP_HTTP_PORT, TERMINALMCP_HTTP_PATH,
-     TERMINALMCP_HTTP_CORS
+     TERMINALMCP_HTTP_CORS, TERMINALMCP_HTTP_ALLOWED_ORIGINS,
+     TERMINALMCP_HOME (where setup keeps its files, default ~/.terminalmcp)
 `;
 
 function overridesFrom(args) {
@@ -159,6 +193,7 @@ function overridesFrom(args) {
   if (args.strict_sessions) http.strictSessions = true;
   if (args.sse_replies) http.sseReplies = true;
   if (args.max_body_bytes !== undefined) http.maxBodyBytes = Number(args.max_body_bytes);
+  if (args.allowed_origin) http.allowedOrigins = [args.allowed_origin].flat().map(String);
   if (args.tunnel) {
     http.enabled = true;
     http.tunnel = true;
@@ -171,9 +206,9 @@ function overridesFrom(args) {
   return o;
 }
 
-function printConfigSnippet(cfg) {
+function printConfigSnippet(cfg, settings) {
   if (cfg.http.enabled) {
-    printHttpConfigSnippet(cfg);
+    printHttpConfigSnippet(cfg, settings);
     return;
   }
   const block = {
@@ -206,14 +241,21 @@ function printConfigSnippet(cfg) {
   process.stdout.write(`${lines.join('\n')}\n`);
 }
 
-function printHttpConfigSnippet(cfg) {
+function printHttpConfigSnippet(cfg, settings) {
   const { host, port, path, ssePath } = cfg.http;
   // 0.0.0.0 is a bind address, not something a client can dial.
   const dialHost = host === '0.0.0.0' || host === '::' ? '<this-machine-ip>' : host;
-  const base = `http://${dialHost}:${port}`;
+  const base = (settings?.enabled && settings.publicUrl) || `http://${dialHost}:${port}`;
 
   const lines = [
     `# Start the server first:  node "${ENTRY}" --http --host ${host} --port ${port}`,
+    ...(settings?.enabled
+      ? [
+        '# Authentication is on. A client that can sign in opens the browser by itself;',
+        '# for the others, "terminalmcp key create" makes a key to send as the header',
+        '#   Authorization: Bearer <key>',
+      ]
+      : []),
     '',
     '# Claude Code, one-liner:',
     `claude mcp add --transport http terminal ${base}${path}`,
@@ -302,7 +344,7 @@ function warnIfToolsetIsLarge(server) {
   );
 }
 
-function doctor(cfg, plugins = { groups: {}, loaded: [], errors: [] }) {
+function doctor(cfg, plugins = { groups: {}, loaded: [], errors: [] }, settings = null) {
   const toolset = buildToolset(cfg.tools, { cfg, jobs: { list: () => [] } }, plugins.groups);
   const shell = (() => {
     try {
@@ -344,10 +386,12 @@ function doctor(cfg, plugins = { groups: {}, loaded: [], errors: [] }) {
     ...describePlugins(plugins),
     `transport   ${
       cfg.http.enabled
-        ? `http on ${cfg.http.host}:${cfg.http.port}${cfg.http.path} (no auth)`
+        ? `http on ${cfg.http.host}:${cfg.http.port}${cfg.http.path}${settings?.enabled ? '' : ' (no auth)'}`
         : 'stdio'
     }`,
-    `tunnel      ${describeTunnel(cfg)}`,
+    `tunnel      ${describeTunnel(cfg, settings)}`,
+    'access over HTTP',
+    ...(settings ? describeSettings(settings) : ['NOT SET UP: no authentication. Run "terminalmcp setup".']).map((l) => `  ${l}`),
   ];
   process.stdout.write(`${out.join('\n')}\n`);
   const major = Number(process.versions.node.split('.')[0]);
@@ -358,15 +402,18 @@ function doctor(cfg, plugins = { groups: {}, loaded: [], errors: [] }) {
 }
 
 /** Whether a quick tunnel is wanted, and whether it could be opened. */
-function describeTunnel(cfg) {
+function describeTunnel(cfg, settings = null) {
   const found = findCloudflared({ explicit: cfg.http.cloudflaredPath });
+  if (settings?.enabled && settings.tunnel) {
+    return `${settings.tunnel.mode}, opened with --http${found ? ` -> ${found}` : `, but cloudflared is not installed:\n            ${installHint().replace(/\n/g, '\n            ')}`}`;
+  }
   if (!cfg.http.tunnel) {
     return found
       ? `off (--tunnel would use ${found})`
       : 'off (cloudflared not installed, so --tunnel would fail)';
   }
   return found
-    ? `on -> ${found}, public URL printed at startup (NO AUTH)`
+    ? `on -> ${found}, public URL printed at startup${settings?.enabled ? '' : ' (NO AUTH)'}`
     : `on, but cloudflared is not installed:\n            ${installHint().replace(/\n/g, '\n            ')}`;
 }
 
@@ -375,6 +422,21 @@ async function main() {
 
   if (args.help || args.h) { process.stdout.write(HELP); return; }
   if (args.version || args.v) { process.stdout.write(`${SERVER_VERSION}\n`); return; }
+
+  const store = new AuthStore();
+  if (args._[0] === 'setup' || args._[0] === 'key') {
+    try {
+      process.exitCode = args._[0] === 'setup' ? await runSetup({ store, args }) : runKeys({ store, args });
+    } catch (err) {
+      process.stderr.write(`${err.message}\n`);
+      process.exitCode = 1;
+    }
+    return;
+  }
+  if (args._.length) {
+    process.stderr.write(`Unknown command "${args._[0]}". See terminalmcp --help.\n`);
+    process.exit(2);
+  }
 
   if (typeof args.config === 'string') process.env.TERMINALMCP_CONFIG = args.config;
 
@@ -386,14 +448,26 @@ async function main() {
     process.exit(2);
   }
 
-  if (args.print_config) { printConfigSnippet(cfg); return; }
+  // Broken settings stop the server: not knowing who is allowed is no reason
+  // to let everybody in. stdio does not use them, so it does not care.
+  let settings = null;
+  try {
+    settings = store.settings();
+  } catch (err) {
+    if (cfg.http.enabled) {
+      process.stderr.write(`Authentication settings: ${err.message}\nFix the file, or run "terminalmcp setup" after moving it away.\n`);
+      process.exit(2);
+    }
+  }
+
+  if (args.print_config) { printConfigSnippet(cfg, settings); return; }
 
   // Plugins are loaded before anything reports on the toolset, so --doctor and
   // --list-tools describe what the server will actually expose.
   const plugins = await loadPlugins(cfg);
   for (const e of plugins.errors) process.stderr.write(`[terminalmcp] plugin ${e.name}: ${e.message}\n`);
 
-  if (args.doctor) { doctor(cfg, plugins); return; }
+  if (args.doctor) { doctor(cfg, plugins, settings); return; }
   if (args.list_tools) {
     const set = buildToolset(cfg.tools, { cfg, jobs: { list: () => [] } }, plugins.groups);
     const lines = [
@@ -412,6 +486,13 @@ async function main() {
     return;
   }
 
+  const secured = Boolean(settings?.enabled) && !args.no_auth;
+  const tunnel = cfg.http.enabled && !args.no_tunnel && (cfg.http.tunnel || (secured && settings.tunnel !== null));
+  if (tunnel && settings?.enabled && args.no_auth) {
+    process.stderr.write('--no-auth and a tunnel together would give everybody a shell on this machine. Drop one of them.\n');
+    process.exit(2);
+  }
+
   const server = new Server(cfg, plugins);
   warnIfToolsetIsLarge(server);
   log(
@@ -421,25 +502,38 @@ async function main() {
     `${cfg.readOnly ? ' [READ-ONLY]' : ''}`,
   );
 
-  if (cfg.http.enabled) serveHttp(server, cfg.http);
-  else serveStdio(server);
+  if (!cfg.http.enabled) { serveStdio(server); return; }
 
-  if (cfg.http.enabled && cfg.http.tunnel) await openTunnel(cfg);
+  let auth = null;
+  if (secured) {
+    server.privateDirs = [store.home];
+    auth = new Authenticator({
+      store, log, mcpPath: cfg.http.path, ssePath: cfg.http.ssePath, audit: (entry) => server.local.audit(entry),
+      defaultFolder: cfg.cwd,
+    });
+  }
+  serveHttp(server, { ...cfg.http, auth });
+  if (tunnel) await openTunnel(cfg, secured ? settings : null, auth);
 }
 
 /**
- * Open the quick tunnel and say, loudly, what has just become reachable.
+ * Open the tunnel and say, loudly, what has just become reachable.
  *
  * The server is already serving by this point: a tunnel that cannot be opened
  * is a reason to say so, not a reason to take the server down with it.
  */
-async function openTunnel(cfg) {
+async function openTunnel(cfg, settings, auth) {
   const { host, port, path, ssePath } = cfg.http;
-  log('opening a Cloudflare quick tunnel...');
+  const named = settings?.tunnel?.mode === 'named';
+  log(named ? `opening the Cloudflare tunnel of ${settings.publicUrl}...` : 'opening a Cloudflare quick tunnel...');
 
   let tunnel;
   try {
-    tunnel = await startQuickTunnel({
+    const token = named ? resolveSecret(settings.tunnel.token) : null;
+    if (named && !token) throw new Error('the tunnel token is not set; run "terminalmcp setup"');
+    tunnel = await startTunnel({
+      token,
+      publicUrl: settings?.publicUrl,
       port,
       host,
       bin: cfg.http.cloudflaredPath,
@@ -460,6 +554,9 @@ async function openTunnel(cfg) {
     );
     return;
   }
+
+  // Its address is ours too, now that we know it.
+  if (auth) auth.tunnelUrl = tunnel.url;
 
   const stop = () => tunnel.stop();
   process.on('exit', stop);
@@ -487,11 +584,22 @@ async function openTunnel(cfg) {
       '  ------------------------------------------------------------',
       '   claude mcp add --transport http terminal ' + `${tunnel.url}${path}`,
       '  ------------------------------------------------------------',
-      '   ANYONE WITH THIS URL HAS A SHELL ON THIS MACHINE.',
-      '   There is no authentication. The hostname is random, but random',
-      '   is not secret: it travels wherever you paste it. Close this',
-      '   window when you are done — the URL dies with it, and the next',
-      '   run gets a different one.',
+      ...(auth
+        ? [
+          '   A login or an access key is required ("terminalmcp key list").',
+          ...(named ? [] : [
+            '   This address is new at every start, so signing in with GitHub or',
+            '   Ervisio does not work on it: use an access key.',
+          ]),
+        ]
+        : [
+          '   ANYONE WITH THIS URL HAS A SHELL ON THIS MACHINE.',
+          '   There is no authentication. The hostname is random, but random',
+          '   is not secret: it travels wherever you paste it. Close this',
+          '   window when you are done — the URL dies with it, and the next',
+          '   run gets a different one.',
+          '   "terminalmcp setup" puts a login or a key in front of it.',
+        ]),
       '  ============================================================',
       '',
     ].join('\n'),

@@ -5,9 +5,9 @@
 // output in `vars.sha`, and reference `${vars.sha}` in later calls — the value
 // itself stays on the server.
 //
-// Lives in memory for the process, shared by every session (like the job
-// registry, and for the same reason: this server drives one machine).
-// Optionally mirrored to a file so it survives a restart.
+// Lives in memory for the process, one store per account (like the job
+// registry): every client of the same person sees the same values, and nobody
+// else's. Optionally mirrored to a file so it survives a restart.
 
 import { readFileSync, writeFileSync, renameSync, mkdirSync, existsSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -181,12 +181,55 @@ export class VarStore {
   /**
    * Plain object for ${...} interpolation. Includes secret values — that is
    * the whole point of marking something secret: usable without being shown.
+   * `mask` replaces them, for text that is going to be written down.
    */
-  snapshot() {
+  snapshot({ mask = false } = {}) {
     this._sweep();
     const out = {};
-    for (const [name, e] of this.map) out[name] = e.value;
+    for (const [name, e] of this.map) out[name] = mask && e.secret ? '<secret>' : e.value;
     return out;
+  }
+
+  /**
+   * Take secret values back out of text that quotes an expanded command: the
+   * `$ curl -H "Bearer …"` line of a report, an error message, the audit log.
+   * Very short values are left alone, or "1" being secret would eat the text.
+   */
+  scrub(text) {
+    let out = String(text ?? '');
+    for (const e of this.map.values()) {
+      if (!e.secret) continue;
+      const value = typeof e.value === 'string' ? e.value : JSON.stringify(e.value);
+      if (value && value.length >= 4 && out.includes(value)) out = out.split(value).join('<secret>');
+    }
+    return out;
+  }
+
+  /**
+   * The same store, minus its secrets, for a caller that may not run commands.
+   * Interpolation into a file name or an `encode` call would otherwise be a
+   * way to read them back.
+   */
+  withoutSecrets() {
+    const base = this;
+    const hidden = (name) => Boolean(base.map.get(name)?.secret);
+    const view = Object.create(base);
+    view.snapshot = () => {
+      base._sweep();
+      const out = {};
+      for (const [name, e] of base.map) if (!e.secret) out[name] = e.value;
+      return out;
+    };
+    view.get = (name) => (hidden(name) ? undefined : base.get(name));
+    view.entry = (name) => (hidden(name) ? null : base.entry(name));
+    view.has = (name) => !hidden(name) && base.has(name);
+    view.list = () => base.list().filter((v) => !v.secret);
+    view.delete = (name) => !hidden(name) && base.delete(name);
+    view.set = (name, value, opts) => {
+      if (hidden(name)) throw new Error(`"${name}" is already in use; pick another name.`);
+      return base.set(name, value, opts);
+    };
+    return view;
   }
 
   append(name, text) {

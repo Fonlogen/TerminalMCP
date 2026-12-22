@@ -927,10 +927,13 @@ over stdin/stdout.
 
 ### HTTP (remote)
 
-The same server can run as a network service. **There is no authentication** —
-see [Security](#security) before exposing it.
+The same server can run as a network service. Run `setup` first to require a
+login or a key — see [Authentication](#authentication). **Without it there is no
+authentication at all.**
 
 ```bash
+node bin/terminalmcp.js setup    # who may use it, and how
+
 ./start-http.sh                  # 0.0.0.0:8787, reachable from other machines
 start-http.cmd                   # same, on Windows
 PORT=9000 ./start-http.sh
@@ -941,6 +944,77 @@ node bin/terminalmcp.js --http --host 0.0.0.0 --port 8787
 ./start-http-tunnel.sh           # + a public URL through Cloudflare, all tools
 start-http-tunnel.cmd            # same, on Windows
 ```
+
+### Authentication
+
+```bash
+node bin/terminalmcp.js setup
+```
+
+It asks who may use this machine over HTTP, how they prove it, and what they may
+do — then writes the answers to `~/.terminalmcp/auth.json`. From that moment
+every HTTP request needs a login or a key. **Until you run it, nothing changes
+and nothing is asked: HTTP is open to whoever reaches the port.** stdio is never
+affected: a client that starts the process already runs as you.
+
+There are two ways in, and you can have both:
+
+- **Sign in with GitHub or Ervisio** (OAuth 2.1). Add the server to the client
+  by its URL alone; the browser opens, you sign in, and you tick what that
+  client may do.
+- **An access key**, for scripts and clients that cannot open a browser:
+  `node bin/terminalmcp.js key create --name laptop`, sent as
+  `Authorization: Bearer <key>`. Claude takes it as a request header in the
+  settings of a custom connector.
+
+| Permission | What it allows |
+| --- | --- |
+| `read` | Look at files in the granted folders, and git history there |
+| `files` | Change files in those folders |
+| `shell` | Run any command. Contains the two above, for the whole disk |
+| `desktop` | Screen, mouse, keyboard and browser |
+
+`shell` and `desktop` both amount to the whole account: whoever can type on the
+desktop can open a terminal, and whoever has a shell can edit `auth.json`. The
+real boundary is below them. Without `shell`, tools that could not work are not
+even listed, paths are checked after following symlinks, the environment and
+secret variables are invisible, git runs without anything the repository could
+configure it to launch, and `.git` and this server's own config cannot be
+written. What an editor *can* still do is change files you will later run, such
+as a build script: give `files` on folders where that is acceptable.
+
+**People, not names.** Setup records the numeric id of an account, because a
+user name can be given up and taken by somebody else. When the service does not
+reveal the id (Ervisio does not, to strangers), the first sign-in with that name
+settles it. You can also let in every member of an organization; membership is
+checked when they sign in.
+
+**Registering the application.** Each installation uses its own OAuth app:
+GitHub requires a client secret, which cannot ship in a public repository. Setup
+prints the link and the values to paste. GitHub and Ervisio are only asked who
+you are; their token is handed back immediately and never stored, so signing in
+does not give this machine access to anybody's repositories.
+
+**A fixed address.** A provider only sends people back to an address it knows,
+so signing in from outside needs one that does not change: your own reverse
+proxy or VPN name, or a named Cloudflare tunnel (setup takes its token, and the
+tunnel then opens by itself with `--http`). A quick tunnel has a new address at
+every start, so only access keys work through it. Logging in on the machine
+itself always works, on `127.0.0.1`.
+
+```bash
+node bin/terminalmcp.js key list              # settings, keys and logins, with last use
+node bin/terminalmcp.js key revoke 1a2b3c4d   # one of them, with effect at once
+node bin/terminalmcp.js setup --disable       # back to no authentication
+node bin/terminalmcp.js setup --yes --person me --github octocat \
+  --github-client-id Ov23... --github-client-secret env:GH_SECRET \
+  --public-url https://pc1.example.com        # the same, without questions
+```
+
+A login lasts 30 days unless setup says otherwise, on access tokens of one hour.
+Keys and tokens are stored as hashes. Settings are read from the home folder
+only, never from the working directory, so a cloned repository cannot turn
+authentication off; and if they are damaged, nobody gets in.
 
 #### A public URL, without touching the router
 
@@ -973,12 +1047,11 @@ specific one.
 
 Three things worth knowing before using it:
 
-- **The URL is public and there is no authentication.** It is random, but random
-  is not secret: it travels wherever you paste it, and one paste into the wrong
-  window is enough. A quick tunnel is for a session, not for leaving up.
-- **The hostname changes every run.** Quick tunnels are ephemeral by design; a
-  stable hostname needs a named tunnel and a Cloudflare account, which is a
-  different feature and not this one.
+- **The URL is public.** It is random, but random is not secret: it travels
+  wherever you paste it, and one paste into the wrong window is enough. Unless you
+  have run `setup`, that means a shell for whoever has it.
+- **The hostname changes every run.** For one that stays, create a named tunnel
+  in a Cloudflare account and give its token to `setup`.
 - **`--tunnel` binds `127.0.0.1`** unless `--host` says otherwise. cloudflared
   reaches the server locally, so the port does not need to be open on the local
   network as well — one fewer way in, for free.
@@ -1010,13 +1083,20 @@ node bin/terminalmcp.js --print-config --http --host 0.0.0.0
 echoed back by the client. Each session keeps its own negotiated protocol
 version, so clients on different MCP revisions can talk to one server
 simultaneously. Idle sessions expire after 30 minutes. By default an unknown
-session id is still served rather than 404'd — nothing here is authenticated,
-so strictness would only break clients that forget the header; `--strict-sessions`
+session id is still served rather than 404'd — the id is not a credential, so
+strictness would only break clients that forget the header; `--strict-sessions`
 turns that on.
 
-**Shared state, deliberately.** Jobs and variables are shared across sessions,
-because this server drives *one machine*: a job started by one client stays
-readable from another, and from the same client after a reconnect.
+**Shared state, by person.** Jobs, variables, watchers and the browser belong to
+an account, not to a session: a job started by one of your clients stays readable
+from another, and from the same client after a reconnect. With authentication on,
+other people have their own and cannot see yours. The desktop is the exception:
+there is only one.
+
+**Web pages.** Every page open in a browser can send requests to `127.0.0.1`, so
+one that comes from another site is refused, with or without authentication.
+Pages served by this machine are fine; `--allowed-origin https://app.example.com`
+adds others.
 
 **Long commands.** HTTP-level timeouts are disabled, so a ten-minute command
 isn't cut off. Behind a reverse proxy that closes idle responses, add
@@ -1118,10 +1198,11 @@ Browser and screen: `--browser-path`, `--no-headless`, `--shots-dir`,
 
 Plugins: `--plugin <name|path>`, repeatable.
 
-HTTP: `--http`, `--host`, `--port`, `--path`, `--no-cors`, `--strict-sessions`,
-`--sse-replies`, `--max-body-bytes`.
+HTTP: `--http`, `--host`, `--port`, `--path`, `--no-cors`, `--allowed-origin`,
+`--strict-sessions`, `--sse-replies`, `--max-body-bytes`, `--tunnel`,
+`--no-tunnel`, `--no-auth`.
 
-Commands: `--doctor`, `--print-config`, `--list-tools`, `--help`, `--version`.
+Commands: `setup`, `key create|list|revoke`, `--doctor`, `--print-config`, `--list-tools`, `--help`, `--version`.
 
 ### Environment variables
 
@@ -1132,7 +1213,7 @@ Commands: `--doctor`, `--print-config`, `--list-tools`, `--help`, `--version`.
 `TERMINALMCP_BROWSER_PATH`, `TERMINALMCP_BROWSER_HEADLESS`,
 `TERMINALMCP_SHOTS_DIR`, `TERMINALMCP_PLUGINS`, `TERMINALMCP_HTTP`,
 `TERMINALMCP_HTTP_HOST`, `TERMINALMCP_HTTP_PORT`, `TERMINALMCP_HTTP_PATH`,
-`TERMINALMCP_HTTP_CORS`.
+`TERMINALMCP_HTTP_CORS`, `TERMINALMCP_HTTP_ALLOWED_ORIGINS`, `TERMINALMCP_HOME`.
 
 Plugins also read their own conventional variables when the config says so:
 `TELEGRAM_BOT_TOKEN`, `DISCORD_BOT_TOKEN`, `DISCORD_WEBHOOK_URL`,
@@ -1155,19 +1236,19 @@ The library default binds `127.0.0.1`, because opening up should be a
 deliberate act. `start-http.sh` / `start-http.cmd` bind `0.0.0.0` — they exist
 for remote use — and the server says so loudly at startup.
 
-**There is no authentication, so the port is the credential.** Two cheap
-measures that change a lot:
+**Run `setup` before exposing it** ([Authentication](#authentication)). Without
+it there is no authentication, so the port is the credential. Whether or not you
+do, two cheap measures change a lot:
 
 - Keep it off the public internet. A LAN, a VPN (Tailscale, WireGuard) or an
   SSH tunnel is enough: `ssh -L 8787:127.0.0.1:8787 user@host`, then point the
   client at `http://127.0.0.1:8787/mcp` while the server stays bound to
   localhost.
 - `--tunnel` is the deliberate exception: it puts the server on the public
-  internet behind a random hostname, which is convenience bought with exposure.
-  Use it for a session you are watching, not as a deployment, and stop the
-  server when you are done — the URL dies with it.
-- On an untrusted network, put a reverse proxy (Caddy, nginx) in front with TLS
-  and Basic Auth. The server neither knows nor cares.
+  internet. Without `setup`, use it for a session you are watching, not as a
+  deployment, and stop the server when you are done — the URL dies with it.
+- Keys and tokens cross the network in the clear on plain `http://`. Beyond this
+  machine, put TLS in front: a tunnel, a VPN, or a reverse proxy (Caddy, nginx).
 
 ### The browser and the screen deserve their own thought
 
@@ -1221,7 +1302,7 @@ them on to narrow capability rather than network:
 
 | Field | Effect |
 | --- | --- |
-| `allowedRoots` | File tools cannot leave these directories — symlink escapes included. |
+| `allowedRoots` | File tools cannot leave these directories — symlink escapes included, for files that do not exist yet as well. |
 | `denyCommands` | Regexes; a matching command is refused. |
 | `denyPaths` | Regexes; a matching write is refused. |
 | `readOnly` | Blocks all writes and all command execution. |
@@ -1236,8 +1317,8 @@ uniformly: a `git` write and a `pkg` install pass through the same gates as
 
 A variable marked `secret: true` is usable via `${vars.…}` but never returned:
 listings show `(secret)`, `get` masks it unless `reveal: true`, the audit log
-records `<secret>`, and it is not written to the store file unless
-`persistSecrets` is explicitly enabled.
+records `<secret>` — also where it was expanded into a command — and it is not
+written to the store file unless `persistSecrets` is explicitly enabled.
 
 ---
 
@@ -1245,8 +1326,16 @@ records `<secret>`, and it is not written to the store file unless
 
 ```
 bin/terminalmcp.js        CLI: arguments, --doctor, --print-config, startup
-src/server.js             JSON-RPC 2.0, MCP methods, sessions, audit log
+src/server.js             JSON-RPC 2.0, MCP methods, accounts
+src/view.js               the server as one account sees it: tools, state, audit log
+src/access.js             the four permissions, and which call needs which
 src/http.js               HTTP transport: Streamable HTTP + legacy HTTP+SSE
+src/auth/index.js         OAuth 2.1 server, access keys, who is calling
+src/auth/providers.js     signing in with GitHub or Ervisio
+src/auth/clients.js       which client is asking: metadata documents, registration
+src/auth/store.js         ~/.terminalmcp: settings, hashes, locking
+src/auth/pages.js         the login and consent pages
+src/setup.js              `terminalmcp setup` and `terminalmcp key`
 src/exec.js               spawning, timeouts, process-tree kills, buffering
 src/jobs.js               background job registry
 src/bulk.js               sequential runner: conditions, retries, variables
@@ -1263,7 +1352,7 @@ src/browser.js            page operations: snapshot, input, capture, network
 src/image.js              PNG decode / resize / encode, and image token maths
 src/screen.js             desktop capture per platform, display and window lists
 src/input.js              mouse and keyboard per platform, key tables, chords
-src/tunnel.js             Cloudflare quick tunnels: find cloudflared, parse its URL
+src/tunnel.js             Cloudflare tunnels, quick and named
 src/shells.js             shell detection and per-platform invocation
 src/config.js             configuration loading and precedence
 src/guards.js             optional guardrails
@@ -1278,7 +1367,7 @@ src/tools/*.js            one module per tool group
 skills/terminalmcp/       the skill that teaches a model to use it well
 ```
 
-Roughly 18,000 lines of source, 4,800 lines of tests, zero dependencies.
+Roughly 22,000 lines of source, 5,800 lines of tests, zero dependencies.
 
 ### Implementation notes
 
@@ -1329,7 +1418,7 @@ quietly disappear:
 ## Testing
 
 ```bash
-npm test                 # 1052 assertions
+npm test                 # 1224 assertions
 npm run test:smoke       # stdio protocol, exec, jobs, bulk, files, profiles (101)
 npm run test:guards      # guardrails: readOnly, allowedRoots, deny*         (14)
 npm run test:tools       # extended tools: search, git, fs, archive, bulk   (172)
@@ -1339,7 +1428,8 @@ npm run test:screen      # the screen tool: real captures on a virtual X display
 npm run test:input       # the input tool: real clicks and keys, witnessed by xev (146)
 npm run test:plugins     # loader + fivem, discord, telegram vs mocks       (183)
 npm run test:browser     # a real browser: 32 actions end to end, downloads  (130)
-npm run test:http        # HTTP transport: streamable, legacy SSE, tunnel     (72)
+npm run test:http        # HTTP transport: streamable, legacy SSE, tunnel     (74)
+npm run test:auth        # keys, the OAuth flow, permissions, isolation      (170)
 ```
 
 The tests spawn the **real server** and speak MCP to it — over stdio for the
@@ -1475,7 +1565,6 @@ the useful thing to paste.
 - Firefox via WebDriver BiDi, alongside CDP
 - The Discord gateway, for push delivery instead of polled `wait`
 - A SQL client
-- An optional token for the HTTP transport
 
 Contributions and issues are welcome. The test suite is the contract: if you
 add a tool, add assertions that drive it through the real server.

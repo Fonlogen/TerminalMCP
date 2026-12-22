@@ -12,6 +12,7 @@
 
 import { PolicyError } from './guards.js';
 import { evaluate, interpolate } from './expr.js';
+import { envFor } from './tools/interpolate.js';
 import { whenToExpr } from './bulk.js';
 import { parseChords } from './input.js';
 import { ms } from './format.js';
@@ -175,7 +176,7 @@ export async function runInputBulk(cfg, params, { exec, store = null }) {
     steps: results,
     step: byId,
     vars,
-    env: process.env,
+    env: envFor(cfg),
     platform: process.platform,
     failed_count: failedCount,
     ok_count: okCount,

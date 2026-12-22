@@ -14,6 +14,7 @@ import {
   installHint,
   parseTunnelUrl,
   tunnelFailureDetail,
+  tunnelIsUp,
 } from '../src/tunnel.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -119,7 +120,7 @@ function openSse(path, { headers = {}, port = PORT } = {}) {
 function startServer(extraArgs = [], port = PORT) {
   const proc = spawn(process.execPath, [ENTRY, '--http', '--host', HOST, '--port', String(port), ...extraArgs], {
     stdio: ['ignore', 'pipe', 'pipe'],
-    env: { ...process.env, TERMINALMCP_CONFIG: '/nonexistent-terminalmcp.json' },
+    env: { ...process.env, TERMINALMCP_CONFIG: '/nonexistent-terminalmcp.json', TERMINALMCP_HOME: '/nonexistent-terminalmcp-home' },
   });
   let stderr = '';
   proc.stderr.setEncoding('utf8');
@@ -294,8 +295,10 @@ async function main() {
 
     // ------------------------------------------------------------------ CORS
     r = await req('OPTIONS', '/mcp', { headers: { Origin: 'http://example.com', 'Access-Control-Request-Method': 'POST' } });
+    check('a page from another site is refused', r.status === 403 && !r.headers['access-control-allow-origin'], `${r.status} ${JSON.stringify(r.headers['access-control-allow-origin'])}`);
+    r = await req('OPTIONS', '/mcp', { headers: { Origin: 'http://localhost:3000', 'Access-Control-Request-Method': 'POST' } });
     check('CORS preflight returns 204', r.status === 204, String(r.status));
-    check('CORS allows the origin', r.headers['access-control-allow-origin'] === 'http://example.com', JSON.stringify(r.headers['access-control-allow-origin']));
+    check('CORS allows a page on this machine', r.headers['access-control-allow-origin'] === 'http://localhost:3000', JSON.stringify(r.headers['access-control-allow-origin']));
     check('CORS exposes Mcp-Session-Id', /Mcp-Session-Id/i.test(r.headers['access-control-expose-headers'] || ''), String(r.headers['access-control-expose-headers']));
 
     // -------------------------------------------------- lenient vs strict id
@@ -373,6 +376,7 @@ async function main() {
         '2026-10-19T10:00:00Z INF |  https://brave-lemon-rally-pine.trycloudflare.com    |',
         '2026-10-19T10:00:00Z INF +------------------------------------------------------+',
       ].join('\n');
+      check('a named tunnel is up when its connection is registered', tunnelIsUp('INF Registered tunnel connection connIndex=0') && !tunnelIsUp('INF Starting tunnel'));
       check('the tunnel URL is found in the banner', parseTunnelUrl(banner) === 'https://brave-lemon-rally-pine.trycloudflare.com', String(parseTunnelUrl(banner)));
       check('a partial banner yields nothing rather than a guess', parseTunnelUrl('INF Requesting new quick Tunnel...') === null);
       check('an unrelated https URL is not mistaken for it', parseTunnelUrl('see https://developers.cloudflare.com/docs') === null);

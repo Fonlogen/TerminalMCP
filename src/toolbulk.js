@@ -14,7 +14,7 @@ import process from 'node:process';
 import { PolicyError } from './guards.js';
 import { compile, evaluate } from './expr.js';
 import { whenToExpr } from './bulk.js';
-import { applyInterpolation } from './tools/interpolate.js';
+import { applyInterpolation, envFor, maskedContext } from './tools/interpolate.js';
 import { truncateMiddle, ms } from './format.js';
 
 export const SELF = 'tool_bulk';
@@ -108,7 +108,7 @@ export async function runToolBulk(cfg, params, { call, known, store = null }) {
     steps: results,
     step: byId,
     vars: liveVars(),
-    env: process.env,
+    env: envFor(cfg),
     platform: process.platform,
     failed_count: failedCount,
     ok_count: okCount,
@@ -150,6 +150,9 @@ export async function runToolBulk(cfg, params, { call, known, store = null }) {
     for (const u of expanded.unresolved) if (!unresolved.includes(u)) unresolved.push(u);
     // shell_exec already knows how to keep just its stdout; the rendered
     // report (exit line, stream headers) is not a value anyone wants stored.
+    // For the audit log: this step as written, secrets still in place of it.
+    const before = ctx();
+    const shown = () => applyInterpolation(tool, spec.args ?? {}, maskedContext(before, store)).args;
     const delegated = Boolean(spec.assign) && tool === 'shell_exec' && store && args.assign === undefined;
     if (delegated) args = { ...args, assign: spec.assign };
 
@@ -169,7 +172,7 @@ export async function runToolBulk(cfg, params, { call, known, store = null }) {
       error = null;
       refused = false;
       try {
-        const out = await call(tool, args);
+        const out = await call(tool, args, shown);
         const rich = out && typeof out === 'object' && !Array.isArray(out);
         text = rich ? String(out.text ?? '') : String(out ?? '');
         stepImages = rich && Array.isArray(out.images) ? out.images.filter((m) => m?.type === 'image' && m.data) : [];

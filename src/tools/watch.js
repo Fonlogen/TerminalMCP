@@ -40,7 +40,9 @@ export const TOOLS = [
 ];
 
 let counter = 0;
-const watchers = new Map();
+// Every watcher of every account: one map, so shutdown and the cap see them
+// all, while a caller only ever sees its own.
+const all = new Map();
 
 function stopWatcher(entry) {
   try {
@@ -48,18 +50,25 @@ function stopWatcher(entry) {
   } catch {
     /* already closed */
   }
-  watchers.delete(entry.id);
+  all.delete(entry.id);
 }
 
-export function createHandlers({ cfg }) {
+export function createHandlers({ cfg, owner = null }) {
+  const own = () => [...all.values()].filter((w) => w.owner === owner);
+  const find = (id) => {
+    const entry = all.get(id);
+    return entry?.owner === owner ? entry : undefined;
+  };
+
   return {
     async watch(p) {
       const a = p.action;
       const cap = p.max_bytes ?? cfg.maxOutputBytes;
 
       if (a === 'list') {
-        if (!watchers.size) return 'No active watchers.';
-        return [...watchers.values()]
+        const mine = own();
+        if (!mine.length) return 'No active watchers.';
+        return mine
           .map(
             (w) =>
               `${w.id} ${w.path}${w.recursive ? ' (recursive)' : ''} — ` +
@@ -75,8 +84,9 @@ export function createHandlers({ cfg }) {
         const st = await stat(abs).catch(() => null);
         if (!st) throw new Error(`Not found: ${abs}`);
 
-        if (watchers.size >= MAX_WATCHERS) {
-          throw new Error(`Too many watchers (${watchers.size}/${MAX_WATCHERS}). Stop one first.`);
+        const active = own().length;
+        if (active >= MAX_WATCHERS) {
+          throw new Error(`Too many watchers (${active}/${MAX_WATCHERS}). Stop one first.`);
         }
 
         const recursive = p.recursive !== false && st.isDirectory();
@@ -87,6 +97,7 @@ export function createHandlers({ cfg }) {
         const id = `watch${++counter}`;
         const entry = {
           id,
+          owner,
           path: abs,
           recursive,
           events: [],
@@ -129,7 +140,7 @@ export function createHandlers({ cfg }) {
 
         handle.on('error', (err) => { entry.error = err.message; });
         entry.handle = handle;
-        watchers.set(id, entry);
+        all.set(id, entry);
 
         return (
           `watch_id=${id} watching ${abs}${recursive ? ' recursively' : ''}` +
@@ -140,7 +151,7 @@ export function createHandlers({ cfg }) {
 
       if (a === 'stop') {
         if (!p.watch_id) throw new Error('stop needs "watch_id"');
-        const entry = watchers.get(p.watch_id);
+        const entry = find(p.watch_id);
         if (!entry) return `${p.watch_id} is not an active watcher.`;
         stopWatcher(entry);
         return `${p.watch_id} stopped (${entry.total} event(s) seen).`;
@@ -148,9 +159,9 @@ export function createHandlers({ cfg }) {
 
       if (a === 'poll') {
         if (!p.watch_id) throw new Error('poll needs "watch_id"');
-        const entry = watchers.get(p.watch_id);
+        const entry = find(p.watch_id);
         if (!entry) {
-          const ids = [...watchers.keys()];
+          const ids = own().map((w) => w.id);
           throw new Error(
             `Unknown watch_id "${p.watch_id}".` + (ids.length ? ` Active: ${ids.join(', ')}` : ' No watchers are running.'),
           );
@@ -203,7 +214,7 @@ export function createHandlers({ cfg }) {
 
 /** Called on shutdown so watchers do not hold the process open. */
 export function stopAllWatchers() {
-  const n = watchers.size;
-  for (const entry of [...watchers.values()]) stopWatcher(entry);
+  const n = all.size;
+  for (const entry of [...all.values()]) stopWatcher(entry);
   return n;
 }

@@ -127,6 +127,11 @@ export const DEFAULTS = {
     cors: true,
     strictSessions: false,
     sseReplies: false,
+    // Web pages that may call this server from a browser, as origins
+    // ("https://app.example.com"). Pages on this machine always may; "*" lets
+    // in every site the browser visits, which with authentication off means
+    // every site gets a shell.
+    allowedOrigins: [],
     // A Cloudflare quick tunnel, for reaching the server from outside the
     // network it is on. Off by default: it makes the server public.
     tunnel: false,
@@ -185,6 +190,7 @@ function envOverrides() {
   if (e.TERMINALMCP_HTTP_PORT) http.port = Number(e.TERMINALMCP_HTTP_PORT);
   if (e.TERMINALMCP_HTTP_PATH) http.path = e.TERMINALMCP_HTTP_PATH;
   if (e.TERMINALMCP_HTTP_CORS) http.cors = truthy(e.TERMINALMCP_HTTP_CORS);
+  if (e.TERMINALMCP_HTTP_ALLOWED_ORIGINS) http.allowedOrigins = e.TERMINALMCP_HTTP_ALLOWED_ORIGINS.split(/[\s,]+/).filter(Boolean);
   if (Object.keys(http).length) out.http = http;
 
   return out;

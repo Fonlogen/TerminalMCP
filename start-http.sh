@@ -1,8 +1,9 @@
 #!/usr/bin/env sh
 # Start TerminalMCP as a remote HTTP server (Linux / macOS / Git Bash / WSL).
 #
-# This script binds 0.0.0.0 on purpose: it exists for remote access. There is
-# NO authentication — anyone who can reach the port gets a shell on this box.
+# This script binds 0.0.0.0 on purpose: it exists for remote access. Until
+# "node bin/terminalmcp.js setup" has been run there is NO authentication, and
+# anyone who can reach the port gets a shell on this box.
 # For a local-only server use ./start.sh --http instead (binds 127.0.0.1).
 #
 # Override with env vars or extra arguments:

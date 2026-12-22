@@ -5,6 +5,7 @@
 import { runCommand } from './exec.js';
 import { assertCommandAllowed } from './guards.js';
 import { evaluate, interpolate } from './expr.js';
+import { envFor } from './tools/interpolate.js';
 import { shapeOutput, ms } from './format.js';
 
 const WHEN_ALIASES = {
@@ -80,7 +81,7 @@ export async function runBulk(cfg, params, { store = null } = {}) {
     steps: results,
     step: byId,
     vars,
-    env: process.env,
+    env: envFor(cfg),
     platform: process.platform,
     failed_count: failedCount,
     ok_count: okCount,
@@ -350,7 +351,7 @@ export function renderBulk(out) {
       r.timedOut ? 'TIMED_OUT' : null,
       r.attempts > 1 ? `attempts=${r.attempts}` : null,
     ].filter(Boolean);
-    lines.push(`[${r.index + 1}] ${r.id} ${flags.join(' ')} $ ${oneLine(r.command)}`);
+    lines.push(`[${r.index + 1}] ${r.id} ${flags.join(' ')} $ ${oneLine(out.scrub ? out.scrub(r.command) : r.command)}`);
     if (r.error) lines.push(`    error: ${r.error}`);
     if (r.stdout) lines.push(indent(r.stdout));
     if (r.stderr) lines.push(indent(`[stderr] ${r.stderr}`));

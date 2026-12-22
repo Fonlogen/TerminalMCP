@@ -211,6 +211,10 @@
     "messagePath": "/messages",
     "maxBodyBytes": 33554432,
     "cors": true,
+    // Web pages from other sites that may call this server from a browser, e.g.
+    // "https://app.example.com". Pages served by this machine always may.
+    // Who may use the server at all is not decided here: "terminalmcp setup".
+    "allowedOrigins": [],
     // Reject requests carrying an unknown Mcp-Session-Id instead of serving them.
     "strictSessions": false,
     // Answer POSTs with an SSE stream even when the client would take JSON.

@@ -242,7 +242,8 @@ function isInitialize(messages) {
 export function serveHttp(server, options = {}) {
   const opts = { ...HTTP_DEFAULTS, ...options };
   opts.allowedOrigins = [opts.allowedOrigins ?? []].flat();
-  const auth = opts.auth ?? null;
+  // Asked again for every request: it can be turned on while the server runs.
+  const gate = opts.gate ?? (() => null);
   const sessions = new Map();
   const refusedOrigins = new Set();
 
@@ -316,6 +317,7 @@ export function serveHttp(server, options = {}) {
     const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
     const path = url.pathname.replace(/\/+$/, '') || '/';
     const { origin } = req.headers;
+    const auth = gate();
 
     // Public documents, the same for everyone: any page may read them.
     const isMetadata = auth && path.startsWith('/.well-known/oauth-');
@@ -653,13 +655,21 @@ export function serveHttp(server, options = {}) {
   process.on('uncaughtException', (err) => log(`uncaught: ${err.stack || err.message}`));
   process.on('unhandledRejection', (err) => log(`unhandled rejection: ${err?.stack || err}`));
 
+  httpServer.on('error', (err) => {
+    log(
+      err.code === 'EADDRINUSE'
+        ? `port ${opts.port} on ${opts.host} is taken. Is TerminalMCP already running? Otherwise choose another with --port.`
+        : `cannot listen on ${opts.host}:${opts.port}: ${err.message}`,
+    );
+    process.exit(1);
+  });
   httpServer.listen(opts.port, opts.host, () => {
     const shown = opts.host === '0.0.0.0' || opts.host === '::' ? 'localhost' : opts.host;
     log(`HTTP transport listening on http://${opts.host}:${opts.port}`);
     log(`  streamable http: http://${shown}:${opts.port}${opts.path}`);
     log(`  legacy sse:      http://${shown}:${opts.port}${opts.ssePath}`);
     log(`  health:          http://${shown}:${opts.port}/health`);
-    if (auth) {
+    if (gate()) {
       log('  authentication:  required');
     } else if (opts.host !== '127.0.0.1' && opts.host !== 'localhost' && opts.host !== '::1') {
       log('  NOTE: reachable off-machine and there is NO authentication — anyone');

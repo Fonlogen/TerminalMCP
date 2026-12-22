@@ -27,7 +27,7 @@ import { LEVELS, expandLevels, grantableFolders, intersectLevels, normaliseLevel
 import { ClientDirectory, ClientError, redirectMatches, registerClient } from './clients.js';
 import { consentPage, loginPage, messagePage } from './pages.js';
 import { Provider } from './providers.js';
-import { AuthStore, isLoopbackName, randomToken, sha256 } from './store.js';
+import { AuthStore, isLoopbackName, randomToken, sha256, whoIs } from './store.js';
 
 const ACCESS_TTL_MS = 60 * 60 * 1000;
 const REQUEST_TTL_MS = 10 * 60 * 1000;
@@ -193,22 +193,10 @@ export class Authenticator {
     };
   }
 
-  /** The settings' view of an account: by id, then by the organizations it belongs to. */
+  /** Who an account is here, with the folders its weaker clients see. */
   _whoIs(settings, identity) {
-    const person = settings.people.find((p) => {
-      const account = p.accounts?.[identity.provider];
-      return account && account.id !== null && account.id !== undefined && String(account.id) === String(identity.id);
-    });
-    if (person) return { user: person.name, levels: person.levels, folders: this._foldersOf(person) };
-
-    const rules = settings.orgs.filter((o) => o.provider === identity.provider && identity.orgs.includes(o.org.toLowerCase()));
-    if (!rules.length) return null;
-    return {
-      // Keyed by id: a login name can change hands.
-      user: `${identity.provider}:${identity.id}`,
-      levels: LEVELS.filter((l) => rules.some((r) => r.levels.includes(l))),
-      folders: [...new Set(rules.flatMap((r) => r.folders))],
-    };
+    const who = whoIs(settings, identity);
+    return who?.person ? { ...who, folders: this._foldersOf(who.person) } : who;
   }
 
   /**

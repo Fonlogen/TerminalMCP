@@ -1017,6 +1017,43 @@ Keys and tokens are stored as hashes. Settings are read from the home folder
 only, never from the working directory, so a cloned repository cannot turn
 authentication off; and if they are damaged, nobody gets in.
 
+### The panel
+
+```bash
+node bin/terminalmcp.js panel
+```
+
+It opens a page on this machine that shows who is connected, what is running and
+a live log of every call. From there you can stop one command, revoke a client,
+make a key, change the settings — and **stop everything**, with one button.
+
+The stop button (also `block` and `unblock` on the command line) ends what is
+running and refuses whatever comes next, for every client and every TerminalMCP
+on this machine, including the ones a desktop app started over stdio. It holds
+until you release it, restarts included. A program that has detached itself from
+the command that started it is beyond its reach.
+
+The panel can hand out a shell, so it is kept apart from the server: a port of
+its own (8788), always on `127.0.0.1` and never behind the tunnel. The link the
+command prints works once, for two minutes; without one, the page shows nothing.
+`setup --web` opens it on the settings, whether or not a server is running.
+Authentication turned on there applies at once, without a restart. `--no-panel`
+leaves it out.
+
+### Start with the computer
+
+```bash
+node bin/terminalmcp.js service install            # server options may follow
+node bin/terminalmcp.js service status             # logs, stop, start, restart, uninstall
+```
+
+It runs as you, from your login: a systemd user unit on Linux, a LaunchAgent on
+macOS, a Run entry in the registry on Windows. Not as a system service, because
+those have no desktop for `screen` and `input` to work with. If the server ends
+it is started again. The working folder and the `PATH` are those of the terminal
+you installed it from, and it refuses to put a server without a login on the
+network. The log is in `~/.terminalmcp/server.log`.
+
 #### A public URL, without touching the router
 
 `--tunnel` starts the server and asks Cloudflare for a throwaway hostname under
@@ -1206,9 +1243,9 @@ Plugins: `--plugin <name|path>`, repeatable.
 
 HTTP: `--http`, `--host`, `--port`, `--path`, `--no-cors`, `--allowed-origin`,
 `--strict-sessions`, `--sse-replies`, `--max-body-bytes`, `--tunnel`,
-`--no-tunnel`, `--no-auth`.
+`--no-tunnel`, `--no-auth`, `--panel-port`, `--no-panel`.
 
-Commands: `setup`, `key create|list|revoke`, `--doctor`, `--print-config`, `--list-tools`, `--help`, `--version`.
+Commands: `setup`, `key create|list|revoke`, `panel`, `block`, `unblock`, `service`, `--doctor`, `--print-config`, `--list-tools`, `--help`, `--version`.
 
 ### Environment variables
 
@@ -1342,7 +1379,12 @@ src/auth/providers.js     signing in with GitHub or Ervisio
 src/auth/clients.js       which client is asking: metadata documents, registration
 src/auth/store.js         ~/.terminalmcp: settings, hashes, locking
 src/auth/pages.js         the login and consent pages
+src/auth/gate.js          whether to ask, decided again for every request
 src/setup.js              `terminalmcp setup` and `terminalmcp key`
+src/monitor.js            calls in progress, recent events, stopping one
+src/block.js              the owner's stop button
+src/panel/                the panel: its own listener, and the page
+src/service.js            starting at login, and the supervisor that keeps it up
 src/exec.js               spawning, timeouts, process-tree kills, buffering
 src/jobs.js               background job registry
 src/bulk.js               sequential runner: conditions, retries, variables
@@ -1374,7 +1416,7 @@ src/tools/*.js            one module per tool group
 skills/terminalmcp/       the skill that teaches a model to use it well
 ```
 
-Roughly 22,000 lines of source, 5,800 lines of tests, zero dependencies.
+Roughly 24,000 lines of source, 6,300 lines of tests, zero dependencies.
 
 ### Implementation notes
 
@@ -1425,7 +1467,7 @@ quietly disappear:
 ## Testing
 
 ```bash
-npm test                 # 1257 assertions
+npm test                 # 1326 assertions
 npm run test:smoke       # stdio protocol, exec, jobs, bulk, files, profiles (102)
 npm run test:guards      # guardrails: readOnly, allowedRoots, deny*         (14)
 npm run test:tools       # extended tools: search, git, fs, archive, bulk   (172)
@@ -1437,6 +1479,7 @@ npm run test:plugins     # loader + fivem, discord, telegram vs mocks       (183
 npm run test:browser     # a real browser: 32 actions end to end, downloads  (130)
 npm run test:http        # HTTP transport: streamable, legacy SSE, tunnel     (85)
 npm run test:auth        # keys, the OAuth flow, permissions, isolation      (191)
+npm run test:panel       # the panel, the stop button, the service           (69)
 ```
 
 The tests spawn the **real server** and speak MCP to it — over stdio for the

@@ -1,0 +1,55 @@
+// The owner's stop button.
+//
+// While it is pressed no tool runs, for anybody, over any transport. It is a
+// file in ~/.terminalmcp rather than a flag in memory, so that it reaches every
+// TerminalMCP on the machine — the ones a desktop client started over stdio
+// too — and so that a restart does not quietly release it.
+
+import { mkdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { authHome } from './auth/store.js';
+
+export const BLOCKED_MESSAGE =
+  'The owner of this machine has blocked TerminalMCP, so nothing runs until they release it ' +
+  '("terminalmcp unblock", or the panel). Do not look for a way around it: tell them, and wait.';
+
+const file = () => join(authHome(), 'blocked');
+
+/** When it was pressed, or null. */
+export function blockedSince() {
+  try {
+    return statSync(file()).mtimeMs;
+  } catch (err) {
+    // Not there is the normal case. Anything else means we cannot tell, and
+    // then it counts as pressed.
+    return err.code === 'ENOENT' || err.code === 'ENOTDIR' ? null : Date.now();
+  }
+}
+
+export function setBlocked(on) {
+  if (on) {
+    mkdirSync(authHome(), { recursive: true, mode: 0o700 });
+    writeFileSync(file(), `${new Date().toISOString()}\n`, { mode: 0o600 });
+    return;
+  }
+  try {
+    unlinkSync(file());
+  } catch (err) {
+    if (err.code !== 'ENOENT' && err.code !== 'ENOTDIR') throw err;
+  }
+}
+
+/**
+ * Call back when it is pressed, wherever that happened. What starts later is
+ * refused anyway; this is for what is already under way.
+ */
+export function onBlocked(callback, everyMs = 500) {
+  let was = blockedSince() !== null;
+  const timer = setInterval(() => {
+    const is = blockedSince() !== null;
+    if (is && !was) callback();
+    was = is;
+  }, everyMs);
+  timer.unref();
+  return () => clearInterval(timer);
+}

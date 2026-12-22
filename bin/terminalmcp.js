@@ -5,6 +5,7 @@
 //   terminalmcp --doctor        check the environment and exit
 
 import process from 'node:process';
+import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, resolve } from 'node:path';
 import { existsSync } from 'node:fs';
@@ -14,7 +15,11 @@ import { serveHttp } from '../src/http.js';
 import { findCloudflared, installHint, startTunnel } from '../src/tunnel.js';
 import { grantableFolders } from '../src/access.js';
 import { Authenticator } from '../src/auth/index.js';
-import { AuthStore } from '../src/auth/store.js';
+import { AuthStore, isLoopbackName } from '../src/auth/store.js';
+import { createGate } from '../src/auth/gate.js';
+import { blockedSince, onBlocked, setBlocked } from '../src/block.js';
+import { PANEL_PORT, RESTART_CODE, panelUrl, runningServers, startPanel } from '../src/panel/server.js';
+import { runService } from '../src/service.js';
 import { describeSettings, runKeys, runSetup } from '../src/setup.js';
 import { resolveSecret } from '../src/plugins.js';
 import { detectAvailable, resolveShell } from '../src/shells.js';
@@ -62,9 +67,18 @@ Usage:
   terminalmcp --doctor               report platform, shells and config, then exit
   terminalmcp --list-tools           list the exposed tools, then exit
 
+On this machine:
+  terminalmcp panel                  open the panel: who is connected, what runs, settings
+                                     (--no-open: only print the address)
+  terminalmcp block                  stop everything and run nothing more, for anybody
+  terminalmcp unblock                release it
+  terminalmcp service install        start with the computer; server options may follow
+  terminalmcp service status | logs | start | stop | restart | uninstall
+
 Who may use it over HTTP:
   terminalmcp setup                  choose: login with GitHub or Ervisio, access keys,
                                      people and permissions, public address
+  terminalmcp setup --web            the same, in the browser
   terminalmcp key create             make an access key (--name, --person, --levels, --days)
   terminalmcp key list               settings, keys and logins
   terminalmcp key revoke <id>        end one of them, at once
@@ -91,6 +105,8 @@ HTTP transport:
   --port <n>             port to listen on (default 8787)
   --host <addr>          bind address (default 127.0.0.1; use 0.0.0.0 to expose)
   --path <path>          Streamable HTTP endpoint (default /mcp)
+  --panel-port <n>       port of the panel, always on 127.0.0.1 (default 8788)
+  --no-panel             do not serve the panel
   --no-auth              do not ask for the login or key that setup configured
   --allowed-origin <o>   let web pages from this origin call the server (repeatable).
                          Pages on this machine always may, others are refused.
@@ -430,9 +446,23 @@ async function main() {
   if (args.version || args.v) { process.stdout.write(`${SERVER_VERSION}\n`); return; }
 
   const store = new AuthStore();
-  if (args._[0] === 'setup' || args._[0] === 'key') {
+  const commands = {
+    setup: () => (args.web ? openPanel(store, args, 'settings') : runSetup({ store, args })),
+    key: () => runKeys({ store, args }),
+    panel: () => openPanel(store, args),
+    block: () => { setBlocked(true); process.stdout.write('Blocked: nothing runs until "terminalmcp unblock".\n'); return 0; },
+    unblock: () => { setBlocked(false); process.stdout.write('Released.\n'); return 0; },
+    service: () => runService({
+      store,
+      entry: ENTRY,
+      argv: process.argv.slice(process.argv.indexOf('service') + 1),
+      // What those options come to, with the config file taken into account.
+      understand: (argv) => ({ ...loadConfig({ overrides: overridesFrom(parseArgs(argv)) }).http, noAuth: argv.includes('--no-auth') }),
+    }),
+  };
+  if (Object.hasOwn(commands, args._[0] ?? '')) {
     try {
-      process.exitCode = args._[0] === 'setup' ? await runSetup({ store, args }) : runKeys({ store, args });
+      process.exitCode = await commands[args._[0]]();
     } catch (err) {
       process.stderr.write(`${err.message}\n`);
       process.exitCode = 1;
@@ -508,26 +538,126 @@ async function main() {
     `${cfg.readOnly ? ' [READ-ONLY]' : ''}`,
   );
 
+  if (blockedSince() !== null) log('BLOCKED by the owner: nothing runs until "terminalmcp unblock"');
+  onBlocked(() => {
+    log('blocked by the owner: stopping everything');
+    server.stopEverything();
+  });
+
   if (!cfg.http.enabled) { serveStdio(server); return; }
 
-  let auth = null;
+  // Everybody's values and everybody's calls are in the last two, so a folder
+  // they are in cannot be given to somebody who may only see their own.
+  server.privateDirs = [store.home, cfg.logFile, cfg.varsFile].filter(Boolean).map((p) => resolve(p));
   if (secured) {
-    // Everybody's values and everybody's calls are in the last two, so a folder
-    // they are in cannot be given to somebody who may only see their own.
-    server.privateDirs = [store.home, cfg.logFile, cfg.varsFile].filter(Boolean).map((p) => resolve(p));
     const candidates = [...settings.people, ...settings.orgs].flatMap((w) => w.folders).concat(cfg.cwd);
     for (const folder of new Set(candidates)) {
       if (!grantableFolders([folder], server.privateDirs).length) {
         log(`clients without "shell" will not see ${folder}: it contains the credentials, the audit log or the variables file`);
       }
     }
-    auth = new Authenticator({
-      store, log, mcpPath: cfg.http.path, ssePath: cfg.http.ssePath, audit: (entry) => server.local.audit(entry),
-      defaultFolder: cfg.cwd, privatePaths: server.privateDirs,
+  }
+
+  // Set once the tunnel is up; the panel and the gate both ask.
+  const open = { url: null };
+  let auth = null;
+  const gate = createGate({
+    store, log,
+    disabled: Boolean(args.no_auth),
+    tunnelOpen: () => open.url !== null,
+    make: () => {
+      auth = new Authenticator({
+        store, log, mcpPath: cfg.http.path, ssePath: cfg.http.ssePath,
+        audit: (entry) => {
+          server.local.audit(entry);
+          server.monitor.note({ user: entry.login ?? entry.account ?? '', client: entry.client ?? '', tool: null, summary: entry.event.replaceAll('_', ' '), ok: entry.event === 'login' });
+        },
+        defaultFolder: cfg.cwd, privatePaths: server.privateDirs,
+      });
+      auth.tunnelUrl = open.url;
+      return auth;
+    },
+  });
+  serveHttp(server, { ...cfg.http, gate });
+
+  if (!args.no_panel) {
+    const started = { tunnel: JSON.stringify(settings?.enabled ? settings.tunnel : null), url: settings?.publicUrl ?? null };
+    try {
+      await startPanel({
+        store, server, log,
+        port: args.panel_port === undefined ? PANEL_PORT : Number(args.panel_port),
+        restart: process.env.TERMINALMCP_SERVICE ? () => {
+          log('restarting, as asked in the panel');
+          server.stopEverything();
+          process.exit(RESTART_CODE);
+        } : null,
+        status: (now) => ({
+          version: SERVER_VERSION,
+          cwd: cfg.cwd,
+          startedAt: Date.now() - Math.round(process.uptime() * 1000),
+          address: `http://${cfg.http.host}:${cfg.http.port}${cfg.http.path}`,
+          publicAddress: open.url ? `${open.url}${cfg.http.path}` : (now?.enabled && now.publicUrl ? `${now.publicUrl}${cfg.http.path}` : null),
+          tunnelOpen: open.url !== null,
+          onNetwork: open.url !== null || !isLoopbackName(cfg.http.host),
+          noAuth: Boolean(args.no_auth),
+          service: Boolean(process.env.TERMINALMCP_SERVICE),
+          tools: server.tools.length,
+          readOnly: cfg.readOnly,
+          // The login and the people apply at once; a tunnel is opened at start.
+          restartFor: !args.no_auth && !args.no_tunnel && now?.enabled
+            && (JSON.stringify(now.tunnel) !== started.tunnel || (now.tunnel?.mode === 'named' && now.publicUrl !== started.url)) ? 'tunnel' : null,
+        }),
+      });
+      log(`  panel:           ${commandHint()} panel`);
+    } catch (err) {
+      log(`the panel could not be started: ${err.message}`);
+    }
+  }
+  if (tunnel) {
+    await openTunnel(cfg, secured ? settings : null, (url) => {
+      open.url = url;
+      if (auth) auth.tunnelUrl = url;
     });
   }
-  serveHttp(server, { ...cfg.http, auth });
-  if (tunnel) await openTunnel(cfg, secured ? settings : null, auth);
+}
+
+/** What to type to run this program again. */
+function commandHint() {
+  return process.argv[1]?.endsWith('.js') ? `node ${process.argv[1]}` : 'terminalmcp';
+}
+
+/**
+ * Open the panel of the server that is running. When none is, there is still
+ * something to set up, so a panel without a server is started for that.
+ */
+async function openPanel(store, args, view = '') {
+  let [info] = runningServers(store.home);
+  let alone = false;
+  if (!info) {
+    ({ info } = await startPanel({ store, port: args.panel_port === undefined ? PANEL_PORT : Number(args.panel_port) }));
+    alone = true;
+    // An interrupted program does not run its exit handlers.
+    process.on('SIGINT', () => process.exit(0));
+    process.on('SIGTERM', () => process.exit(0));
+  }
+  const url = panelUrl(store, info, view);
+  process.stdout.write(`${url}\n\nThis link works once, for two minutes, on this machine only.\n`);
+  if (process.env.SSH_CONNECTION) {
+    process.stdout.write(`From another one:  ssh -L ${info.panelPort}:127.0.0.1:${info.panelPort} <this machine>  and then open it there.\n`);
+  }
+  if (!args.no_open && !process.env.SSH_CONNECTION) openBrowser(url);
+  if (alone) process.stdout.write('\nNo server is running over HTTP, so this only has the settings. Ctrl+C closes it.\n');
+  return 0;
+}
+
+function openBrowser(url) {
+  const [cmd, args] = process.platform === 'win32'
+    ? ['rundll32', ['url.dll,FileProtocolHandler', url]]
+    : process.platform === 'darwin' ? ['open', [url]] : ['xdg-open', [url]];
+  const child = spawn(cmd, args, { stdio: 'ignore', detached: true });
+  // No browser to open: the address is on the screen.
+  child.on('error', () => {});
+  child.unref();
 }
 
 /**
@@ -536,7 +666,7 @@ async function main() {
  * The server is already serving by this point: a tunnel that cannot be opened
  * is a reason to say so, not a reason to take the server down with it.
  */
-async function openTunnel(cfg, settings, auth) {
+async function openTunnel(cfg, settings, onOpen) {
   const { host, port, path, ssePath } = cfg.http;
   const named = settings?.tunnel?.mode === 'named';
   log(named ? `opening the Cloudflare tunnel of ${settings.publicUrl}...` : 'opening a Cloudflare quick tunnel...');
@@ -570,7 +700,7 @@ async function openTunnel(cfg, settings, auth) {
   }
 
   // Its address is ours too, now that we know it.
-  if (auth) auth.tunnelUrl = tunnel.url;
+  onOpen(tunnel.url);
 
   const stop = () => tunnel.stop();
   process.on('exit', stop);
@@ -586,7 +716,10 @@ async function openTunnel(cfg, settings, auth) {
     });
   }
   // A tunnel to a server that has stopped serving is worse than no tunnel.
-  tunnel.proc.on('exit', () => log('cloudflared exited; the public URL is dead'));
+  tunnel.proc.on('exit', () => {
+    onOpen(null);
+    log('cloudflared exited; the public URL is dead');
+  });
 
   process.stderr.write(
     [
@@ -598,7 +731,7 @@ async function openTunnel(cfg, settings, auth) {
       '  ------------------------------------------------------------',
       '   claude mcp add --transport http terminal ' + `${tunnel.url}${path}`,
       '  ------------------------------------------------------------',
-      ...(auth
+      ...(settings
         ? [
           '   A login or an access key is required ("terminalmcp key list").',
           ...(named ? [] : [

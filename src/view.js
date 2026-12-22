@@ -18,7 +18,8 @@ export class ToolView {
    * `principal` is who is calling and with which permissions; null means the
    * local user, who has them all.
    */
-  constructor({ cfg, plugins, workspace, principal = null, privateDirs = [] }) {
+  constructor({ cfg, plugins, workspace, monitor, principal = null, privateDirs = [] }) {
+    this.monitor = monitor;
     this.principal = principal;
     this.levels = principal ? expandLevels(principal.levels) : LEVELS;
     const trusted = this.levels.includes('shell');
@@ -62,18 +63,27 @@ export class ToolView {
    * Run one tool: permission, handler, audit. `shown` returns the arguments
    * with every secret replaced, and is what gets written down.
    */
-  async run(name, args, shown, extra = {}) {
+  async run(name, args, shown, { via, who } = {}) {
     const startedAt = Date.now();
     // Put together before the call, while what is secret still is: a variable
     // can expire, or be deleted by the very call, before there is a result.
-    const logged = this.cfg.logFile ? redact(shown(), (n) => Boolean(this.vars.entry(n)?.secret)) : null;
+    const logged = redact(shown(), (n) => Boolean(this.vars.entry(n)?.secret));
     const record = (fields) => {
-      if (logged) this.audit({ tool: name, ...extra, ...fields, ms: Date.now() - startedAt, args: logged });
+      this.audit({ tool: name, ...(via ? { via } : {}), ...fields, ms: Date.now() - startedAt, args: logged });
     };
     try {
-      if (this.principal) assertAllowed(this.levels, name, args);
-      if (this.cfg.restricted) checkArguments(this.schemas.get(name), args);
-      const out = await this.handlers[name](args);
+      const out = await this.monitor.follow({ who: this.principal ?? who, tool: name, via, describe: () => logged }, async () => {
+        if (this.principal) assertAllowed(this.levels, name, args);
+        if (this.cfg.restricted) checkArguments(this.schemas.get(name), args);
+        try {
+          return await this.handlers[name](args);
+        } catch (err) {
+          // Before it is kept or shown anywhere: errors quote what went wrong.
+          const scrubbed = this.vars.scrub(err.message);
+          if (scrubbed !== err.message) err.logged = scrubbed;
+          throw err;
+        }
+      });
       record({ ok: true });
       return out;
     } catch (err) {
@@ -92,8 +102,11 @@ export class ToolView {
     return this.run(name, args, shown, { via });
   }
 
-  /** A tools/call, as MCP content. Returns null for a tool that is not there. */
-  async call(name, args) {
+  /**
+   * A tools/call, as MCP content. Returns null for a tool that is not there.
+   * `who` says who is calling when there is no principal to say it.
+   */
+  async call(name, args, who = null) {
     if (!Object.hasOwn(this.handlers, name)) return null;
     // ${vars.…} is expanded here rather than in 25 handlers; see
     // tools/interpolate.js for exactly which fields are eligible.
@@ -102,7 +115,7 @@ export class ToolView {
     const shown = () => applyInterpolation(name, args, maskedContext(ctx, this.vars)).args;
 
     try {
-      const out = await this.run(name, expanded, shown);
+      const out = await this.run(name, expanded, shown, { who });
       return { content: toContent(out, unresolvedNote(unresolved, this.vars)) };
     } catch (err) {
       const prefix = err instanceof PolicyError ? 'Policy' : 'Error';

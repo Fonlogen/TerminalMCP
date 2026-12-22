@@ -139,20 +139,30 @@ function appInstructions(name, publicUrl, info) {
   ].join('\n');
 }
 
-async function findAccount(name, settings, login, { fetch: fetchImpl, say }) {
+/** { id, login, note } for a login name. The id is null when the service will not tell. */
+export async function lookupAccount(name, settings, login, fetchImpl) {
   const info = providerInfo(name, settings);
   // "name:id", for whoever already knows the id.
-  const exact = /^(.+):(\d+)$/.exec(login);
-  if (exact) return { id: Number(exact[2]), login: exact[1] };
+  const exact = /^([^\s:]+):(\d+)$/.exec(login);
+  if (exact) return { id: Number(exact[2]), login: exact[1], note: null };
+  if (!/^[^\s:]+$/.test(login)) throw new Error(`"${login}" is not a user name on ${info.label}.`);
   let account;
   try {
     account = await Provider.lookup(name, settings, login, fetchImpl);
   } catch (err) {
-    say(`  ${info.label} does not say which account that is (${err.message}), so "${login}" will be tied to it at the first sign-in. To settle it now, write it as ${login}:<numeric id>.`);
-    return { id: null, login };
+    return {
+      id: null,
+      login,
+      note: `${info.label} does not say which account that is (${err.message}), so "${login}" will be tied to it at the first sign-in. To settle it now, write it as ${login}:<numeric id>.`,
+    };
   }
   if (!account) throw new Error(`${info.label} has no account called "${login}".`);
-  say(`  Found ${account.login} on ${info.label} (id ${account.id}).`);
+  return { ...account, note: `Found ${account.login} on ${info.label} (id ${account.id}).` };
+}
+
+async function findAccount(name, settings, login, { fetch: fetchImpl, say }) {
+  const { note, ...account } = await lookupAccount(name, settings, login, fetchImpl);
+  if (note) say(`  ${note}`);
   return account;
 }
 
@@ -260,7 +270,9 @@ async function interview(ask, store, tools) {
 
   say();
   const owner = s.people[0] ?? { name: systemUser(), levels: [...LEVELS], folders: [], accounts: {} };
+  const before_ = owner.name;
   owner.name = await askName('Your name here', owner.name, s.people.slice(1));
+  const renamed = before_ === owner.name ? {} : { [before_]: owner.name };
   s.people[0] = await askPerson(owner, true);
   s.people[0].folders = await ask.until(
     'Folders for a client that you do not let run commands (empty: where the server is started)',
@@ -316,7 +328,7 @@ async function interview(ask, store, tools) {
   const key = await ask.yes('Create an access key now, to paste into a client?', needsKey && !store.state().tokens.length)
     ? await ask.ask('Name for the key', { fallback: 'default' })
     : null;
-  return { settings: s, key };
+  return { settings: s, key, renamed };
 }
 
 const list = (v) => (v === undefined || v === true ? [] : (Array.isArray(v) ? v : [v]).flatMap((x) => String(x).split(',')).map((x) => x.trim()).filter(Boolean));
@@ -375,6 +387,116 @@ async function fromOptions(args, store, tools) {
   return { settings: s, key: args.key === true ? 'default' : text(args.key, 'key') ?? null, person: person.name };
 }
 
+/** An error that says which field of the form it is about. */
+function inField(field, fn) {
+  const fail = (err) => { throw Object.assign(new Error(err.message), { field }); };
+  try {
+    const out = fn();
+    return out instanceof Promise ? out.catch(fail) : out;
+  } catch (err) {
+    return fail(err);
+  }
+}
+
+/**
+ * The same answers once more, from the panel: the whole form at once. Fields
+ * are named by where they are, "people.1.folders", so the page can point.
+ */
+export async function applyForm({ store, form, fetch: fetchImpl, tunnelOpen = false }) {
+  const before = store.settings() ?? defaultSettings();
+  const s = structuredClone(before);
+  const notes = [];
+  const str = (v) => (typeof v === 'string' ? v.trim() : '');
+  const rows = (v) => (Array.isArray(v) ? v : []);
+
+  s.enabled = form.enabled === true;
+  if (!s.enabled) {
+    if (tunnelOpen) throw Object.assign(new Error('A tunnel is open: without a login, everybody would have a shell on this machine. Restart without the tunnel first.'), { field: 'enabled' });
+    // Only the switch: turning it off is not the moment to lose the rest.
+    store.updateSettings((x) => { x.enabled = false; });
+    return { notes };
+  }
+
+  const { address } = form;
+  if (!['local', 'own', 'named', 'quick'].includes(address)) throw Object.assign(new Error('Choose how this machine is reached.'), { field: 'address' });
+  s.publicUrl = address === 'own' || address === 'named'
+    ? inField('publicUrl', () => {
+      const url = parsePublicUrl(str(form.publicUrl));
+      if (!url) throw new Error('The address is needed, for example https://pc1.example.com');
+      return url;
+    })
+    : null;
+  s.tunnel = address === 'quick' ? { mode: 'quick' } : null;
+  if (address === 'named') {
+    const token = str(form.tunnelToken) || (before.tunnel?.mode === 'named' ? before.tunnel.token : '');
+    if (!token) throw Object.assign(new Error('The tunnel token is needed: the long value in the install command Cloudflare shows.'), { field: 'tunnelToken' });
+    s.tunnel = { mode: 'named', token };
+  }
+  s.sessionDays = inField('sessionDays', () => parseDays(form.sessionDays));
+
+  s.providers = {};
+  for (const name of PROVIDER_NAMES) {
+    const p = form.providers?.[name];
+    if (!p?.on) continue;
+    const clientId = str(p.clientId);
+    const clientSecret = str(p.clientSecret) || before.providers[name]?.clientSecret;
+    if (!/^[\x21-\x7e]+$/.test(clientId)) throw Object.assign(new Error('The client ID is needed.'), { field: `providers.${name}.clientId` });
+    if (!clientSecret) throw Object.assign(new Error('The client secret is needed.'), { field: `providers.${name}.clientSecret` });
+    s.providers[name] = { ...before.providers[name], clientId, clientSecret };
+  }
+
+  const levelsOf = (row, field) => inField(`${field}.levels`, () => {
+    const levels = parseLevels(rows(row.levels));
+    if (!levels.length) throw new Error('Choose at least one permission.');
+    return levels;
+  });
+  const foldersOf = (row, levels, field) => inField(`${field}.folders`, () => {
+    const folders = rows(row.folders).map(str).filter(Boolean).map((f) => checkFolder(f, store.home));
+    if (!folders.length && !expandLevels(levels).includes('shell')) throw new Error('Without "shell" there has to be at least one folder.');
+    return folders;
+  });
+
+  const renamed = {};
+  const seen = new Set();
+  s.people = [];
+  for (const [i, row] of rows(form.people).entries()) {
+    const field = `people.${i}`;
+    const name = str(row?.name);
+    if (!name || cleanName(name) !== name) throw Object.assign(new Error('A name of letters, digits, . _ and - only.'), { field: `${field}.name` });
+    if (name.toLowerCase() === 'local') throw Object.assign(new Error('"local" is reserved, pick another name.'), { field: `${field}.name` });
+    if (seen.has(name.toLowerCase())) throw Object.assign(new Error('That name is listed twice.'), { field: `${field}.name` });
+    seen.add(name.toLowerCase());
+    const old = before.people.find((p) => p.name === row.was);
+    if (old && old.name !== name) renamed[old.name] = name;
+    const levels = levelsOf(row, field);
+    const accounts = {};
+    for (const provider of PROVIDER_NAMES) {
+      const login = str(row.accounts?.[provider]);
+      const known = old?.accounts?.[provider];
+      if (!login) continue;
+      if (known && login.toLowerCase() === String(known.login).toLowerCase()) { accounts[provider] = known; continue; }
+      const { note, ...account } = await inField(`${field}.${provider}`, () => lookupAccount(provider, s.providers[provider], login, fetchImpl));
+      accounts[provider] = account;
+      if (note) notes.push(note);
+    }
+    s.people.push({ name, levels, folders: foldersOf(row, levels, field), accounts });
+  }
+  if (!s.people.length) throw Object.assign(new Error('Somebody has to be able to come in: add yourself.'), { field: 'people' });
+
+  s.orgs = [];
+  for (const [i, row] of rows(form.orgs).entries()) {
+    const field = `orgs.${i}`;
+    const org = str(row?.org);
+    if (!Object.hasOwn(s.providers, row?.provider)) throw Object.assign(new Error('Turn that sign-in on first.'), { field: `${field}.provider` });
+    if (!/^[a-z0-9][a-z0-9._-]*$/i.test(org)) throw Object.assign(new Error('Just its name, as in the address of its page.'), { field: `${field}.org` });
+    const levels = levelsOf(row, field);
+    s.orgs.push({ provider: row.provider, org, levels, folders: foldersOf(row, levels, field) });
+  }
+
+  store.saveSettings(validateSettings(s), renamed);
+  return { notes };
+}
+
 export function describeSettings(s) {
   const out = [`authentication  ${s.enabled ? 'required over HTTP' : 'OFF'}`];
   if (!s.enabled) return out;
@@ -425,8 +547,7 @@ export async function runSetup({ store, args = {}, input = process.stdin, output
   if (settings.enabled && settings.sessionDays === undefined) settings.sessionDays = DEFAULT_SESSION_DAYS;
   validateSettings(settings);
   // Replace, not merge: what was removed in the interview has to go.
-  store.updateSettings(() => settings);
-  const saved = store.settings();
+  const saved = store.saveSettings(settings, answers.renamed);
 
   say();
   say(`Saved in ${store.settingsFile}`);

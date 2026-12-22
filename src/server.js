@@ -8,6 +8,7 @@ import { stopAllWatchers } from './tools/watch.js';
 import { killBrowserSync } from './tools/browser.js';
 import { VarStore } from './vars.js';
 import { JobManager } from './jobs.js';
+import { Monitor, killAllRuns } from './monitor.js';
 import { ToolView } from './view.js';
 
 export const SERVER_NAME = 'terminalmcp';
@@ -27,6 +28,7 @@ export const STATELESS_PROTOCOLS = ['2026-07-28'];
 export const META = {
   version: 'io.modelcontextprotocol/protocolVersion',
   capabilities: 'io.modelcontextprotocol/clientCapabilities',
+  client: 'io.modelcontextprotocol/clientInfo',
   server: 'io.modelcontextprotocol/serverInfo',
 };
 
@@ -78,6 +80,7 @@ export class Server {
     this.plugins = plugins;
     // Folders no restricted account may be given, however they are configured.
     this.privateDirs = [];
+    this.monitor = new Monitor();
     // Variables and jobs, by account.
     this.workspaces = new Map();
     // Toolsets, by account and permissions.
@@ -88,7 +91,7 @@ export class Server {
     this.vars = local.vars;
     // The active toolset depends on cfg.tools, so it is built per server
     // rather than being a module-level constant.
-    this.local = new ToolView({ cfg, plugins, workspace: local });
+    this.local = new ToolView({ cfg, plugins, workspace: local, monitor: this.monitor });
     this.tools = this.local.tools;
     this.handlers = this.local.handlers;
     this.toolGroups = this.local.toolGroups;
@@ -140,7 +143,7 @@ export class Server {
     let view = this.views.get(key);
     if (view) {
       // Same permissions, maybe another client: only the audit line differs.
-      if (view.principal.client !== principal.client || view.principal.via !== principal.via) {
+      if (view.principal.id !== principal.id) {
         view = Object.assign(Object.create(view), { principal });
       }
       return view;
@@ -150,6 +153,7 @@ export class Server {
       plugins: this.plugins,
       workspace: this.workspace(principal.user),
       principal,
+      monitor: this.monitor,
       privateDirs: this.privateDirs,
     });
     if (this.views.size >= MAX_VIEWS) this.views.delete(this.views.keys().next().value);
@@ -164,6 +168,8 @@ export class Server {
       ws.vars.flush();
       jobs += ws.jobs.killAll('SIGTERM');
     }
+    // And what somebody is still waiting for, not just the background jobs.
+    killAllRuns();
     // A browser we launched must not outlive the server that launched it.
     return { jobs, watchers: stopAllWatchers(), browsers: killBrowserSync() };
   }
@@ -232,7 +238,7 @@ export class Server {
           return result(id, { prompts: [] });
 
         case 'tools/call':
-          return await this.callTool(id, params, principal);
+          return await this.callTool(id, params, principal, session.clientInfo);
 
         case 'notifications/cancelled':
         case 'notifications/roots/list_changed':
@@ -291,7 +297,7 @@ export class Server {
           // when the owner changes that.
           return complete({ tools: this.viewFor(principal).tools, ttlMs: 60000, cacheScope: 'private' });
         case 'tools/call': {
-          const reply = await this.callTool(id, params, principal);
+          const reply = await this.callTool(id, params, principal, meta[META.client]);
           return reply.error ? reply : complete(reply.result);
         }
         default:
@@ -303,9 +309,12 @@ export class Server {
     }
   }
 
-  async callTool(id, params, principal = null) {
+  async callTool(id, params, principal = null, clientInfo = null) {
     const view = this.viewFor(principal);
-    const out = await view.call(params?.name, params?.arguments ?? {});
+    // Nobody has proved anything here: it is what the client calls itself.
+    const name = String(clientInfo?.name ?? 'unknown client').slice(0, 80);
+    const who = principal ?? { id: `open:${name}`, user: LOCAL_USER, client: name, via: 'open' };
+    const out = await view.call(params?.name, params?.arguments ?? {}, who);
     if (!out) {
       return errorResponse(
         id,

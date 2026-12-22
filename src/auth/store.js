@@ -158,6 +158,28 @@ function fingerprint(file) {
 
 const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
+/**
+ * The settings' view of an account: by its id, then by the organizations it
+ * belongs to. Null when it is not on the list.
+ */
+export function whoIs(settings, identity) {
+  const person = settings.people.find((p) => {
+    const account = p.accounts?.[identity.provider];
+    return account && account.id !== null && account.id !== undefined && String(account.id) === String(identity.id);
+  });
+  if (person) return { user: person.name, levels: person.levels, folders: person.folders, person };
+
+  const rules = settings.orgs.filter((o) => o.provider === identity.provider && identity.orgs.includes(o.org.toLowerCase()));
+  if (!rules.length) return null;
+  return {
+    // Keyed by id: a login name can change hands.
+    user: `${identity.provider}:${identity.id}`,
+    levels: LEVELS.filter((l) => rules.some((r) => r.levels.includes(l))),
+    folders: [...new Set(rules.flatMap((r) => r.folders))],
+    person: null,
+  };
+}
+
 export class AuthStore {
   constructor(home = authHome()) {
     this.home = home;
@@ -202,6 +224,23 @@ export class AuthStore {
       this._write(this.settingsFile, validateSettings(out));
       return this.settings();
     });
+  }
+
+  /**
+   * Replace the settings, and drop the keys and logins of whoever is no longer
+   * in them. Otherwise they would come back to life the day somebody of the
+   * same name is added. `renamed` maps old names to new ones.
+   */
+  saveSettings(settings, renamed = {}) {
+    this.updateSettings(() => settings);
+    const saved = this.settings();
+    const names = new Set(saved.people.map((p) => p.name));
+    this.updateState((s) => {
+      for (const t of s.tokens) if (Object.hasOwn(renamed, t.person)) t.person = renamed[t.person];
+      s.tokens = s.tokens.filter((t) => names.has(t.person));
+      s.grants = s.grants.filter((g) => whoIs(saved, g.identity));
+    });
+    return saved;
   }
 
   /** Read, change and write the state as one step, whoever else is running. */

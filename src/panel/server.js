@@ -1,0 +1,380 @@
+// The panel: a page for the owner, on this machine only.
+//
+// It can hand out access to a shell, so it is not part of the MCP server's own
+// port. That one may be on the network, or at the end of a tunnel whose
+// connections arrive from 127.0.0.1 like everybody else's. This is a listener
+// of its own, on the loopback address, always.
+//
+// Being on this machine is not enough either: other accounts are, and so is
+// every web page open in a browser. The way in is a ticket, good for one use
+// and two minutes, that `terminalmcp panel` signs with a key from a file only
+// the owner can read. The page trades it for a session it keeps in
+// sessionStorage and sends as a header. No cookies: those ignore the port, so
+// any other server on 127.0.0.1 would be sent them.
+
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { hostname } from 'node:os';
+import { join } from 'node:path';
+import process from 'node:process';
+import { LEVELS, LEVEL_LABELS } from '../access.js';
+import { providerInfo } from '../auth/providers.js';
+import { PROVIDER_NAMES } from '../auth/store.js';
+import { blockedSince, setBlocked } from '../block.js';
+import { applyForm, callbackUrls, lookupAccount } from '../setup.js';
+
+export const PANEL_PORT = 8788;
+/** How the server leaves when it wants to be started again. See service.js. */
+export const RESTART_CODE = 75;
+
+const TICKET_MS = 2 * 60 * 1000;
+const SESSION_MS = 12 * 60 * 60 * 1000;
+const MAX_BODY = 256 * 1024;
+const KEEPALIVE_MS = 15000;
+
+const FILES = {
+  '/': ['index.html', 'text/html; charset=utf-8'],
+  '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
+  '/style.css': ['style.css', 'text/css; charset=utf-8'],
+};
+
+// ------------------------------------------------------- tickets and sessions
+//
+// Both are a time of expiry and a signature, so there is nothing to keep: a
+// page that is open when the server restarts simply goes on.
+
+/** Signs for the panel only, with a key derived from the one in the state file. */
+export function panelKey(store) {
+  // The first call may be the one that creates the file.
+  store.updateState(() => {});
+  return createHmac('sha256', store.state().key).update('panel').digest();
+}
+
+export function mint(key, purpose, ttl, now = Date.now()) {
+  const body = `${now + ttl}.${randomBytes(12).toString('base64url')}`;
+  return `${body}.${createHmac('sha256', key).update(`${purpose}:${body}`).digest('base64url')}`;
+}
+
+/** When it runs out, or null if it is not one of ours, or not for this purpose. */
+export function check(key, purpose, token, now = Date.now()) {
+  const m = /^((\d{13})\.[A-Za-z0-9_-]{16})\.([A-Za-z0-9_-]{43})$/.exec(String(token));
+  if (!m) return null;
+  const mac = createHmac('sha256', key).update(`${purpose}:${m[1]}`).digest();
+  if (!timingSafeEqual(mac, Buffer.from(m[3], 'base64url'))) return null;
+  const until = Number(m[2]);
+  return until > now ? until : null;
+}
+
+// ---------------------------------------------------------- running servers
+
+const runDir = (home) => join(home, 'run');
+
+const isAlive = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err.code === 'EPERM';
+  }
+};
+
+/** Servers with a panel, newest first. Files left behind by dead ones are removed. */
+export function runningServers(home) {
+  let names;
+  try {
+    names = readdirSync(runDir(home));
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const name of names) {
+    if (!/^\d+\.json$/.test(name)) continue;
+    const file = join(runDir(home), name);
+    try {
+      const info = JSON.parse(readFileSync(file, 'utf8'));
+      if (isAlive(info.pid)) out.push(info);
+      else unlinkSync(file);
+    } catch {
+      /* being written, or already gone */
+    }
+  }
+  return out.sort((a, b) => b.startedAt - a.startedAt);
+}
+
+export const panelUrl = (store, info, view = '') =>
+  `http://127.0.0.1:${info.panelPort}/#ticket=${mint(panelKey(store), 'ticket', TICKET_MS)}${view ? `&view=${view}` : ''}`;
+
+// ------------------------------------------------------------------- server
+
+class Problem extends Error {
+  constructor(status, message, field = null) {
+    super(message);
+    this.status = status;
+    this.field = field;
+  }
+}
+
+function readJson(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    const timer = setTimeout(() => req.destroy(), 10000);
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > MAX_BODY) { reject(new Problem(413, 'Too large.')); req.pause(); return; }
+      chunks.push(c);
+    });
+    req.on('error', reject);
+    req.on('close', () => clearTimeout(timer));
+    req.on('end', () => {
+      try {
+        const value = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+        if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('not an object');
+        resolve(value);
+      } catch {
+        reject(new Problem(400, 'The body must be a JSON object.'));
+      }
+    });
+  });
+}
+
+/** Settings as the page may see them: whether there is a secret, not which. */
+function settingsForPage(store) {
+  const s = store.settings();
+  const address = s?.tunnel?.mode ?? (s?.publicUrl ? 'own' : 'local');
+  return {
+    exists: s !== null,
+    enabled: s?.enabled ?? true,
+    address,
+    publicUrl: s?.publicUrl ?? '',
+    hasTunnelToken: s?.tunnel?.mode === 'named',
+    sessionDays: s?.sessionDays ?? 30,
+    providers: PROVIDER_NAMES.map((name) => {
+      const info = providerInfo(name, s?.providers[name]);
+      return {
+        name,
+        label: info.label,
+        registerUrl: info.registerUrl,
+        callbackPath: `/oauth/callback/${name}`,
+        callbacks: callbackUrls(name, s?.publicUrl ?? null),
+        on: Boolean(s?.providers[name]),
+        clientId: s?.providers[name]?.clientId ?? '',
+        hasSecret: Boolean(s?.providers[name]),
+      };
+    }),
+    people: s?.people ?? [],
+    orgs: s?.orgs ?? [],
+    levels: LEVELS.map((name) => ({ name, label: LEVEL_LABELS[name] })),
+    file: store.settingsFile,
+  };
+}
+
+/**
+ * Start the panel. `server` is the running MCP server, or null when there is
+ * none and this is only here for the settings. `status()` returns the facts
+ * about it that this module cannot know.
+ */
+export async function startPanel({
+  store, server = null, status = () => ({}), port = PANEL_PORT, log = () => {}, restart = null, fetch: fetchImpl,
+}) {
+  const key = panelKey(store);
+  const usedTickets = new Map();
+  const streams = new Set();
+  const monitor = server?.monitor ?? null;
+  let ownHosts = new Set();
+
+  const assets = {};
+  for (const [path, [name, type]] of Object.entries(FILES)) assets[path] = { type, body: readFileSync(new URL(name, import.meta.url)) };
+
+  const jobs = () => (server
+    ? [...server.workspaces].flatMap(([user, ws]) => ws.jobs.list().filter((j) => j.run.running).map((j) => ({
+      id: j.id,
+      user,
+      client: j.run.call?.who.client ?? null,
+      name: j.name,
+      command: ws.vars.scrub(j.run.command).slice(0, 300),
+      startedAt: j.createdAt,
+      pid: j.run.pid ?? null,
+    })))
+    : []);
+
+  const state = () => {
+    let settings = null;
+    let problem = null;
+    try { settings = store.settings(); } catch (err) { problem = err.message; }
+    const { tokens, grants } = store.state();
+    const people = new Set((settings?.people ?? []).map((p) => p.name));
+    return {
+      machine: hostname(),
+      server: server ? { running: true, ...status(settings) } : { running: false },
+      canRestart: Boolean(restart),
+      problem,
+      blockedSince: blockedSince(),
+      configured: settings !== null,
+      required: settings?.enabled ?? false,
+      people: [...people],
+      calls: monitor?.running() ?? [],
+      jobs: jobs(),
+      clients: monitor ? [...monitor.clients.values()].sort((a, b) => b.lastSeen - a.lastSeen) : [],
+      keys: tokens.map(({ hash: _, ...t }) => t),
+      logins: grants.map((g) => ({
+        id: g.id, client: g.clientName, login: g.identity.login, provider: g.identity.provider, levels: g.levels,
+        createdAt: g.createdAt, expiresAt: g.expiresAt, lastUsedAt: g.lastUsedAt,
+      })),
+    };
+  };
+
+  const note = (text) => monitor?.note({ user: 'owner', client: 'panel', tool: null, summary: text, ok: true });
+
+  /** POST /api/<name>. What it returns is the answer. */
+  const actions = {
+    block({ on }) {
+      if (typeof on !== 'boolean') throw new Problem(400, '"on" must be true or false.');
+      setBlocked(on);
+      if (on) server?.stopEverything();
+      note(on ? 'blocked everything' : 'released the block');
+      log(on ? 'blocked from the panel' : 'released from the panel');
+      return state();
+    },
+    stop({ call, job }) {
+      if (Number.isInteger(call)) {
+        if (!monitor?.stop(call)) throw new Problem(404, 'That is already over.');
+        return state();
+      }
+      for (const ws of server?.workspaces.values() ?? []) {
+        const found = ws.jobs.list().find((j) => j.id === job && j.run.running);
+        if (found) {
+          found.run.kill('SIGTERM');
+          setTimeout(() => { if (found.run.running) found.run.kill('SIGKILL'); }, 2000).unref();
+          return state();
+        }
+      }
+      throw new Problem(404, 'That is already over.');
+    },
+    key({ name, person, levels, days = 0 }) {
+      if (!Array.isArray(levels) || !levels.length || !levels.every((l) => LEVELS.includes(l))) throw new Problem(400, 'Choose what the key may do.', 'levels');
+      if (!Number.isFinite(days) || days < 0 || days > 3650) throw new Problem(400, 'A number of days from 0 (no expiry) to 3650.', 'days');
+      const { secret, record } = store.createToken({ name: String(name ?? '').trim() || 'key', person, levels, days });
+      note(`made the access key "${record.name}" for ${record.person}`);
+      return { secret, id: record.id, state: state() };
+    },
+    revoke({ id }) {
+      const gone = store.revoke(String(id));
+      if (!gone) throw new Problem(404, 'It is already gone.');
+      note(`revoked ${gone.name ?? `${gone.clientName} of ${gone.identity.login}`}`);
+      return state();
+    },
+    async account({ provider, login }) {
+      if (!PROVIDER_NAMES.includes(provider)) throw new Problem(400, 'Unknown service.');
+      return lookupAccount(provider, store.settings()?.providers[provider], String(login ?? '').trim(), fetchImpl);
+    },
+    async settings(form) {
+      const { notes } = await applyForm({ store, form, fetch: fetchImpl, tunnelOpen: Boolean(status(null).tunnelOpen) });
+      note('changed the settings');
+      return { notes, settings: settingsForPage(store), state: state() };
+    },
+    restart() {
+      if (!restart) throw new Problem(409, 'This server was not started as a service, so nothing would start it again.');
+      setTimeout(restart, 200);
+      return {};
+    },
+  };
+
+  const send = (res, status_, body) => {
+    const text = JSON.stringify(body);
+    res.writeHead(status_, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(text), 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+    res.end(text);
+  };
+
+  const enter = (ticket) => {
+    const now = Date.now();
+    for (const [t, until] of usedTickets) if (until <= now) usedTickets.delete(t);
+    const until = check(key, 'ticket', ticket, now);
+    if (!until || usedTickets.has(ticket)) throw new Problem(401, 'This link has expired or was already used.');
+    usedTickets.set(ticket, until);
+    return { session: mint(key, 'session', SESSION_MS, now) };
+  };
+
+  const isIn = (req) => {
+    const m = /^Bearer (\S+)$/.exec(req.headers.authorization ?? '');
+    return Boolean(m) && check(key, 'session', m[1]) !== null;
+  };
+
+  /** One JSON document per line, for as long as the page is open. */
+  const stream = (req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/x-ndjson', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+    const write = (message) => res.write(`${JSON.stringify(message)}\n`);
+    write({ type: 'past', events: monitor?.events ?? [] });
+    const stop = monitor?.subscribe(write);
+    const timer = setInterval(() => res.write('\n'), KEEPALIVE_MS);
+    streams.add(res);
+    req.on('close', () => { clearInterval(timer); stop?.(); streams.delete(res); });
+  };
+
+  const http = createServer(async (req, res) => {
+    try {
+      // A domain pointed at this address would make its pages "same origin".
+      if (!ownHosts.has(String(req.headers.host).toLowerCase())) throw new Problem(403, 'Open the panel at http://127.0.0.1.');
+      const { origin } = req.headers;
+      if (origin !== undefined && !ownHosts.has(origin.replace(/^http:\/\//, ''))) throw new Problem(403, 'Not from this page.');
+      const path = new URL(req.url, 'http://x').pathname;
+
+      if (req.method === 'GET' && Object.hasOwn(assets, path)) {
+        const { type, body } = assets[path];
+        res.writeHead(200, {
+          'Content-Type': type,
+          'Content-Length': body.length,
+          'Cache-Control': 'no-store',
+          'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+          'X-Frame-Options': 'DENY',
+          'X-Content-Type-Options': 'nosniff',
+          'Referrer-Policy': 'no-referrer',
+        });
+        res.end(body);
+        return;
+      }
+      if (req.method === 'POST' && path === '/api/enter') { send(res, 200, enter((await readJson(req)).ticket)); return; }
+      if (!path.startsWith('/api/')) throw new Problem(404, 'Not found.');
+      if (!isIn(req)) throw new Problem(401, 'Open the panel again with "terminalmcp panel".');
+
+      if (req.method === 'GET' && path === '/api/state') { send(res, 200, state()); return; }
+      if (req.method === 'GET' && path === '/api/settings') { send(res, 200, settingsForPage(store)); return; }
+      if (req.method === 'GET' && path === '/api/events') { stream(req, res); return; }
+      const action = path.slice(5);
+      if (req.method !== 'POST' || !Object.hasOwn(actions, action)) throw new Problem(404, 'Not found.');
+      send(res, 200, await actions[action](await readJson(req)));
+    } catch (err) {
+      if (res.headersSent) { res.destroy(); return; }
+      // What setup says about a wrong answer is meant to be read.
+      send(res, err.status ?? 400, { error: err.message, field: err.field ?? null });
+    }
+  });
+  http.requestTimeout = 30000;
+  http.keepAliveTimeout = 5000;
+
+  const listen = (p) => new Promise((resolve, reject) => {
+    http.once('error', reject);
+    http.listen(p, '127.0.0.1', () => { http.off('error', reject); resolve(http.address().port); });
+  });
+  // The usual port may be another server's panel; the command that opens this
+  // one reads where it is from the file below.
+  const actual = await listen(port).catch((err) => {
+    if (err.code !== 'EADDRINUSE' || port === 0) throw err;
+    return listen(0);
+  });
+  ownHosts = new Set([`127.0.0.1:${actual}`, `localhost:${actual}`]);
+  http.on('error', (err) => log(`panel: ${err.message}`));
+
+  const info = { pid: process.pid, panelPort: actual, startedAt: Date.now(), cwd: process.cwd(), server: Boolean(server) };
+  mkdirSync(runDir(store.home), { recursive: true, mode: 0o700 });
+  const file = join(runDir(store.home), `${process.pid}.json`);
+  writeFileSync(file, JSON.stringify(info), { mode: 0o600 });
+  const close = () => {
+    try { unlinkSync(file); } catch { /* already gone */ }
+    for (const s of streams) s.destroy();
+    http.close();
+  };
+  process.on('exit', () => { try { unlinkSync(file); } catch { /* already gone */ } });
+  return { info, close };
+}

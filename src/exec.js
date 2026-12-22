@@ -4,6 +4,7 @@ import { spawn } from 'node:child_process';
 import process from 'node:process';
 import { existsSync, statSync } from 'node:fs';
 import { resolve as resolvePath, isAbsolute } from 'node:path';
+import { assertMayStart, trackRun } from './monitor.js';
 import { buildInvocation, resolveShell } from './shells.js';
 
 const IS_WIN = process.platform === 'win32';
@@ -141,6 +142,7 @@ function resolveCwd(cfg, cwd) {
  * finished result.
  */
 export function startCommand(cfg, opts) {
+  assertMayStart();
   const {
     command,
     cwd,
@@ -232,7 +234,7 @@ export function startCommand(cfg, opts) {
     return run;
   })();
 
-  return run;
+  return trackRun(run);
 }
 
 /** Convenience: run to completion. */
@@ -277,6 +279,7 @@ export function describeRunFailure(run, what = 'the command') {
 }
 
 export function startArgv(cfg, opts) {
+  assertMayStart();
   const {
     file,
     args = [],
@@ -361,7 +364,7 @@ export function startArgv(cfg, opts) {
     return run;
   })();
 
-  return run;
+  return trackRun(run);
 }
 
 export async function runArgv(cfg, opts) {

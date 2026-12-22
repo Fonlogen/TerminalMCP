@@ -1,0 +1,409 @@
+// `terminalmcp service`: start with the computer, and stay up.
+//
+// Two parts. The system starts one process at login — a systemd user unit, a
+// LaunchAgent, or a Run entry in the Windows registry. That process is the
+// supervisor below, the same on every platform: it starts the server, writes
+// its log, and starts it again when it ends. So restarting, stopping and
+// reading the log work the same way everywhere.
+//
+// Always as the user, never as root or a system service. On Windows and macOS
+// a system service has no desktop, and `screen` and `input` need one; and what
+// runs commands for an AI should not have more rights than its owner.
+
+import { spawn, spawnSync } from 'node:child_process';
+import {
+  closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync, writeSync,
+} from 'node:fs';
+import { homedir, userInfo } from 'node:os';
+import { dirname, join } from 'node:path';
+import process from 'node:process';
+import { isLoopbackName } from './auth/store.js';
+import { RESTART_CODE } from './panel/server.js';
+
+const LABEL = 'app.terminalmcp';
+const UNIT = 'terminalmcp.service';
+const RUN_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run';
+const MAX_LOG = 5 * 1024 * 1024;
+
+const files = (home) => ({
+  config: join(home, 'service.json'),
+  state: join(home, 'service-state.json'),
+  log: join(home, 'server.log'),
+  script: join(home, 'service.ps1'),
+});
+
+const readJson = (file) => {
+  try {
+    return JSON.parse(readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
+};
+
+const alive = (pid) => {
+  if (!pid) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err.code === 'EPERM';
+  }
+};
+
+// ---------------------------------------------------- what starts it at login
+
+const xml = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' })[c]);
+const systemdQuote = (s) => `"${String(s).replace(/[\\"]/g, '\\$&').replace(/%/g, '%%').replace(/\$/g, '$$$$')}"`;
+const psQuote = (s) => `'${String(s).replace(/'/g, "''")}'`;
+
+/**
+ * The file each system wants, where it goes, and the commands that make it
+ * notice. `best` marks a command whose failure does not matter.
+ */
+export function platformPlan({ platform = process.platform, node = process.execPath, entry, home, userHome = homedir(), uid = 0 }) {
+  if (platform === 'win32') {
+    const { script } = files(home);
+    // The value of a Run entry may be 260 characters, so it only names a script.
+    const start = `powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "${script}"`;
+    return {
+      path: script,
+      content: [
+        '# Started at login by TerminalMCP. Remove with: terminalmcp service uninstall',
+        `$env:TERMINALMCP_HOME = ${psQuote(home)}`,
+        `Start-Process -WindowStyle Hidden -FilePath ${psQuote(node)} -ArgumentList ${psQuote(`"${entry}" service run`)}`,
+        '',
+      ].join('\r\n'),
+      install: [{ cmd: 'reg', args: ['add', RUN_KEY, '/v', 'TerminalMCP', '/t', 'REG_SZ', '/d', start, '/f'] }],
+      start: [{ cmd: 'powershell.exe', args: ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script] }],
+      // Nothing keeps the supervisor alive here, so stopping it is enough.
+      stop: [],
+      uninstall: [{ cmd: 'reg', args: ['delete', RUN_KEY, '/v', 'TerminalMCP', '/f'], best: true }],
+    };
+  }
+  if (platform === 'darwin') {
+    const path = join(userHome, 'Library', 'LaunchAgents', `${LABEL}.plist`);
+    const domain = `gui/${uid}`;
+    return {
+      path,
+      content: [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+        '<plist version="1.0"><dict>',
+        `  <key>Label</key><string>${LABEL}</string>`,
+        '  <key>ProgramArguments</key><array>',
+        ...[node, entry, 'service', 'run'].map((a) => `    <string>${xml(a)}</string>`),
+        '  </array>',
+        '  <key>EnvironmentVariables</key><dict>',
+        `    <key>TERMINALMCP_HOME</key><string>${xml(home)}</string>`,
+        '  </dict>',
+        '  <key>RunAtLoad</key><true/>',
+        // Again if it breaks, not if it was told to stop.
+        '  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>',
+        // Without it, launchd treats it as background work and slows it down.
+        '  <key>ProcessType</key><string>Interactive</string>',
+        '</dict></plist>',
+        '',
+      ].join('\n'),
+      install: [],
+      start: [
+        { cmd: 'launchctl', args: ['bootout', `${domain}/${LABEL}`], best: true },
+        { cmd: 'launchctl', args: ['bootstrap', domain, path] },
+      ],
+      stop: [{ cmd: 'launchctl', args: ['bootout', `${domain}/${LABEL}`], best: true }],
+      uninstall: [],
+    };
+  }
+  return {
+    path: join(userHome, '.config', 'systemd', 'user', UNIT),
+    content: [
+      '[Unit]',
+      'Description=TerminalMCP',
+      '',
+      '[Service]',
+      `ExecStart=${[node, entry].map(systemdQuote).join(' ')} service run`,
+      `Environment=${systemdQuote(`TERMINALMCP_HOME=${home}`).replace(/\$\$/g, '$')}`,
+      'Restart=on-failure',
+      'RestartSec=5',
+      '',
+      '[Install]',
+      'WantedBy=default.target',
+      '',
+    ].join('\n'),
+    install: [
+      { cmd: 'systemctl', args: ['--user', 'daemon-reload'] },
+      { cmd: 'systemctl', args: ['--user', 'enable', UNIT] },
+    ],
+    start: [{ cmd: 'systemctl', args: ['--user', 'restart', UNIT] }],
+    stop: [{ cmd: 'systemctl', args: ['--user', 'stop', UNIT], best: true }],
+    uninstall: [
+      { cmd: 'systemctl', args: ['--user', 'disable', UNIT], best: true },
+      { cmd: 'systemctl', args: ['--user', 'daemon-reload'], best: true, after: true },
+    ],
+  };
+}
+
+function execute(steps) {
+  for (const { cmd, args, best } of steps) {
+    const r = spawnSync(cmd, args, { encoding: 'utf8', windowsHide: true, timeout: 60000 });
+    if ((r.error || r.status !== 0) && !best) {
+      const why = r.error?.code === 'ENOENT' ? `${cmd} is not installed` : (r.stderr || r.stdout || r.error?.message || `exit code ${r.status}`).trim();
+      throw new Error(`${cmd} ${args.join(' ')}\n  ${why}`);
+    }
+  }
+}
+
+// ------------------------------------------------------------- the supervisor
+
+/** Append to the log, starting a new one when it gets long. The last one is kept. */
+class Log {
+  constructor(file) {
+    this.file = file;
+    this.open();
+  }
+
+  open() {
+    this.fd = openSync(this.file, 'a', 0o600);
+    this.size = statSync(this.file).size;
+  }
+
+  write(chunk) {
+    const data = Buffer.from(chunk);
+    if (this.size + data.length > MAX_LOG) {
+      closeSync(this.fd);
+      renameSync(this.file, `${this.file}.1`);
+      this.open();
+    }
+    writeSync(this.fd, data);
+    this.size += data.length;
+  }
+
+  line(text) { this.write(`${new Date().toISOString()} [service] ${text}\n`); }
+}
+
+/** How long to wait before starting it again: at once at first, a minute at most. */
+export const backoff = (failures) => (failures === 0 ? 0 : Math.min(60000, 1000 * 2 ** (failures - 1)));
+
+/** Runs until it is told to stop. This is what the system starts at login. */
+export function supervise({ home, entry, node = process.execPath }) {
+  const f = files(home);
+  const config = readJson(f.config);
+  if (!config) throw new Error('The service is not installed. Run "terminalmcp service install" first.');
+  const other = readJson(f.state);
+  if (other && other.pid !== process.pid && alive(other.pid)) throw new Error(`The service is already running (pid ${other.pid}).`);
+
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  const log = new Log(f.log);
+  let child = null;
+  let failures = 0;
+  let stopping = false;
+  let timer = null;
+
+  const saveState = () => writeFileSync(f.state, JSON.stringify({ pid: process.pid, child: child?.pid ?? null, failures, startedAt }), { mode: 0o600 });
+  const startedAt = Date.now();
+
+  const start = () => {
+    timer = null;
+    const since = Date.now();
+    child = spawn(node, [entry, '--http', ...config.args], {
+      cwd: existsSync(config.cwd) ? config.cwd : homedir(),
+      // A program started at login gets a bare PATH. This is the one from the
+      // terminal the service was installed from.
+      env: { ...process.env, ...(config.path ? { PATH: config.path } : {}), TERMINALMCP_HOME: home, TERMINALMCP_SERVICE: '1' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    log.line(`started the server (pid ${child.pid})`);
+    child.stdout.on('data', (d) => log.write(d));
+    child.stderr.on('data', (d) => log.write(d));
+    let ended = false;
+    const over = (why, code) => {
+      if (ended) return;
+      ended = true;
+      child = null;
+      if (stopping) { log.line('stopped'); finish(); return; }
+      // Asked for, or it had been fine for a while: no reason to hold back.
+      failures = code === RESTART_CODE || Date.now() - since > 60000 ? 0 : failures + 1;
+      const wait = backoff(failures);
+      log.line(`the server ended (${why}); starting it again${wait ? ` in ${wait / 1000}s` : ''}`);
+      saveState();
+      timer = setTimeout(start, wait);
+    };
+    child.on('error', (err) => over(err.message, null));
+    child.on('exit', (code, signal) => over(signal ? `signal ${signal}` : `code ${code}`, code));
+    saveState();
+  };
+
+  const finish = () => {
+    rmSync(f.state, { force: true });
+    process.exit(0);
+  };
+  const stop = () => {
+    if (stopping) return;
+    stopping = true;
+    if (timer) clearTimeout(timer);
+    if (!child) { finish(); return; }
+    child.kill('SIGTERM');
+    setTimeout(() => child?.kill('SIGKILL'), 8000).unref();
+  };
+  process.on('SIGTERM', stop);
+  process.on('SIGINT', stop);
+  process.on('SIGHUP', stop);
+  start();
+}
+
+// --------------------------------------------------------------- the command
+
+/** Would this put a shell on the network without asking for a login? */
+export function isExposed({ host, tunnel, noAuth }, settings) {
+  if (settings?.enabled && !noAuth) return false;
+  return Boolean(tunnel) || !isLoopbackName(host);
+}
+
+function killSupervisor(pid) {
+  if (process.platform === 'win32') spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true });
+  else process.kill(pid, 'SIGTERM');
+}
+
+async function gone(pid, ms = 12000) {
+  for (let t = 0; t < ms && alive(pid); t += 100) await new Promise((r) => setTimeout(r, 100));
+  return !alive(pid);
+}
+
+function tail(file, lines) {
+  if (!existsSync(file)) return '';
+  const size = statSync(file).size;
+  const length = Math.min(size, 256 * 1024);
+  const buf = Buffer.alloc(length);
+  const fd = openSync(file, 'r');
+  try { readSync(fd, buf, 0, length, size - length); } finally { closeSync(fd); }
+  return buf.toString('utf8').trimEnd().split('\n').slice(-lines).join('\n');
+}
+
+/**
+ * `argv` is everything after "service": the server's options are passed on as
+ * they were written, and `understand` says what they come to.
+ */
+export async function runService({ store, argv, entry, understand, output = process.stdout }) {
+  const say = (line = '') => output.write(`${line}\n`);
+  const { home } = store;
+  const f = files(home);
+  const [action = 'status', ...rest] = argv;
+  const plan = () => platformPlan({ entry, home, uid: userInfo().uid });
+  const running = () => {
+    const s = readJson(f.state);
+    return s && alive(s.pid) ? s : null;
+  };
+  const stopNow = async (p) => {
+    const was = running();
+    execute(p.stop);
+    if (was && alive(was.pid)) killSupervisor(was.pid);
+    if (was && !await gone(was.pid)) throw new Error(`It is still running (pid ${was.pid}).`);
+    rmSync(f.state, { force: true });
+    return Boolean(was);
+  };
+  const waitUntilUp = async () => {
+    for (let i = 0; i < 60; i++) {
+      const s = running();
+      // It writes this when the server has been started; give that a moment to fail.
+      if (s?.child && alive(s.child)) {
+        await new Promise((r) => setTimeout(r, 1500));
+        return (running()?.child === s.child) && alive(s.child);
+      }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    return false;
+  };
+  const report = async () => {
+    if (await waitUntilUp()) { say('Running. The panel: terminalmcp panel'); return 0; }
+    say('It does not stay up. The end of its log:');
+    say(tail(f.log, 15));
+    return 1;
+  };
+
+  switch (action) {
+    case 'run':
+      supervise({ home, entry });
+      return undefined;
+
+    case 'install': {
+      const settings = store.settings();
+      if (isExposed(understand(rest), settings)) {
+        throw new Error(
+          'That would leave a shell open to the network from every start of this computer, without a login.\n' +
+          'Run "terminalmcp setup" first, or install it without --host and --tunnel.',
+        );
+      }
+      const p = plan();
+      await stopNow(p);
+      mkdirSync(home, { recursive: true, mode: 0o700 });
+      writeFileSync(f.config, `${JSON.stringify({ args: rest.filter((a) => a !== '--http'), cwd: process.cwd(), path: process.env.PATH ?? null }, null, 2)}\n`, { mode: 0o600 });
+      mkdirSync(dirname(p.path), { recursive: true });
+      // PowerShell 5 reads a file without a mark as the old code page.
+      writeFileSync(p.path, process.platform === 'win32' ? `\ufeff${p.content}` : p.content);
+      try {
+        execute(p.install);
+        execute(p.start);
+      } catch (err) {
+        rmSync(p.path, { force: true });
+        rmSync(f.config, { force: true });
+        throw new Error(
+          `${err.message}\nNothing was installed.` +
+          (process.platform === 'linux' ? ' This needs systemd with a user session, which containers and some distributions do not have.' : ''),
+        );
+      }
+      say(`Installed: ${p.path}`);
+      say(`It starts when you log in, in ${process.cwd()}.`);
+      if (process.platform === 'linux') say('To have it start with the computer, before you log in:  loginctl enable-linger');
+      if (process.platform === 'darwin') say('macOS will ask again for Screen Recording and Accessibility: they are granted to node, not to your terminal.');
+      const fromEnv = [
+        ...Object.values(settings?.providers ?? {}).map((x) => x.clientSecret), settings?.tunnel?.token,
+      ].filter((v) => typeof v === 'string' && v.startsWith('env:'));
+      if (fromEnv.length) say(`Note: ${fromEnv.join(', ')} will not be set for a program started at login. Run "terminalmcp setup" and give the value itself.`);
+      if (!settings?.enabled) say('Note: there is no login. Every program and every account on this computer can use it.');
+      return report();
+    }
+
+    case 'uninstall': {
+      const p = plan();
+      const was = existsSync(p.path) || existsSync(f.config);
+      await stopNow(p);
+      execute(p.uninstall.filter((s) => !s.after));
+      rmSync(p.path, { force: true });
+      rmSync(f.config, { force: true });
+      execute(p.uninstall.filter((s) => s.after));
+      say(was ? 'Removed. Settings, keys and logins are still there.' : 'It was not installed.');
+      return 0;
+    }
+
+    case 'start':
+    case 'stop':
+    case 'restart': {
+      if (!readJson(f.config)) throw new Error('The service is not installed. Run "terminalmcp service install" first.');
+      const p = plan();
+      if (action === 'start' && running()) { say('It is already running.'); return 0; }
+      const was = action === 'start' ? false : await stopNow(p);
+      if (action === 'stop') { say(was ? 'Stopped, until the next login or "terminalmcp service start".' : 'It was not running.'); return 0; }
+      execute(p.start);
+      return report();
+    }
+
+    case 'status': {
+      const config = readJson(f.config);
+      const s = running();
+      say(`installed  ${config ? `yes, starts at login: terminalmcp --http ${config.args.join(' ')}`.trimEnd() : 'no'}`);
+      if (config) say(`folder     ${config.cwd}`);
+      say(`running    ${s ? `yes, since ${new Date(s.startedAt).toLocaleString()} (pid ${s.pid})` : 'no'}${s && !s.child ? ', but the server keeps ending: see "terminalmcp service logs"' : ''}`);
+      say(`log        ${f.log}`);
+      return s || !config ? 0 : 1;
+    }
+
+    case 'logs': {
+      const n = rest.find((a) => /^\d+$/.test(a));
+      say(tail(f.log, Number(n ?? 50)) || 'The log is empty.');
+      return 0;
+    }
+
+    default:
+      throw new Error(`Unknown command "service ${action}". Use install, uninstall, start, stop, restart, status or logs.`);
+  }
+}

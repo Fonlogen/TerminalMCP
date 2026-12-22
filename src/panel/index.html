@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TerminalMCP</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <div class="bar">
+    <p class="brand">TerminalMCP <span id="machine"></span></p>
+    <nav aria-label="Sections" id="nav" hidden>
+      <a href="#activity">Activity</a>
+      <a href="#access">Access</a>
+      <a href="#settings">Settings</a>
+    </nav>
+    <button id="block" class="danger" hidden>Stop everything</button>
+  </div>
+</header>
+<div id="notices" role="status"></div>
+<main id="view"></main>
+<dialog id="dialog"></dialog>
+<noscript><p class="empty">The panel needs JavaScript.</p></noscript>
+<script src="/app.js" type="module"></script>
+</body>
+</html>

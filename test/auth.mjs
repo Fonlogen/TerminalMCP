@@ -5,6 +5,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { createServer, request as httpRequest } from 'node:http';
+import { connect } from 'node:net';
 import { existsSync, realpathSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -211,7 +212,7 @@ async function units(dir) {
   check('a client document is read, and its name cleaned', resolved.name === 'Nice client' && resolved.verified === 'client.example', JSON.stringify(resolved));
   const refuse = async (doc, re) => make(doc).resolve(id).then(() => false, (e) => re.test(e.message));
   check('a document about somebody else is refused', await refuse({ ...good, client_id: 'https://evil.example/x' }, /different client/));
-  check('one that cannot be read is refused', await refuse(new Error('timed out'), /timed out/));
+  check('one that cannot be read is refused, without saying why', await refuse(new Error('ECONNREFUSED 10.0.0.9'), /could not be read\. /));
   check('one without usable addresses is refused', await refuse({ ...good, redirect_uris: ['http://client.example/cb'] }, /redirect_uris/));
   const reg = registerClient('k', { redirect_uris: ['http://localhost/cb'], client_name: 'x' });
   check('a registration is its own record', (await make(good).resolve(reg.client_id)).redirectUris[0] === 'http://localhost/cb');
@@ -454,6 +455,12 @@ async function keys(dir, port) {
   const log = (await readFile(logFile, 'utf8')).trim().split('\n').map((l) => JSON.parse(l));
   check('the audit log says who', log.some((l) => l.user === 'reader' && l.client === 'r' && !l.ok) && log.some((l) => l.user === 'boss' && l.ok), JSON.stringify(log[0]));
 
+  const nosy = await start(home, port + 1, ['--cwd', work, '--vars-file', join(work, 'vars.json')]);
+  check('a folder with everybody\u2019s variables in it is not given out', (await tool(port + 1, reader, 'file_read', { path: join(work, 'a.txt') })).text.startsWith('Policy:') && /will not see/.test(nosy.stderr), nosy.stderr.slice(-300));
+  check('...while the owner still has it', (await tool(port + 1, owner, 'file_read', { path: join(work, 'a.txt') })).text.includes('inside'));
+  nosy.proc.kill();
+  await sleep(200);
+
   console.log('\n--- taking access away ---');
   const id = new RegExp('(\\w{8})  r — reader').exec(cli(home, ['key', 'list']).out)?.[1];
   check('a key can be revoked', cli(home, ['key', 'revoke', id]).code === 0);
@@ -502,6 +509,9 @@ async function oauth(dir, port) {
   check('a client can register', res.status === 201 && Boolean(clientId), res.text);
   check('...not with an address that is not its own to give', (await req(port, 'POST', '/oauth/register', { body: { redirect_uris: ['http://evil.example/cb'] } })).json?.error === 'invalid_redirect_uri');
   const S = { clientId, redirect };
+  const stalled = connect(port, HOST, () => stalled.write('POST /oauth/register HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n{"half":'.replace('Host: x', `Host: ${HOST}:${port}`)));
+  const since = Date.now();
+  const dropped = new Promise((r) => { stalled.on('close', () => r(Date.now() - since)); stalled.on('error', () => {}); stalled.resume(); });
 
   const ok = await signIn(port, { ...S, levels: ['read', 'shell'] });
   check('the login page escapes the client\u2019s name', ok.login.text.includes('Test &lt;b&gt;client') && !ok.login.text.includes('<b>client'), ok.login.text.slice(0, 200));
@@ -566,6 +576,8 @@ async function oauth(dir, port) {
   check('consent cannot come before the sign-in', (await req(port, 'GET', `/oauth/consent?request=${mid.request}`, { headers: { Cookie: mid.cookie } })).status === 400);
   await req(port, 'GET', mid.callbackPath, { headers: { Cookie: mid.cookie } });
   check('a callback works once', (await req(port, 'GET', mid.callbackPath, { headers: { Cookie: mid.cookie } })).status === 400);
+
+  check('a request that never finishes arriving is dropped', await Promise.race([dropped, sleep(15000).then(() => null)]) !== null);
 
   console.log('\n--- codes and refresh tokens ---');
   const exchange = (o, over = {}) => req(port, 'POST', '/oauth/token', { body: new URLSearchParams({ grant_type: 'authorization_code', code: o.code, client_id: clientId, redirect_uri: redirect, code_verifier: o.verifier, ...over }) });

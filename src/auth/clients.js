@@ -195,8 +195,9 @@ export function isMetadataUrl(id) {
 }
 
 export class ClientDirectory {
-  constructor({ key, fetchJson = fetchPublicJson }) {
+  constructor({ key, fetchJson = fetchPublicJson, log = () => {} }) {
     this.key = key;
+    this.log = log;
     this.fetchJson = fetchJson;
     this.cache = new Map();
     this.fetching = 0;
@@ -217,7 +218,10 @@ export class ClientDirectory {
     try {
       doc = await this.fetchJson(id);
     } catch (err) {
-      throw new ClientError('invalid_client', `The client's description at ${id} could not be read: ${err.message}.`);
+      // The reason stays here: told to whoever asked, it would let anybody
+      // find out from this machine which addresses answer, and how.
+      this.log(`the client description at ${id} could not be read: ${err.message}`);
+      throw new ClientError('invalid_client', `The client's description at ${id} could not be read. The server's log says why.`);
     } finally {
       this.fetching--;
     }

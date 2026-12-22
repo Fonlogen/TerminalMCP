@@ -37,6 +37,7 @@ const CODE_TTL_MS = 60 * 1000;
 const REFRESH_GRACE_MS = 60 * 1000;
 const MAX_PENDING = 500;
 const MAX_BODY = 64 * 1024;
+const BODY_TIMEOUT_MS = 10 * 1000;
 const TOUCH_EVERY_MS = 60 * 1000;
 const PROXY_HEADERS = ['cf-connecting-ip', 'x-forwarded-for', 'x-forwarded-host', 'forwarded'];
 
@@ -66,7 +67,7 @@ function single(params, name) {
 export class Authenticator {
   constructor({
     store = new AuthStore(), mcpPath = '/mcp', ssePath = '/sse', log = () => {}, audit = () => {},
-    defaultFolder = null, fetch: fetchImpl, fetchJson,
+    defaultFolder = null, privatePaths = [store.home], fetch: fetchImpl, fetchJson,
   } = {}) {
     this.store = store;
     this.mcpPath = mcpPath;
@@ -76,9 +77,10 @@ export class Authenticator {
     this.fetch = fetchImpl;
     // Where somebody with the whole machine sends a client that may not have it.
     this.defaultFolder = defaultFolder;
+    this.privatePaths = privatePaths;
     // The address of a running tunnel, when it is not in the settings.
     this.tunnelUrl = null;
-    this.clients = new ClientDirectory({ key: () => this.store.state().key, ...(fetchJson ? { fetchJson } : {}) });
+    this.clients = new ClientDirectory({ key: () => this.store.state().key, log, ...(fetchJson ? { fetchJson } : {}) });
     // Sign-ins under way and codes not redeemed yet. In memory: both are gone
     // in minutes, and a restart in the middle of a login means starting over.
     this.requests = new Map();
@@ -516,7 +518,7 @@ export class Authenticator {
       machine: hostname(),
       offered,
       preset: request.wanted.length ? intersectLevels(offered, request.wanted) : offered.filter((l) => l === 'read'),
-      folders: grantableFolders(who.folders, [this.store.home]),
+      folders: grantableFolders(who.folders, this.privatePaths),
       until: days ? `${days} day${days === 1 ? '' : 's'}, or until revoked` : 'Until revoked',
     });
   }
@@ -712,10 +714,16 @@ export class Authenticator {
   async _body(req) {
     const chunks = [];
     let size = 0;
-    for await (const c of req) {
-      size += c.length;
-      if (size > MAX_BODY) throw new OAuthError('invalid_request', 'The request is too large.', 413);
-      chunks.push(c);
+    // Nobody has shown who they are yet, so nobody gets to take their time.
+    const timer = setTimeout(() => req.destroy(), BODY_TIMEOUT_MS);
+    try {
+      for await (const c of req) {
+        size += c.length;
+        if (size > MAX_BODY) throw new OAuthError('invalid_request', 'The request is too large.', 413);
+        chunks.push(c);
+      }
+    } finally {
+      clearTimeout(timer);
     }
     return Buffer.concat(chunks).toString('utf8');
   }

@@ -1425,7 +1425,7 @@ quietly disappear:
 ## Testing
 
 ```bash
-npm test                 # 1254 assertions
+npm test                 # 1257 assertions
 npm run test:smoke       # stdio protocol, exec, jobs, bulk, files, profiles (102)
 npm run test:guards      # guardrails: readOnly, allowedRoots, deny*         (14)
 npm run test:tools       # extended tools: search, git, fs, archive, bulk   (172)
@@ -1436,7 +1436,7 @@ npm run test:input       # the input tool: real clicks and keys, witnessed by xe
 npm run test:plugins     # loader + fivem, discord, telegram vs mocks       (183)
 npm run test:browser     # a real browser: 32 actions end to end, downloads  (130)
 npm run test:http        # HTTP transport: streamable, legacy SSE, tunnel     (85)
-npm run test:auth        # keys, the OAuth flow, permissions, isolation      (188)
+npm run test:auth        # keys, the OAuth flow, permissions, isolation      (191)
 ```
 
 The tests spawn the **real server** and speak MCP to it — over stdio for the

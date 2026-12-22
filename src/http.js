@@ -629,7 +629,9 @@ export function serveHttp(server, options = {}) {
   });
 
   // Long shell commands must not be cut off by a server-side socket timeout.
-  httpServer.requestTimeout = 0;
+  // This one is about the request arriving, which has nothing to do with how
+  // long the command takes: without it, a sender that stops halfway is kept.
+  httpServer.requestTimeout = 300000;
   httpServer.headersTimeout = 60000;
   httpServer.keepAliveTimeout = 72000;
   httpServer.timeout = 0;

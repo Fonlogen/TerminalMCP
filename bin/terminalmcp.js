@@ -12,6 +12,7 @@ import { loadConfig } from '../src/config.js';
 import { Server, serveStdio, SERVER_NAME, SERVER_VERSION, log } from '../src/server.js';
 import { serveHttp } from '../src/http.js';
 import { findCloudflared, installHint, startTunnel } from '../src/tunnel.js';
+import { grantableFolders } from '../src/access.js';
 import { Authenticator } from '../src/auth/index.js';
 import { AuthStore } from '../src/auth/store.js';
 import { describeSettings, runKeys, runSetup } from '../src/setup.js';
@@ -511,10 +512,18 @@ async function main() {
 
   let auth = null;
   if (secured) {
-    server.privateDirs = [store.home];
+    // Everybody's values and everybody's calls are in the last two, so a folder
+    // they are in cannot be given to somebody who may only see their own.
+    server.privateDirs = [store.home, cfg.logFile, cfg.varsFile].filter(Boolean).map((p) => resolve(p));
+    const candidates = [...settings.people, ...settings.orgs].flatMap((w) => w.folders).concat(cfg.cwd);
+    for (const folder of new Set(candidates)) {
+      if (!grantableFolders([folder], server.privateDirs).length) {
+        log(`clients without "shell" will not see ${folder}: it contains the credentials, the audit log or the variables file`);
+      }
+    }
     auth = new Authenticator({
       store, log, mcpPath: cfg.http.path, ssePath: cfg.http.ssePath, audit: (entry) => server.local.audit(entry),
-      defaultFolder: cfg.cwd,
+      defaultFolder: cfg.cwd, privatePaths: server.privateDirs,
     });
   }
   serveHttp(server, { ...cfg.http, auth });

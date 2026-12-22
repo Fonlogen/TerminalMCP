@@ -148,7 +148,7 @@ async function findAccount(name, settings, login, { fetch: fetchImpl, say }) {
   try {
     account = await Provider.lookup(name, settings, login, fetchImpl);
   } catch (err) {
-    say(`  ${info.label} does not say which account that is (${err.message}), so "${login}" will be tied to it at the first sign-in.`);
+    say(`  ${info.label} does not say which account that is (${err.message}), so "${login}" will be tied to it at the first sign-in. To settle it now, write it as ${login}:<numeric id>.`);
     return { id: null, login };
   }
   if (!account) throw new Error(`${info.label} has no account called "${login}".`);

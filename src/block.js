@@ -13,6 +13,7 @@ import { authHome } from './home.js';
 // A hub has a block of its own, released by a command of its own.
 let command = 'terminalmcp';
 export const setBlockCommand = (prefix) => { command = prefix; };
+export const blockCommand = () => command;
 
 export const blockedMessage = () =>
   'The owner of this machine has blocked TerminalMCP, so nothing runs until they release it ' +
@@ -21,7 +22,7 @@ export const blockedMessage = () =>
 const file = () => join(authHome(), 'blocked');
 // Stays behind when the block is released, so that a process that looks a
 // moment later still learns that there was one.
-const lastFile = () => join(authHome(), 'last-block');
+const lastFile = (home = authHome()) => join(home, 'last-block');
 
 /** When it was pressed, or null. */
 export function blockedSince() {
@@ -48,16 +49,16 @@ export function setBlocked(on) {
   }
 }
 
-const lookLast = () => {
+const lookLast = (home) => {
   try {
-    return readFileSync(lastFile(), 'utf8');
+    return readFileSync(lastFile(home), 'utf8');
   } catch {
     return null;
   }
 };
 
 /** When it was last pressed, released since or not. Null when it never was. */
-export const lastBlock = () => Number(lookLast()?.split(' ')[0]) || null;
+export const lastBlock = (home) => Number(lookLast(home)?.split(' ')[0]) || null;
 
 /**
  * Call back when it is pressed, wherever that happened, with the time it was.

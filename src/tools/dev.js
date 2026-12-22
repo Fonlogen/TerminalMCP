@@ -2,7 +2,8 @@
 
 import { readFile, stat } from 'node:fs/promises';
 import { join, extname } from 'node:path';
-import { resolveSafePath, assertCommandAllowed } from '../guards.js';
+import { mayRun } from '../approve.js';
+import { resolveSafePath } from '../guards.js';
 import { runArgv } from '../exec.js';
 import { walk, walkAll, looksBinaryPath } from '../walk.js';
 import { shapeOutput, truncateMiddle } from '../format.js';
@@ -430,7 +431,7 @@ export function createHandlers({ cfg }) {
       }
       if (!args) throw new Error(`${mgr.name} does not support action "${action}"`);
 
-      assertCommandAllowed(cfg, `${bin} ${args.join(' ')}`);
+      await mayRun(cfg, { command: `${bin} ${args.join(' ')}`, argv: [bin, ...args], cwd: p.cwd });
       const slow = ['install', 'add', 'remove', 'run', 'outdated'].includes(action);
       const run = await runArgv(cfg, {
         file: bin,

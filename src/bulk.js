@@ -3,7 +3,7 @@
 // MCP round-trip on it instead of one per command.
 
 import { runCommand } from './exec.js';
-import { assertCommandAllowed } from './guards.js';
+import { mayRun } from './approve.js';
 import { evaluate, interpolate } from './expr.js';
 import { checkpoint, pause as sleep } from './running.js';
 import { envFor } from './tools/interpolate.js';
@@ -135,7 +135,7 @@ export async function runBulk(cfg, params, { store = null } = {}) {
     }
 
     try {
-      assertCommandAllowed(cfg, command);
+      await mayRun(cfg, { command, cwd: stepCwd, shell: spec.shell ?? baseShell, stdin });
     } catch (err) {
       // Label policy refusals the same way single-tool errors are, so the
       // caller recognises "the operator forbade this" in either place.

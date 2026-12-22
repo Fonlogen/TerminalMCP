@@ -642,10 +642,11 @@ async function commandLine(dir, port) {
   const home = join(dir, 'talk-home');
   const work = join(dir, 'work');
   // enable, address=local, github no, ervisio no, name, no folder of its own,
-  // add person, name, levels, folder, done, key, key name
-  let r = cli(home, ['setup'], ['y', '1', 'n', 'n', 'sam', '', '2', 'kid', 'read', work, '1', 'y', 'phone'].join('\n') + '\n');
+  // add person, name, levels, folder, done, key, key name, ask in the panel
+  let r = cli(home, ['setup'], ['y', '1', 'n', 'n', 'sam', '', '2', 'kid', 'read', work, '1', 'y', 'phone', '2'].join('\n') + '\n');
   const saved = existsSync(join(home, 'auth.json')) ? JSON.parse(await readFile(join(home, 'auth.json'), 'utf8')) : null;
   check('questions and answers end in the same file', r.code === 0 && saved?.enabled === true && saved.people.map((p) => p.name).join() === 'sam,kid' && saved.people[1].folders[0] === work, r.out.slice(-600) + r.err);
+  check('where to be asked is one of them', JSON.parse(await readFile(join(home, 'approvals.json'), 'utf8')).channels.join() === 'panel' && r.out.includes('You are asked in the panel'), r.out.slice(-400));
   check('the key is shown', /tmcp_k_/.test(r.out));
   check('30 days is the default', saved.sessionDays === 30);
   r = cli(join(dir, 'cut-home'), ['setup'], 'y\n1\n');

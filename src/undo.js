@@ -85,6 +85,11 @@ export const didMove = (from, to) => recorder()?.didMove(from, to);
 /** `mkdir -p`. */
 export const makeDir = (abs, options = {}) => (recorder() ? recorder().makeDir(abs, options) : mkdir(abs, { ...options, recursive: true }));
 
+/** Why deleting this could not be undone, or null when it can be. */
+export async function whyLost(abs) {
+  return recorder() ? recorder().whyLost(abs) : 'undo is switched off';
+}
+
 /** Delete a file or a folder with everything in it. Says whether a copy is kept. */
 export async function discard(abs) {
   if (recorder()) return recorder().discard(abs);
@@ -471,6 +476,15 @@ class Recorder {
     }
     await mkdir(abs, { ...options, recursive: true });
     for (const path of missing) await this._try(path, async () => this._add({ path, before: { kind: 'none' }, as: 'dir' }));
+  }
+
+  async whyLost(path) {
+    const st = await statOf(path);
+    if (!st || st.isSymbolicLink()) return null;
+    if (!st.isDirectory() && !st.isFile()) return 'it is not an ordinary file';
+    const size = st.isDirectory() ? await measure(path) : { cost: cost(st.size), bytes: st.size };
+    if (!size) return `it has more than ${MAX_FILES} files`;
+    return this.cost + size.cost > this.limit ? `${megabytes(size.bytes)} is more than is kept for one change` : null;
   }
 
   /** Delete by putting it away, which for a large folder is also the quicker way. */

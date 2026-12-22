@@ -8,7 +8,7 @@ import { runCommand } from '../exec.js';
 import { runBulk, renderBulk } from '../bulk.js';
 import { runToolBulk, renderToolBulk } from '../toolbulk.js';
 import { fileRead, fileWrite, fileEdit, fsList } from '../files.js';
-import { assertCommandAllowed } from '../guards.js';
+import { mayRun, mayType } from '../approve.js';
 import { detectAvailable, resolveShell } from '../shells.js';
 import { shapeOutput, renderResult, ms } from '../format.js';
 
@@ -340,7 +340,7 @@ export function createCoreHandlers({ cfg, jobs, vars = null, server = null }) {
   return {
     async shell_exec(a) {
       requireString(a, 'command');
-      assertCommandAllowed(cfg, a.command);
+      await mayRun(cfg, a);
       const run = await runCommand(cfg, {
         command: a.command,
         cwd: a.cwd,
@@ -387,7 +387,7 @@ export function createCoreHandlers({ cfg, jobs, vars = null, server = null }) {
 
     async shell_exec_async(a) {
       requireString(a, 'command');
-      assertCommandAllowed(cfg, a.command);
+      await mayRun(cfg, { ...a, stdin: undefined });
       const job = jobs.start({
         command: a.command,
         cwd: a.cwd,
@@ -446,6 +446,7 @@ export function createCoreHandlers({ cfg, jobs, vars = null, server = null }) {
         const job = jobs.get(a.job_id);
         if (a.data === undefined) throw new Error('action="write" needs "data"');
         if (!job.run.running) return `${a.job_id} already exited (exit=${job.run.exitCode}); nothing written.`;
+        await mayType(String(a.data));
         const ok = job.run.write(a.data);
         return ok
           ? `wrote ${a.data.length} chars to ${a.job_id} stdin`

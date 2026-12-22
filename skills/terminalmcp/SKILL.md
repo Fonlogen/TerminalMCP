@@ -13,6 +13,21 @@ Not every group is always enabled. Call `shell_info` once if you need to know
 what you have; it reports the active profile. Anything not exposed as a tool is
 still reachable through `shell_exec`.
 
+## When the owner is asked
+
+The owner may have chosen to be asked before something dangerous: deleting with a
+command, `sudo`, a forced push, a deploy. Then the call waits for them, up to 80
+seconds.
+
+- `Policy: Not run yet` — nothing happened and nobody has answered. Tell them
+  what you want to do and why, and make **the very same call** again once they
+  agree. A changed command or folder is a new question.
+- `Policy: The owner … said no` — do not reach the same end in another way. Ask
+  what they want instead.
+- Put what belongs together in one `shell_bulk`: it is asked about once, before
+  the first step.
+- `fs_op delete` is not asked about, since it can be undone. Prefer it to `rm`.
+
 ## Undoing
 
 Changes made with the file tools can be taken back with `undo` (`list`, `diff`,

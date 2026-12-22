@@ -24,10 +24,12 @@ import { blockedSince, onBlocked, setBlockCommand, setBlocked } from '../src/blo
 import { PANEL_PORT, RESTART_CODE, panelUrl, runningServers, startPanel } from '../src/panel/server.js';
 import { drain } from '../src/running.js';
 import { runService } from '../src/service.js';
-import { checkFolder, describeSettings, listOf, runKeys, runSetup } from '../src/setup.js';
+import { askOnce, checkFolder, describeSettings, listOf, runKeys, runSetup } from '../src/setup.js';
 import { resolveSecret } from '../src/plugins.js';
 import { detectAvailable, resolveShell } from '../src/shells.js';
 import { buildToolset, describeGroups, GROUP_NAMES, ALIASES } from '../src/tools/index.js';
+import { Approvals } from '../src/approvals.js';
+import { describeApprovals, runApprovals } from '../src/approvals-setup.js';
 import { History, visible } from '../src/undo.js';
 import { findBrowser } from '../src/cdp.js';
 import { LINUX_CAPTURERS, sessionType } from '../src/screen.js';
@@ -80,6 +82,11 @@ On this machine:
                                      (--no-open: only print the address)
   terminalmcp block                  stop everything and run nothing more, for anybody
   terminalmcp unblock                release it
+  terminalmcp approvals              whether you are asked before something dangerous is
+                                     done, by any client, and where: then
+                                     approvals panel, approvals telegram, approvals off,
+                                     approvals test; approvals allow | refuse <id> answers
+                                     (--kinds <list>, --telegram-token <token|env:NAME>)
   terminalmcp undo                   what clients have changed in files lately; then
                                      undo <id>, undo diff <id>, undo --since <id>
                                      (--force: also where a file was changed again),
@@ -92,7 +99,8 @@ Several machines behind one address (see "Hub" in the README):
   terminalmcp hub                    run it, on a computer the others can reach
   terminalmcp hub invite             a code for one machine to join (--name <name>)
   terminalmcp hub machines           which have joined; hub remove <name> takes one out
-                                     Also: hub key, hub panel, hub block, hub service
+                                     Also: hub key, hub panel, hub block, hub approvals,
+                                     hub service
   terminalmcp join <url> <code>      let the hub at that address use this machine
                                      (--levels, --folder limit what it may do; --name)
   terminalmcp agent                  stay connected to it, without opening a port.
@@ -124,6 +132,8 @@ Setup without questions (terminalmcp setup --yes ...):
   --quick-tunnel, --no-tunnel
   --session-days <n>     how long a login lasts (default 30, 0 = until revoked)
   --key <name>           also create an access key
+  --approvals <where>    ask you before something dangerous: panel, telegram (with
+                         --telegram-token, --telegram-chat), both with a comma, or none
   --disable              turn authentication off
 
 HTTP transport:
@@ -419,6 +429,7 @@ function doctor(cfg, plugins, settings, store) {
     `read-only   ${cfg.readOnly}`,
     `allowedRoots ${cfg.allowedRoots.length ? cfg.allowedRoots.join(', ') : '(unrestricted)'}`,
     `denyCommands ${cfg.denyCommands.length || 0} pattern(s)`,
+    `approvals   you are ${describeApprovals(new Approvals({ home: store.home, command: store.command }))}`,
     `undo        ${cfg.undo.enabled ? `copies kept for ${cfg.undo.days} day(s), up to ${Math.round(cfg.undo.maxBytes / 1048576)} MB, in ${join(store.home, 'undo')}` : 'off'}`,
     `vars store  ${cfg.varsFile ? `mirrored to ${cfg.varsFile}` : 'memory only'}, max ${cfg.maxVars} x ${cfg.maxVarBytes}B`,
     `browser     ${describeBrowser(cfg)}`,
@@ -513,6 +524,12 @@ async function main() {
     }),
     setup: () => (args.web ? openPanel(store, args, 'settings', copies()) : runSetup({ store, args })),
     key: () => runKeys({ store, args }),
+    approvals: () => runApprovals({
+      approvals: new Approvals({ home: store.home, command: store.command, log: (text) => process.stderr.write(`${text}\n`) }),
+      args,
+      say: (line = '') => process.stdout.write(`${line}\n`),
+      askToken: () => askOnce('Token of the bot (or env:NAME to read it from a variable)', { secret: true }),
+    }),
     panel: () => openPanel(store, args, '', copies()),
     block: () => { setBlocked(true); process.stdout.write(`Blocked: nothing runs until "${store.command} unblock".\n`); return 0; },
     unblock: () => { setBlocked(false); process.stdout.write('Released.\n'); return 0; },
@@ -640,6 +657,12 @@ async function main() {
     `${cfg.readOnly ? ' [READ-ONLY]' : ''}`,
   );
 
+  try {
+    const asking = server.approvals.settings();
+    if (asking?.channels.length) log(`the owner is asked before what is dangerous: ${asking.channels.join(', ')}`);
+  } catch (err) {
+    log(`what is dangerous does not run, because the settings of the approvals cannot be read: ${err.message}`);
+  }
   // Switched off, what is still there goes when its time has come all the same.
   if (!isHub) (server.history ?? new History({ ...cfg.undo, dir: join(store.home, 'undo'), log })).start();
   if (blockedSince() !== null) log(`BLOCKED by the owner: nothing runs until "${store.command} unblock"`);
@@ -784,10 +807,11 @@ const COMMAND_OPTIONS = {
   setup: [
     'yes', 'web', 'no_open', 'person', 'github', 'ervisio', 'levels', 'folder', 'machines', 'org', 'org_levels', 'org_folder', 'org_machines',
     ...['github', 'ervisio'].flatMap((p) => [`${p}_client_id`, `${p}_client_secret`, `${p}_url`]),
-    'public_url', 'tunnel_token', 'quick_tunnel', 'no_tunnel', 'session_days', 'key', 'disable', 'panel_port',
+    'public_url', 'tunnel_token', 'quick_tunnel', 'no_tunnel', 'session_days', 'key', 'disable', 'panel_port', 'approvals', 'telegram_token', 'telegram_chat',
   ],
   key: ['name', 'person', 'levels', 'machines', 'days'],
   panel: ['no_open', 'panel_port'],
+  approvals: ['kinds', 'telegram_token', 'telegram_chat'],
   undo: ['since', 'force'],
   invite: ['name'],
   join: ['name', 'levels', 'folder'],

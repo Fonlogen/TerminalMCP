@@ -22,6 +22,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { LEVELS, assertAllowed, filterTools, levelsOn } from '../access.js';
+import { commandsIn } from '../approve.js';
 import { sha256 } from '../auth/store.js';
 import { blockedMessage, lastBlock } from '../block.js';
 import { PolicyError } from '../policy.js';
@@ -509,6 +510,8 @@ class HubView {
         const levels = this.on(where);
         assertAllowed(levels, name, args);
         const { id, user, client } = this.principal;
+        // The machine may ask its own owner besides.
+        await this.hub.approvals.check(commandsIn(name, args), { machine: where, windows: /^Windows/.test(this.machines().find((m) => m.name === where)?.platform ?? '') });
         const { out, logged: told } = await this.hub.machines.call(where, { tool: name, args: oneMachine(args, where), who: { id, user, client, levels } });
         if (!out.isError) return out;
         // So that it counts as what it was, here as well.

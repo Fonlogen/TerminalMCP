@@ -6,9 +6,11 @@
 // authentication, use a single view with everything in it.
 
 import { appendFile } from 'node:fs/promises';
+import process from 'node:process';
 import { buildToolset } from './tools/index.js';
 import { applyInterpolation, maskedContext, unresolvedNote, varContext } from './tools/interpolate.js';
 import { PolicyError } from './policy.js';
+import { commandsIn, goesFor, mayDo } from './approve.js';
 import { summarise } from './monitor.js';
 import { currentCall } from './running.js';
 import { checkArguments } from './validate.js';
@@ -20,9 +22,10 @@ export class ToolView {
    * `principal` is who is calling and with which permissions; null means the
    * local user, who has them all.
    */
-  constructor({ cfg, plugins, workspace, monitor, history = null, principal = null, privateDirs = [] }) {
+  constructor({ cfg, plugins, workspace, monitor, history = null, approvals = null, principal = null, privateDirs = [] }) {
     this.monitor = monitor;
     this.history = history;
+    this.approvals = approvals;
     this.principal = principal;
     this.levels = principal ? expandLevels(principal.levels) : LEVELS;
     const trusted = this.levels.includes('shell');
@@ -98,6 +101,7 @@ export class ToolView {
         if (this.principal) assertAllowed(this.levels, name, args);
         if (this.cfg.restricted) checkArguments(this.schemas.get(name), args);
         try {
+          await this._ask(name, args);
           return await this._recorded(name, args, logged, caller);
         } catch (err) {
           // Before it is kept or shown anywhere: errors quote what went wrong.
@@ -112,6 +116,27 @@ export class ToolView {
       record({ ok: false, error: this.vars.scrub(err.message) });
       throw err;
     }
+  }
+
+  /**
+   * Have the owner asked, where they want to be. A single command is asked
+   * about where it is started (approve.js); here it is what can be said about
+   * the whole call before anything of it is done.
+   */
+  async _ask(name, args) {
+    if (!this.approvals) return;
+    const call = currentCall();
+    const check = (things) => this.approvals.check(things, { call: currentCall() ?? call, scrub: (t) => this.vars.scrub(t) });
+    call.gate = { check, isOn: () => this.approvals.isOn() };
+    // Those with fewer permissions cannot get there, nor run anything.
+    if (!this.trusted || !this.approvals.isOn()) return;
+    if (!commandsIn(name, args).length && goesFor(args, this.approvals.home, this.cfg.cwd ?? process.cwd())) {
+      await mayDo(`${name} ${summarise(args)}`, 'self', 'goes for the settings and keys of TerminalMCP');
+    }
+    if (call.parent || !Array.isArray(args?.steps)) return;
+    const later = (v) => typeof v === 'string' && v.includes('${');
+    const things = commandsIn(name, args, this.cfg).filter((c) => ![c.text, c.cwd, c.stdin].some(later));
+    if (things.length) await check(things);
   }
 
   /** The handler, with everything it does to files kept as one change. */

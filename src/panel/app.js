@@ -44,6 +44,7 @@ function leave() {
   $('nav').hidden = true;
   $('block').hidden = true;
   $('notices').replaceChildren();
+  $('asking').hidden = true;
   $('view').replaceChildren(h('section', {},
     h('h1', {}, 'Open the panel from a terminal'),
     h('p', { class: 'soft' }, 'For your safety this page only opens with a link that works once. Run this on the machine:'),
@@ -192,6 +193,7 @@ function notices() {
       h('p', {}, h('strong', {}, 'Everything is stopped'), ` since ${moment.format(state.blockedSince)}. Nothing runs, for any client, until you release it.`),
       h('button', { type: 'button', onclick: () => act('block', { on: false }) }, 'Release')));
   }
+  if (state.approvals.problem) out.push(h('div', { class: 'notice bad' }, h('p', {}, `What is dangerous does not run at all, because the settings of the approvals cannot be read: ${state.approvals.problem}`), h('button', { type: 'button', onclick: () => { location.hash = 'approvals'; } }, 'Set them again')));
   if (state.problem) out.push(h('div', { class: 'notice bad' }, h('p', {}, `The settings cannot be read, so nobody gets in: ${state.problem}`)));
   else if (state.isHub && !state.configured) {
     out.push(h('div', { class: 'notice' },
@@ -209,6 +211,184 @@ function notices() {
       state.canRestart && h('button', { type: 'button', onclick: () => act('restart', {}) }, 'Restart now')));
   }
   return out;
+}
+
+// ---------------------------------------------------------- asking the owner
+
+const nameOf = (x) => `${x.client}${!x.user || x.user === 'local' ? '' : ` (${x.user.replace(/^hub:/, '')})`}`;
+
+function drawAsking() {
+  const { open } = state.approvals;
+  $('asking').hidden = !open.length;
+  syncRows($('asking'), open, (q) => q.id, '', (q) => {
+    const time = h('p', { class: 'soft small num' });
+    const reply = async (body) => {
+      for (const b of buttons.children) b.disabled = true;
+      if (!await act('answer', { id: q.id, ...body })) refresh();
+    };
+    const buttons = h('div', { class: 'tools' },
+      h('button', { type: 'button', class: 'main', onclick: () => reply({ yes: true }) }, 'Allow once'),
+      h('button', { type: 'button', onclick: () => reply({ yes: false }) }, 'Refuse'),
+      q.kinds.length > 0 && h('button', { type: 'button', class: 'quiet', onclick: () => reply({ yes: true, hour: true }) }, 'Allow this kind for an hour'));
+    return [
+      h('li', {},
+        h('p', { class: 'title' }, q.test ? 'A test: whatever you press, nothing happens' : `${nameOf(q)} wants to do this${q.machine ? ` on ${q.machine}` : ''}`),
+        q.commands.map((c) => h('div', { class: 'command' },
+          h('pre', {}, c.text),
+          c.input && h('div', {}, h('p', { class: 'soft small' }, 'reading'), h('pre', {}, c.input)),
+          h('p', { class: 'small' }, h('strong', {}, c.why.join('; ')), c.cwd && h('span', { class: 'soft' }, ' in ', h('code', {}, c.cwd))))),
+        h('div', { class: 'head' }, buttons, time)),
+      (now) => { time.textContent = `asked ${ago(now.at)}`; },
+    ];
+  });
+  tellBrowser(open);
+}
+
+const told = new Set();
+const wantsNotifications = () => localStorage.getItem('notify') === 'yes' && globalThis.Notification?.permission === 'granted';
+
+/** For a page that is open somewhere behind the others. */
+function tellBrowser(open) {
+  for (const q of open) {
+    if (told.has(q.id)) continue;
+    told.add(q.id);
+    if (!document.hidden || !wantsNotifications()) continue;
+    const n = new Notification(`${nameOf(q)} wants your approval`, { body: q.commands.map((c) => c.text).join('\n').slice(0, 200), tag: q.id });
+    n.onclick = () => { window.focus(); n.close(); };
+  }
+}
+
+async function approvals() {
+  let data;
+  try { data = await call('approvals'); } catch (err) { return [h('p', { class: 'empty' }, err.message)]; }
+  const box = h('div', { class: 'card' });
+  const said = h('p', { class: 'soft small', role: 'status' }, 'What you change here applies at once.');
+  const change = async (body, field = null) => {
+    clearErrors(box);
+    try {
+      const out = await call('approvals', body);
+      state = out.state;
+      data = out.approvals;
+      said.textContent = 'Saved.';
+      if (!field) put();
+      draw();
+    } catch (err) {
+      if (err.status === 401) return;
+      const at = field ?? box.querySelector('fieldset');
+      at.append(h('p', { class: 'error', role: 'alert' }, err.message));
+      said.textContent = 'Not saved.';
+    }
+  };
+  const channel = (name, label, note, onOff) => h('label', { class: 'check' },
+    h('input', { type: 'checkbox', checked: data.channels.includes(name), onchange: (e) => onOff(e.target) }), h('span', {}, label, h('small', {}, note)));
+  const toggle = (name) => (input) => change({ channels: input.checked ? [...data.channels, name] : data.channels.filter((c) => c !== name) });
+  const list = (name, label, note) => {
+    const el = field(name, label, h('textarea', { value: data[name].join('\n'), spellcheck: 'false', rows: 2, onchange: (e) => change({ [name]: e.target.value.split('\n') }, el) }), note);
+    return el;
+  };
+  const put = () => {
+    const on = data.channels.length > 0;
+    box.replaceChildren(
+      h('fieldset', {}, h('legend', {}, 'Ask me'),
+        h('div', { class: 'checks' },
+          channel('panel', 'In this panel', 'The question appears at the top of every page here.', toggle('panel')),
+          channel('telegram', 'On Telegram', data.telegram ? `By @${data.telegram.bot}, asking ${data.telegram.who ?? 'you'}.` : 'By a bot of your own, wherever you are.', (input) => {
+            if (input.checked && !data.telegram) { input.checked = false; connectBot((out) => { data = out; put(); }); } else toggle('telegram')(input);
+          }),
+          globalThis.Notification && data.channels.includes('panel') && h('label', { class: 'check' },
+            h('input', { type: 'checkbox', checked: wantsNotifications(), onchange: async (e) => {
+              const wanted = e.target.checked && await Notification.requestPermission() === 'granted';
+              localStorage.setItem('notify', wanted ? 'yes' : 'no');
+              e.target.checked = wanted;
+            } }), h('span', {}, 'With a notification of this browser', h('small', {}, 'While this page is open, and not in front.')))),
+        h('div', { class: 'tools' },
+          on && h('button', { type: 'button', onclick: trial }, 'Try it'),
+          data.telegram && h('button', { type: 'button', class: 'quiet', onclick: () => connectBot((out) => { data = out; put(); }) }, 'Connect another bot'))),
+      ...(on ? [
+        h('fieldset', {}, h('legend', {}, 'Ask before'),
+          h('div', { class: 'checks' }, data.kinds.map((k) => h('label', { class: 'check' },
+            h('input', { type: 'checkbox', checked: k.on, disabled: k.fixed, onchange: () => change({ kinds: data.kinds.filter((x) => (x === k ? !x.on : x.on)).map((x) => x.name) }) }),
+            h('span', {}, k.label, k.fixed && h('small', {}, 'Always. It is what guards the rest.')))))),
+        h('fieldset', {}, h('legend', {}, 'Patterns of your own'),
+          list('ask', 'Ask about these as well', 'One regular expression per line. A command with it anywhere is asked about.'),
+          list('allow', 'Never ask about these', 'One regular expression per line. It has to cover the whole command.')),
+      ] : []));
+  };
+  put();
+  return [h('section', {},
+    h('h1', {}, 'Ask before something dangerous'),
+    h('p', { class: 'soft' }, data.isHub
+      ? 'Before a command goes to a machine. A machine can ask on its own as well: that is set there.'
+      : `Clients have to wait for your yes: all of them, also those on this machine that start the server themselves. After ${data.waitSeconds ?? 80} seconds they are told to come back, and your yes still counts for 10 minutes.`),
+    box, said,
+    h('p', { class: 'soft small' }, 'It reads the commands and stops mistakes. It is no wall against a client that runs commands and wants to hide one: for that, give it fewer permissions.')),
+  h('section', { id: 'let-through', hidden: true }, h('h2', {}, 'Let through for now'), h('div', { class: 'card', id: 'grants' }))];
+}
+
+async function trial(e) {
+  const button = e.target;
+  button.disabled = true;
+  button.textContent = 'Answer the question…';
+  try {
+    const { answer } = await call('trial', {});
+    tell(answer ? 'It works' : 'No answer came', answer ? `You said ${answer.yes ? 'yes' : 'no'} ${answer.by === 'Telegram' ? 'on Telegram' : 'here'}.` : 'Nothing was pressed within 45 seconds.');
+  } catch (err) { if (err.status !== 401) tell('It did not work', err.message); }
+  button.disabled = false;
+  button.textContent = 'Try it';
+}
+
+/** Two steps: the token, and a message to the bot, so that it knows who is to be asked. */
+function connectBot(done) {
+  const token = h('input', { id: 'b-token', type: 'password', autocomplete: 'off', spellcheck: 'false' });
+  const error = h('p', { class: 'error', role: 'alert' });
+  const next = h('button', { class: 'main' }, 'Next');
+  dialog(h('form', {
+    onsubmit: async (e) => {
+      e.preventDefault();
+      next.disabled = true;
+      error.textContent = '';
+      let begun;
+      try { begun = await call('pair', { token: token.value }); } catch (err) { error.textContent = err.message; next.disabled = false; return; }
+      const here = h('div', { class: 'stack' },
+        h('h2', {}, `Now write to @${begun.name}`),
+        h('p', {}, 'Open this on the device where you have Telegram and press Start:'),
+        copyable(begun.link),
+        h('p', {}, 'or send the bot this number:'),
+        copyable(begun.code),
+        h('p', { class: 'soft', role: 'status' }, 'Waiting for your message. Whoever sends it is the one who will be asked.'),
+        h('div', { class: 'tools' }, h('a', { class: 'button', href: begun.link, target: '_blank', rel: 'noreferrer' }, 'Open Telegram here'), closeButton('Cancel')));
+      dialog(here);
+      while (here.isConnected && $('dialog').open) {
+        let out;
+        try { out = await call('paired', { code: begun.code }); } catch (err) { if (here.isConnected && err.status !== 401) tell('It did not work', err.message); return; }
+        if (out.waiting) continue;
+        state = out.state;
+        done(out.approvals);
+        draw();
+        if (here.isConnected) tell('Connected', `${out.who} will be asked on Telegram.`);
+      }
+    },
+  },
+  h('h2', {}, 'Connect a Telegram bot'),
+  h('ol', {}, h('li', {}, 'In Telegram, write /newbot to @BotFather and follow it.'), h('li', {}, 'It ends with a token. Paste it here.')),
+  h('div', { class: 'field' }, h('label', { for: 'b-token' }, 'Token'), token, h('p', { class: 'soft small' }, 'Take a bot for this alone. The commands you are asked about go through Telegram, as every message to a bot does.')),
+  error,
+  h('div', { class: 'tools' }, closeButton('Cancel'), next)));
+  token.focus();
+}
+
+function drawGrants() {
+  if (!$('grants')) return;
+  const { grants } = state.approvals;
+  $('let-through').hidden = !grants.length;
+  syncRows($('grants'), grants, (g) => g.id, 'Nothing.', (g) => {
+    const line = h('p', { class: 'soft small' });
+    return [
+      h('li', {}, h('div', {}, h('p', { class: 'title' }, `${nameOf(g)}${g.machine ? ` on ${g.machine}` : ''}`), line),
+        h('button', { type: 'button', onclick: () => act('endgrant', { id: g.id }) }, 'Ask again')),
+      () => { line.textContent = `${g.kinds.join(', ')} · for another ${span(Math.max(0, g.until - Date.now()))}`; },
+    ];
+  });
 }
 
 // ---------------------------------------------------------------- activity
@@ -861,7 +1041,7 @@ function showError(root, err) {
 
 // ------------------------------------------------------------ putting it up
 
-const views = { activity, changes: changesView, machines: machinesView, access, settings };
+const views = { activity, changes: changesView, machines: machinesView, access, approvals, settings };
 let current = null;
 
 async function show(name) {
@@ -884,7 +1064,10 @@ function draw() {
   if (said.textContent !== $('notices').textContent) $('notices').replaceChildren(...said.childNodes);
   if (!state) return;
   $('machine').textContent = state.machine;
-  document.title = `${state.blockedSince ? 'Stopped · ' : ''}TerminalMCP ${state.isHub ? '' : 'on '}${state.machine}`;
+  drawAsking();
+  drawGrants();
+  const waiting = state.approvals.open.length;
+  document.title = `${waiting ? `(${waiting}) ` : ''}${state.blockedSince ? 'Stopped · ' : ''}TerminalMCP ${state.isHub ? '' : 'on '}${state.machine}`;
   $('block').hidden = Boolean(state.blockedSince) || !session;
   $('nav-changes').hidden = !state.undo;
   $('nav-machines').hidden = !state.isHub;

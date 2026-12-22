@@ -11,7 +11,9 @@ import { VarStore } from './vars.js';
 import { JobManager } from './jobs.js';
 import { authHome } from './home.js';
 import { Monitor } from './monitor.js';
+import { blockCommand } from './block.js';
 import { drain, killRuns } from './running.js';
+import { Approvals } from './approvals.js';
 import { History } from './undo.js';
 import { ToolView } from './view.js';
 
@@ -100,6 +102,16 @@ export class Server {
     this.instructions = INSTRUCTIONS;
     this.monitor = new Monitor();
     this.history = cfg.undo?.enabled ? new History({ ...cfg.undo, dir: join(authHome(), 'undo'), log }) : null;
+    this.approvals = new Approvals({
+      home: authHome(), log,
+      command: blockCommand(),
+      from: () => this.cfg.cwd ?? process.cwd(),
+      told: ({ what, q, by }) => {
+        const text = q.commands.map((c) => c.text).join('; ').slice(0, 500);
+        this.monitor.note({ user: 'owner', client: by ?? '', tool: null, summary: `${what}: ${text}`, ok: what === 'allowed' });
+        this.local?.audit({ event: `approval_${what}`, by, user: q.user, client: q.client, ...(q.machine ? { machine: q.machine } : {}), command: text });
+      },
+    });
     // Variables and jobs, by account.
     this.workspaces = new Map();
     // Toolsets, by account and permissions.
@@ -110,7 +122,7 @@ export class Server {
     this.vars = local.vars;
     // The active toolset depends on cfg.tools, so it is built per server
     // rather than being a module-level constant.
-    this.local = new ToolView({ cfg, plugins, workspace: local, monitor: this.monitor, history: this.history });
+    this.local = new ToolView({ cfg, plugins, workspace: local, monitor: this.monitor, history: this.history, approvals: this.approvals });
     this.tools = this.local.tools;
     this.handlers = this.local.handlers;
     this.toolGroups = this.local.toolGroups;
@@ -201,6 +213,7 @@ export class Server {
       principal,
       monitor: this.monitor,
       history: this.history,
+      approvals: this.approvals,
       privateDirs: this.privateDirs,
     });
     if (this.views.size >= MAX_VIEWS) this.views.delete(this.views.keys().next().value);

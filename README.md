@@ -1082,6 +1082,67 @@ page shows nothing.
 Authentication turned on there applies at once, without a restart. `--no-panel`
 leaves it out.
 
+### Asking you first
+
+```bash
+node bin/terminalmcp.js approvals panel        # in the panel
+node bin/terminalmcp.js approvals telegram     # on Telegram, wherever you are
+node bin/terminalmcp.js approvals panel telegram   # in both; the first answer counts
+node bin/terminalmcp.js approvals off
+```
+
+Before something dangerous is done, the client has to wait for your yes. You see
+the command as it will run, with the variables filled in, the folder, who wants
+it and why it is asked about, and answer **allow once**, **refuse**, or **allow
+this kind for an hour** (for that client only). It is off until you choose it:
+here, in the panel under *Approvals*, or at the end of `setup`.
+
+| Kind | For example |
+| --- | --- |
+| `delete` | `rm`, `find -delete`, `Remove-Item`, `rsync --delete`. Not what a build makes again (`node_modules`, `dist`, …), nor temporary files. |
+| `admin` | `sudo`, `su`, `runas` |
+| `git` | `push --force`, `reset --hard`, `clean -f`, `branch -D`, `checkout .` |
+| `data` | `DROP TABLE`, `migrate:fresh`, `docker compose down -v` |
+| `system` | shutting down, stopping services, disks, users, the firewall |
+| `outward` | `npm publish`, `terraform apply`, `kubectl delete`, deploys |
+| `remote` | <code>curl … &#124; sh</code>, an encoded command, a program whose name is only known when it runs |
+| `self` | TerminalMCP's own settings, keys and approvals. Always asked about. |
+
+- **It holds for every client**, also for one that starts the server itself over
+  stdio, and it is looked at where a command starts: in a `shell_bulk`, in the
+  background, in the `git` and `pkg` tools, in what is typed into a running shell.
+- **A plan is asked about once.** What can be seen in a `shell_bulk` or
+  `tool_bulk` before it starts is one question, before the first step. What only
+  shows later is asked about then.
+- **No answer is no.** After 80 seconds the client is told that nothing was run,
+  and to come back. Your yes still counts if it comes within 10 minutes: the very
+  same call then goes through, once.
+- **Deleting with `fs_op` is not asked about**, because it can be undone. When it
+  cannot — undo is off, or the folder is too large to keep — it is.
+- `--kinds delete,git` asks about those only. `ask` and `allow` in
+  `~/.terminalmcp/approvals.json`, or in the panel, are patterns of your own.
+- The stop button takes back every question and every permission.
+- If the settings are damaged, what is dangerous does not run.
+- Without a browser: `approvals` lists what is waiting, `approvals allow <id>`
+  or `refuse <id>` answers it. `approvals test` tries the whole way.
+
+**Telegram** needs a bot, which @BotFather makes in a minute; the command and the
+panel say how to connect it. Only the account that sent the code can answer. Give
+it a bot of its own: two programs cannot read the messages of the same bot, so
+not the one of the `telegram` plugin. The commands you are asked about go through
+Telegram's servers, without the values of secret variables. Nothing has to be
+reachable from outside for it.
+
+A hub asks before a command goes to a machine (`hub approvals`), a machine asks
+on its own as well if it is told to.
+
+**What this is not.** It reads commands and recognises what is usually dangerous.
+That stops mistakes, haste and most of what a web page may talk a model into. It
+does not stop a client that has `shell` or `desktop` and sets out to deceive: that
+can write a script first and run it, or act under another name, on the account
+that keeps the approvals as well. Whoever must not be able to do something needs
+fewer permissions, or an account of their own.
+
 ### Start with the computer
 
 ```bash
@@ -1153,7 +1214,7 @@ A server started with `--http` stays connected to the hub as well.
 The hub always asks for a login, and keeps its settings, keys and panel apart
 from those of a server on the same computer (`~/.terminalmcp/hub`). Everything
 that works on a server works on it with `hub` in front: `hub key`, `hub block`,
-`hub service`. A machine leaves with `leave`, or is taken out with `hub remove`.
+`hub approvals`, `hub service`. A machine leaves with `leave`, or is taken out with `hub remove`.
 
 #### A public URL, without touching the router
 
@@ -1348,7 +1409,7 @@ HTTP: `--http`, `--host`, `--port`, `--path`, `--no-cors`, `--allowed-origin`,
 `--strict-sessions`, `--sse-replies`, `--max-body-bytes`, `--tunnel`,
 `--no-tunnel`, `--no-auth`, `--panel-port`, `--no-panel`.
 
-Commands: `setup`, `key create|list|revoke`, `panel`, `block`, `unblock`, `undo`, `service`,
+Commands: `setup`, `key create|list|revoke`, `panel`, `block`, `unblock`, `approvals`, `undo`, `service`,
 `hub …`, `join`, `agent`, `leave`, `--doctor`, `--print-config`, `--list-tools`, `--help`, `--version`.
 
 ### Environment variables
@@ -1460,6 +1521,8 @@ operator decision rather than an error to route around. Guardrails apply
 uniformly: a `git` write and a `pkg` install pass through the same gates as
 `shell_exec`, not around them.
 
+These refuse outright. To be asked instead, see [Asking you first](#asking-you-first).
+
 ### Handling of secrets
 
 A variable marked `secret: true` is usable via `${vars.…}` but never returned:
@@ -1488,6 +1551,10 @@ src/setup.js              `terminalmcp setup` and `terminalmcp key`
 src/monitor.js            calls in progress, recent events, stopping one
 src/running.js            every process that was started, and the checkpoint before each
 src/block.js              the owner's stop button
+src/danger.js             taking a command apart, and what in it is dangerous
+src/approvals.js          asking the owner: questions, answers, Telegram
+src/approve.js            where every command passes on its way out
+src/approvals-setup.js    `terminalmcp approvals`, and the question in setup
 src/panel/                the panel: its own listener, and the page
 src/service.js            starting at login, and the supervisor that keeps it up
 src/undo.js               copies of what the file tools change, and putting them back
@@ -1525,7 +1592,7 @@ src/tools/*.js            one module per tool group
 skills/terminalmcp/       the skill that teaches a model to use it well
 ```
 
-Roughly 26,000 lines of source, 7,000 lines of tests, zero dependencies.
+Roughly 30,000 lines of source, 8,600 lines of tests, zero dependencies.
 
 ### Implementation notes
 
@@ -1576,7 +1643,7 @@ quietly disappear:
 ## Testing
 
 ```bash
-npm test                 # 1604 assertions
+npm test                 # 1754 assertions
 npm run test:smoke       # stdio protocol, exec, jobs, bulk, files, profiles (102)
 npm run test:guards      # guardrails: readOnly, allowedRoots, deny*         (14)
 npm run test:tools       # extended tools: search, git, fs, archive, bulk   (172)
@@ -1587,10 +1654,11 @@ npm run test:input       # the input tool: real clicks and keys, witnessed by xe
 npm run test:plugins     # loader + fivem, discord, telegram vs mocks       (183)
 npm run test:browser     # a real browser: 32 actions end to end, downloads  (130)
 npm run test:http        # HTTP transport: streamable, legacy SSE, tunnel     (85)
-npm run test:auth        # keys, the OAuth flow, permissions, isolation      (191)
+npm run test:auth        # keys, the OAuth flow, permissions, isolation      (192)
 npm run test:panel       # the panel, the stop button, the service           (93)
 npm run test:hub         # several machines, a bad line, a hub gone bad       (120)
 npm run test:undo        # every file tool there and back, random runs of them (133)
+npm run test:approvals   # 230 commands, the questions, Telegram, a hub       (149)
 ```
 
 The tests spawn the **real server** and speak MCP to it — over stdio for the

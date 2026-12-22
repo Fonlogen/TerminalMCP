@@ -8,6 +8,7 @@
 import { existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { runArgv } from '../exec.js';
+import { mayRun } from '../approve.js';
 import { PolicyError, isInside, realPathOf, resolveSafePath, assertCommandAllowed } from '../guards.js';
 import { shapeOutput, truncateMiddle, ms } from '../format.js';
 
@@ -180,7 +181,7 @@ export function createHandlers({ cfg }) {
   async function git(p, args, { write = false, timeout } = {}) {
     const cwd = resolveSafePath(cfg, p.cwd ?? '.', { forWrite: write });
     // Respect the same policy gates as shell_exec: a git write IS a mutation.
-    if (write) assertCommandAllowed(cfg, `git ${args.join(' ')}`);
+    if (write) await mayRun(cfg, { command: `git ${args.join(' ')}`, argv: ['git', ...args], cwd: p.cwd });
 
     const run = await runArgv(cfg, {
       file: 'git',

@@ -138,6 +138,9 @@ export const DEFAULTS = {
     cors: true,
     strictSessions: false,
     sseReplies: false,
+    // An answer that takes longer than this is sent as a stream, to clients
+    // that take one, so that a tunnel does not give up on a silent connection.
+    slowReplyMs: 20000,
     // Web pages that may call this server from a browser, as origins
     // ("https://app.example.com"). Pages on this machine always may; "*" lets
     // in every site the browser visits, which with authentication off means

@@ -31,6 +31,8 @@ import { META, SERVER_NAME, SERVER_VERSION, STATELESS_PROTOCOLS, isStateless, lo
 import { isLoopbackName } from './auth/store.js';
 
 const SSE_KEEPALIVE_MS = 15000;
+/** Null, after a while. */
+const slow = (ms) => new Promise((r) => { setTimeout(r, ms, null).unref(); });
 const SESSION_IDLE_MS = 30 * 60 * 1000;
 
 export const HTTP_DEFAULTS = {
@@ -51,6 +53,7 @@ export const HTTP_DEFAULTS = {
   // nothing. Turn it on behind a proxy that cuts idle responses, so keepalive
   // comments can flow while a long command runs.
   sseReplies: false,
+  slowReplyMs: 20000,
   allowedOrigins: [],
 };
 
@@ -464,8 +467,13 @@ export function serveHttp(server, options = {}) {
           accept === '' || accept.includes('application/json') || accept.includes('*/*');
         const useSse = acceptsSse && (!acceptsJson || opts.sseReplies);
 
-        if (!useSse) {
-          const replies = await dispatch(messages, session, principal);
+        const working = dispatch(messages, session, principal);
+        // One that takes long, because of what it does or because the owner is
+        // being asked, becomes a stream after all: a tunnel gives up on a
+        // connection on which nothing has come for a minute and a half.
+        const quick = useSse ? null : await (acceptsSse ? Promise.race([working, slow(opts.slowReplyMs)]) : working);
+        if (quick) {
+          const replies = quick;
           const body = Array.isArray(parsed) ? replies : replies[0];
           sendJson(res, stateless ? statusOf(body) : 200, body, { ...cors, ...sessionHeader });
           return;
@@ -487,13 +495,12 @@ export function serveHttp(server, options = {}) {
           if (!res.writableEnded) res.write(': keepalive\n\n');
         }, SSE_KEEPALIVE_MS);
         let closed = false;
-        req.on('close', () => {
+        res.on('close', () => {
           closed = true;
           clearInterval(keepalive);
         });
 
-        const replies = await dispatch(messages, session, principal);
-        clearInterval(keepalive);
+        const replies = await working.finally(() => clearInterval(keepalive));
         if (!closed) {
           for (const reply of replies) writeSse(res, 'message', reply);
           endQuietly(res);

@@ -8,6 +8,8 @@ import { userInfo } from 'node:os';
 import { existsSync, statSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
 import process from 'node:process';
+import { Approvals } from './approvals.js';
+import { approvalsFromSetup, askApprovals, describeApprovals } from './approvals-setup.js';
 import { LEVELS, labelOf, expandLevels, normaliseMachines, parseLevels } from './access.js';
 import { overlaps } from './guards.js';
 import { Provider, providerInfo } from './auth/providers.js';
@@ -31,7 +33,7 @@ class Prompter {
     });
     this.rl.on('close', () => {
       this.closed = true;
-      this.waiting?.reject(new Error('Setup was interrupted; nothing was saved.'));
+      this.waiting?.reject(new Error('Interrupted; nothing was saved.'));
     });
   }
 
@@ -45,7 +47,7 @@ class Prompter {
       const line = this.lines.length
         ? this.lines.shift()
         : await new Promise((ok, no) => {
-          if (this.closed) no(new Error('Setup was interrupted; nothing was saved.'));
+          if (this.closed) no(new Error('Interrupted; nothing was saved.'));
           else this.waiting = { resolve: ok, reject: no };
         });
       return line.trim() || String(fallback ?? '');
@@ -87,6 +89,12 @@ class Prompter {
   }
 
   close() { this.rl.removeAllListeners('close'); this.rl.close(); }
+}
+
+/** One question on its own. */
+export async function askOnce(question, options, { input = process.stdin, output = process.stdout } = {}) {
+  const ask = new Prompter(input, output);
+  try { return await ask.ask(question, options); } finally { ask.close(); }
 }
 
 /** How this was started, so that what is printed can be pasted. */
@@ -567,13 +575,17 @@ export function keyInstructions(secret, url) {
 export async function runSetup({ store, args = {}, input = process.stdin, output = process.stdout, fetch: fetchImpl }) {
   const say = (line = '') => output.write(`${line}\n`);
   const tools = { say, fetch: fetchImpl };
+  const approvals = new Approvals({ home: store.home, command: store.command });
   let answers;
+  let asking;
   if (args.yes || args.disable) {
     answers = await fromOptions(args, store, tools);
+    asking = await approvalsFromSetup(args, approvals, say);
   } else {
     const ask = new Prompter(input, output);
     try {
       answers = await interview(ask, store, tools);
+      asking = await askApprovals(ask, approvals, say);
     } finally {
       ask.close();
     }
@@ -584,10 +596,12 @@ export async function runSetup({ store, args = {}, input = process.stdin, output
   validateSettings(settings);
   // Replace, not merge: what was removed in the interview has to go.
   const saved = store.saveSettings(settings);
+  if (asking) approvals.save(asking);
 
   say();
   say(`Saved in ${store.settingsFile}`);
   for (const line of describeSettings(saved, store)) say(`  ${line}`);
+  say(`  You are ${describeApprovals(approvals)}`);
   if (!saved.enabled) {
     say();
     say('Over HTTP, whoever can reach the port has a shell on this machine.');

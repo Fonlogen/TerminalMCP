@@ -19,9 +19,11 @@ import { hostname } from 'node:os';
 import { join } from 'node:path';
 import process from 'node:process';
 import { LEVELS, labelOf } from '../access.js';
+import { Approvals, CHANNELS, finishPairing, startPairing } from '../approvals.js';
 import { providerInfo } from '../auth/providers.js';
 import { PROVIDER_NAMES } from '../auth/store.js';
 import { blockedSince, setBlocked } from '../block.js';
+import { KINDS } from '../danger.js';
 import { applyForm, callbackUrls, lookupAccount } from '../setup.js';
 import { isPureUndo, visible } from '../undo.js';
 
@@ -33,6 +35,8 @@ const TICKET_MS = 2 * 60 * 1000;
 const SESSION_MS = 12 * 60 * 60 * 1000;
 const MAX_BODY = 256 * 1024;
 const KEEPALIVE_MS = 15000;
+/** Questions come from other processes as well, so they are looked for. */
+const LOOK_MS = 400;
 
 const FILES = {
   '/': ['index.html', 'text/html; charset=utf-8'],
@@ -191,7 +195,7 @@ function settingsForPage(store) {
  * about it that this module cannot know.
  */
 export async function startPanel({
-  store, server = null, machines = null, history = server?.history ?? null, status = () => ({}), port = PANEL_PORT, httpPort = null, log = () => {}, restart = null, fetch: fetchImpl,
+  store, server = null, machines = null, history = server?.history ?? null, approvals = server?.approvals ?? new Approvals({ home: store.home, command: store.command, log: (text) => log(text) }), status = () => ({}), port = PANEL_PORT, httpPort = null, log = () => {}, restart = null, fetch: fetchImpl,
 }) {
   const key = panelKey(store);
   const usedTickets = new Map();
@@ -217,6 +221,36 @@ export async function startPanel({
     })))
     : []);
 
+  /** What is waiting for the owner, and what they have let through. */
+  const asking = () => {
+    let on = true;
+    let broken = null;
+    try { on = Boolean(approvals.settings()?.channels.length); } catch (err) { broken = err.message; }
+    return {
+      on,
+      problem: broken,
+      open: approvals.pending().map(({ id, at, until, client, user, machine, tool, commands, kinds, test }) => ({ id, at, until, client, user, machine, tool, commands, kinds, test })),
+      grants: approvals.grants().map(({ id, until, client, user, machine, kinds }) => ({ id, until, client, user, machine, kinds })),
+    };
+  };
+  const approvalsForPage = () => {
+    let s = null;
+    try { s = approvals.settings(); } catch { /* said in the state; saving here replaces it */ }
+    return {
+      channels: s?.channels ?? [],
+      kinds: Object.entries(KINDS).map(([name, label]) => ({ name, label, on: s ? s.kinds.includes(name) : true, fixed: name === 'self' })),
+      telegram: s?.telegram ? { bot: s.telegram.bot, who: s.telegram.who } : null,
+      ask: s?.ask ?? [],
+      allow: s?.allow ?? [],
+      waitSeconds: s?.waitSeconds ?? null,
+      isHub: store.hub,
+      file: approvals.file,
+    };
+  };
+  const currentApprovals = () => { try { return approvals.settings() ?? {}; } catch { return {}; } };
+  // A bot whose owner has not written to it yet, by the code it waits for.
+  let pairing = null;
+
   const state = () => {
     let settings = null;
     let problem = null;
@@ -232,6 +266,7 @@ export async function startPanel({
       canRestart: Boolean(restart),
       problem,
       blockedSince: blockedSince(),
+      approvals: asking(),
       configured: settings !== null,
       required: settings?.enabled ?? false,
       localUrl: `${store.localUrl}/mcp`,
@@ -350,6 +385,56 @@ export async function startPanel({
       note('changed the settings');
       return { notes, settings: settingsForPage(store), state: state() };
     },
+    answer({ id: which, yes, hour }) {
+      if (typeof yes !== 'boolean') throw new Problem(400, '"yes" must be true or false.');
+      if (!approvals.answer(which, { yes, hour: hour === true, by: 'panel' })) throw new Problem(404, 'That is over already.');
+      return state();
+    },
+    endgrant({ id: which }) {
+      if (!approvals.endGrant(which)) throw new Problem(404, 'That is over already.');
+      note('asks again about what was let through');
+      return state();
+    },
+    approvals({ channels, kinds, ask, allow }) {
+      const before = currentApprovals();
+      const lines = (v) => v.map((x) => String(x).trim()).filter(Boolean);
+      if (channels !== undefined && (!Array.isArray(channels) || !channels.every((c) => CHANNELS.includes(c)))) throw new Problem(400, 'Unknown place to ask.');
+      for (const [field, v] of [['ask', ask], ['allow', allow]]) if (v !== undefined && !Array.isArray(v)) throw new Problem(400, 'A list is needed.', field);
+      try {
+        approvals.save({ ...before, ...(channels ? { channels } : {}), ...(kinds ? { kinds } : {}), ...(ask ? { ask: lines(ask) } : {}), ...(allow ? { allow: lines(allow) } : {}) });
+      } catch (err) {
+        throw new Problem(400, err.message, ask ? 'ask' : allow ? 'allow' : 'channels');
+      }
+      note('changed what is asked about');
+      return { approvals: approvalsForPage(), state: state() };
+    },
+    async pair({ token }) {
+      const given = String(token ?? '').trim();
+      if (!given) throw new Problem(400, 'Paste the token that @BotFather gave you.', 'token');
+      const { apiBase } = currentApprovals().telegram ?? {};
+      const bot = { token: given, ...(apiBase ? { apiBase } : {}) };
+      let begun;
+      try { begun = await startPairing(bot); } catch (err) { throw new Problem(400, err.message, 'token'); }
+      pairing = { ...begun, saved: bot };
+      return begun;
+    },
+    /** Asked again and again while the page waits for the owner to write to the bot. */
+    async paired({ code }) {
+      const p = pairing;
+      if (!p || p.code !== code) throw new Problem(404, 'Start again.');
+      const found = await finishPairing(p.saved, p.code, 20000);
+      if (!found || pairing !== p) return { waiting: true };
+      pairing = null;
+      const before = currentApprovals();
+      approvals.save({ ...before, channels: [...new Set([...before.channels ?? [], 'telegram'])], telegram: { ...p.saved, bot: p.name, ...found } });
+      note(`will ask ${found.who} on Telegram`);
+      return { who: found.who, approvals: approvalsForPage(), state: state() };
+    },
+    async trial() {
+      let answer;
+      try { answer = await approvals.test(45000); } catch (err) { throw new Problem(400, err.message); }
+      return { answer };
+    },
     restart() {
       if (!restart) throw new Problem(409, 'This server was not started as a service, so nothing would start it again.');
       setTimeout(restart, 200);
@@ -377,6 +462,19 @@ export async function startPanel({
     return Boolean(m) && check(key, 'session', m[1]) !== null;
   };
 
+  // While a page is open, tell it at once when there is something to answer.
+  let seen = '';
+  let looking = null;
+  const look = () => {
+    looking ??= setInterval(() => {
+      if (!streams.size) { clearInterval(looking); looking = null; return; }
+      const now = [...approvals.pending(), ...approvals.grants()].map((x) => x.id).join();
+      if (now === seen) return;
+      seen = now;
+      for (const s of streams) s.write('{"type":"asking"}\n');
+    }, LOOK_MS).unref();
+  };
+
   /** One JSON document per line, for as long as the page is open. */
   const stream = (req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/x-ndjson', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
@@ -385,6 +483,7 @@ export async function startPanel({
     const stop = monitor?.subscribe(write);
     const timer = setInterval(() => res.write('\n'), KEEPALIVE_MS);
     streams.add(res);
+    look();
     req.on('close', () => { clearInterval(timer); stop?.(); streams.delete(res); });
   };
 
@@ -417,6 +516,7 @@ export async function startPanel({
 
       if (req.method === 'GET' && path === '/api/state') { send(res, 200, state()); return; }
       if (req.method === 'GET' && path === '/api/settings') { send(res, 200, settingsForPage(store)); return; }
+      if (req.method === 'GET' && path === '/api/approvals') { send(res, 200, approvalsForPage()); return; }
       if (req.method === 'GET' && path === '/api/events') { stream(req, res); return; }
       const action = path.slice(5);
       if (req.method !== 'POST' || !Object.hasOwn(actions, action)) throw new Problem(404, 'Not found.');

@@ -8,8 +8,9 @@ import { createReadStream } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { basename, dirname, join } from 'node:path';
 import process from 'node:process';
+import { isAsking, mayDo } from '../approve.js';
 import { isInside, realPathOf, resolveSafePath } from '../guards.js';
-import { didMove, discard, isCaseChange, makeDir, willChangeMode, willCreateTree, willPut, willWrite } from '../undo.js';
+import { didMove, discard, isCaseChange, makeDir, willChangeMode, whyLost, willCreateTree, willPut, willWrite } from '../undo.js';
 import { walk, walkAll } from '../walk.js';
 import { truncateMiddle } from '../format.js';
 
@@ -74,6 +75,12 @@ async function hashFile(path, algorithm) {
     s.on('data', (c) => h.update(c));
     s.on('end', () => resolve(h.digest('hex')));
   });
+}
+
+/** Deleting can be undone, so it is not asked about. Where it cannot, it is. */
+async function mayLose(path) {
+  const why = isAsking() ? await whyLost(path) : null;
+  if (why) await mayDo(`delete ${path}`, 'delete', `deletes for good: ${why}`);
 }
 
 export function createHandlers({ cfg }) {
@@ -173,9 +180,11 @@ export function createHandlers({ cfg }) {
               );
             }
             const { items } = await walkAll(src, { showHidden: true, maxDepth: 64, maxEntries: 100000 });
+            await mayLose(src);
             const kept = await discard(src);
             return `deleted directory ${src} (${items.length} file(s))${kept ? ', kept for undo' : ''}`;
           }
+          await mayLose(src);
           const kept = await discard(src);
           return `deleted ${src} (${humanBytes(st.size)})${kept ? ', kept for undo' : ''}`;
         }

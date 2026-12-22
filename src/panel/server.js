@@ -252,6 +252,10 @@ export async function startPanel({
   // A bot whose owner has not written to it yet, by the code it waits for.
   let pairing = null;
 
+  const sessions = () => (server
+    ? [...server.workspaces].flatMap(([user, ws]) => ws.sessions.list().map((s) => ({ ...s, user, cwd: ws.vars.scrub(s.cwd) })))
+    : []);
+
   const state = () => {
     let settings = null;
     let problem = null;
@@ -274,6 +278,7 @@ export async function startPanel({
       people: [...people],
       calls: monitor?.running() ?? [],
       jobs: jobs(),
+      sessions: sessions(),
       // In the order they came, so that the list holds still.
       clients: monitor ? [...monitor.clients.values()].reverse() : [],
       keys: tokens.map(({ hash: _, ...t }) => t),
@@ -318,6 +323,10 @@ export async function startPanel({
           return state();
         }
       }
+      throw new Problem(404, 'That is already over.');
+    },
+    endsession({ id: which }) {
+      for (const ws of server?.workspaces.values() ?? []) if (ws.sessions.end(which)) return state();
       throw new Problem(404, 'That is already over.');
     },
     changes() {

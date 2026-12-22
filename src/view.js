@@ -62,10 +62,11 @@ export class ToolView {
     this.trusted = trusted;
     this.jobs = corner.jobs;
     this.vars = corner.vars;
+    this.sessions = corner.sessions;
 
     const toolset = buildToolset(
       cfg.tools,
-      { cfg: this.cfg, jobs: this.jobs, vars: this.vars, owner: this.owner, server: this },
+      { cfg: this.cfg, jobs: this.jobs, vars: this.vars, sessions: this.sessions, owner: this.owner, server: this },
       plugins.groups,
     );
     this.handlers = toolset.handlers;

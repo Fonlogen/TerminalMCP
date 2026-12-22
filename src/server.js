@@ -9,6 +9,7 @@ import { stopAllWatchers } from './tools/watch.js';
 import { killBrowserSync } from './tools/browser.js';
 import { VarStore } from './vars.js';
 import { JobManager } from './jobs.js';
+import { Sessions } from './sessions.js';
 import { authHome } from './home.js';
 import { Monitor } from './monitor.js';
 import { blockCommand } from './block.js';
@@ -86,6 +87,8 @@ const MAX_VIEWS = 256;
 // there are limits: on how many at a time, and on what they keep here together.
 const MAX_HUB_USERS = 200;
 const HUB_SHARE = 8;
+/** And what the shell sessions of all of them may come to. */
+const HUB_SESSIONS_BYTES = 64 * 1024 * 1024;
 /** Whether an account, or the owner of a job or a watcher, came through a hub. */
 export const viaHub = (user) => String(user).startsWith('hub:');
 
@@ -169,7 +172,7 @@ export class Server {
   _makeRoom() {
     const users = [...this.workspaces.keys()].filter(viaHub);
     if (users.length < MAX_HUB_USERS) return;
-    const busy = new Set(this._hubSpaces().filter(({ space }) => space.vars.map.size || space.jobs.list().some((j) => j.run.running)).map(({ user }) => user));
+    const busy = new Set(this._hubSpaces().filter(({ space }) => space.vars.map.size || space.sessions.list().length || space.jobs.list().some((j) => j.run.running)).map(({ user }) => user));
     const idle = users.find((user) => !busy.has(user));
     if (idle === undefined) throw new Error('Too many accounts have variables or jobs on this machine through the hub.');
     this.workspaces.delete(idle);
@@ -181,6 +184,7 @@ export class Server {
     return {
       owner,
       jobs: new JobManager(cfg),
+      sessions: new Sessions(cfg, viaHub(owner) ? { max: 8, room: () => HUB_SESSIONS_BYTES - this._hubSpaces().reduce((n, { space }) => n + space.sessions.bytes(), 0) } : {}),
       vars: new VarStore({
         varsFile,
         persistSecrets: cfg.persistSecrets,

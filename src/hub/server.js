@@ -504,6 +504,7 @@ function questionOf(body, tool) {
     cwd: text(c?.cwd, oneLine),
     shell: text(c?.shell, oneLine),
     env: text(c?.env, asWritten),
+    uses: text(c?.uses, asWritten),
     input: text(c?.input, asWritten),
     ...(c?.inputIs === 'With' ? { inputIs: 'With' } : {}),
     into: text(c?.into, oneLine),

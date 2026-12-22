@@ -344,6 +344,9 @@ async function joining(dir, port) {
 
   console.log('\n--- one address ---');
   const H = (n, a) => tool(port, boss, n, a);
+  const begun = await H('shell_exec', { command: 'KEPT=yes; cd /', session: 'new', machine: 'first' });
+  const kept = /session=(\w+)/.exec(begun.text)?.[1];
+  check('a shell session is on the machine it was started on', (await H('shell_exec', { command: 'echo "$KEPT $PWD"', session: kept, machine: 'first' })).text.includes('yes /'), begun.text);
   const listed = (await req(port, 'POST', '/mcp', { headers: bearer(boss), body: { jsonrpc: '2.0', id: 1, method: 'tools/list' } })).json.result.tools;
   check('every tool asks for the machine', listed[0].name === 'machines' && listed.slice(1).every((t) => t.inputSchema.properties.machine) && listed.length > 20);
   let out = await H('machines');

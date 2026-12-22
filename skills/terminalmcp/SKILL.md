@@ -60,8 +60,19 @@ GOOD: shell_bulk { steps: [
       ], cwd: "app" }
 ```
 
-`cd` between calls is pointless anyway — each command gets a fresh shell. Use
-`cwd` instead.
+`cd` between calls is pointless by itself — each command gets a fresh shell. Use
+`cwd`, or a session when more than the folder has to stay:
+
+```
+shell_exec { command: "cd app && source .venv/bin/activate", session: "new" }
+  -> exit=0 14ms session=k3f9xw cwd=/home/me/app
+shell_exec { command: "pytest -x", session: "k3f9xw" }
+```
+
+A session keeps folder, variables, functions, aliases and options. Pass the name
+you were given; you cannot make one up. "There is no shell session" means that it
+has ended with the server: start a new one and set again what was set in it. For
+one or two commands, `cwd` and `env` are simpler.
 
 ## Choosing a tool
 
@@ -768,9 +779,8 @@ that is a deliberate operator setting: report it, do not try to work around it.
 
 ## Things that will bite you
 
-- Each command is a **fresh shell**: `cd`, `export` and `source` do not carry
-  over between steps or calls. Use `cwd`, `env`, or chain within one command
-  string (`cd x && make`).
+- Each command is a **fresh shell** unless it has a `session`: `cd`, `export` and
+  `source` do not carry over between calls or bulk steps otherwise.
 - `timeout_ms` kills the **whole process tree**, not just the top process.
 - Output is middle-truncated at `max_output_bytes` — raise it if you genuinely
   need the middle of a long log, or use `file_read` with `tail_lines` on a log

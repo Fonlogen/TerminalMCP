@@ -12,7 +12,7 @@ fraction of the tokens a naive tool server burns.
 
 [![Node](https://img.shields.io/badge/node-%E2%89%A5%2018-5FA04E?logo=node.js&logoColor=white)](https://nodejs.org)
 [![Dependencies](https://img.shields.io/badge/dependencies-0-success)](package.json)
-[![Tests](https://img.shields.io/badge/tests-828%20assertions-success)](test)
+[![Tests](https://img.shields.io/badge/tests-1910%20assertions-success)](test)
 [![MCP](https://img.shields.io/badge/MCP-stdio%20%2B%20HTTP-635BFF)](https://modelcontextprotocol.io)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-informational)](#compatibility)
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
@@ -284,7 +284,7 @@ One call, many commands, with real control flow. Each step supports:
 | `delay_before_ms` / `delay_after_ms` | Wait for a service to come up |
 | `assign` | Capture the output into a variable, for later steps *and* later calls |
 | `capture` | How much output to return: `full`, `head`, `tail`, `on_failure`, `none` |
-| `cwd`, `shell`, `env`, `timeout_ms`, `stdin` | Per-step overrides |
+| `cwd`, `shell`, `env`, `timeout_ms`, `stdin`, `session` | Per-step overrides |
 
 Conditions are a real (if small) expression language, evaluated by a dedicated
 parser — no `eval`, no access to arbitrary functions:
@@ -459,6 +459,37 @@ verb — `git` alone would otherwise be twenty tools, and `browser` thirty.
 | `file_edit` | Several surgical edits in one atomic call. |
 | `fs_list` | Directory listing with depth and glob filter. |
 | `shell_info` | Platform, shells, config, guardrails, active profile. |
+
+#### Shell sessions: `cd` and variables that stay
+
+Every command gets a fresh shell, which is what one wants for most. Where one
+builds on the other — a virtual environment, an `nvm use`, a folder five levels
+down — a session keeps the state:
+
+```
+shell_exec { command: "cd app && source .venv/bin/activate", session: "new" }
+  -> exit=0 14ms session=k3f9xw cwd=/home/me/app
+shell_exec { command: "pytest -x", session: "k3f9xw" }
+```
+
+It keeps the folder, variables (exported or not), functions, aliases and options,
+in bash, zsh, ksh, fish and PowerShell; a plain `sh` cannot print its functions,
+and `cmd` has only the environment. `shell_bulk` takes `session` for a whole run
+or a step, and a background job can start from one.
+
+- **There is no process behind it.** Every command is one of its own that is given
+  the state and hands it back. So a time limit, the stop button or a crash end a
+  command and not the session, `stdin` works, and nothing has to be closed.
+- **Names are given, not chosen.** `"new"` returns one. A name that is not known is
+  an error: after a restart, a command must not run in the wrong folder with none
+  of its variables.
+- One command at a time; a second one waits. What is running in the background
+  goes on, but `jobs` and `fg` do not know about it.
+- They are in memory only, one account does not see those of another, and they
+  end with the server or after a day without use. `shell_info` and the panel list
+  them.
+- With [approvals](#asking-you-first), you are shown the folder, the variables and
+  the functions that the command will find there.
 
 ### `vars` — always on
 
@@ -1574,6 +1605,8 @@ src/hub/server.js         the hub: machines, routing, who may use which
 src/hub/agent.js          a machine's side: joining, staying connected, answering
 src/exec.js               spawning, timeouts, process-tree kills, buffering
 src/jobs.js               background job registry
+src/sessions.js           shell sessions: which there are, and one command at a time
+src/shellstate*.js        what a session consists of, for each kind of shell
 src/bulk.js               sequential runner: conditions, retries, variables
 src/expr.js               the mini-language for `when` and `${...}`
 src/vars.js               variable store: TTL, caps, secrets, atomic persistence
@@ -1603,7 +1636,7 @@ src/tools/*.js            one module per tool group
 skills/terminalmcp/       the skill that teaches a model to use it well
 ```
 
-Roughly 30,000 lines of source, 10,000 lines of tests, zero dependencies.
+Roughly 32,000 lines of source, 11,000 lines of tests, zero dependencies.
 
 ### Implementation notes
 
@@ -1654,7 +1687,7 @@ quietly disappear:
 ## Testing
 
 ```bash
-npm test                 # 1854 assertions
+npm test                 # 1910 assertions
 npm run test:smoke       # stdio protocol, exec, jobs, bulk, files, profiles (102)
 npm run test:guards      # guardrails: readOnly, allowedRoots, deny*         (14)
 npm run test:tools       # extended tools: search, git, fs, archive, bulk   (172)
@@ -1667,9 +1700,10 @@ npm run test:browser     # a real browser: 32 actions end to end, downloads  (13
 npm run test:http        # HTTP transport: streamable, legacy SSE, tunnel     (85)
 npm run test:auth        # keys, the OAuth flow, permissions, isolation      (192)
 npm run test:panel       # the panel, the stop button, the service           (93)
-npm run test:hub         # several machines, a bad line, a hub gone bad       (120)
+npm run test:hub         # several machines, a bad line, a hub gone bad       (121)
 npm run test:undo        # every file tool there and back, random runs of them (134)
 npm run test:approvals   # 970 commands, the questions, Telegram, a hub       (248)
+npm run test:sessions    # what stays from one command to the next, per shell  (55 with all of them installed)
 ```
 
 The tests spawn the **real server** and speak MCP to it — over stdio for the
@@ -1769,9 +1803,9 @@ the useful thing to paste.
 
 ## Things worth knowing
 
-- **Every command runs in a fresh shell.** `cd`, `export` and `source` do not
-  carry across calls or bulk steps. Use `cwd`, `env`, or chain inside one
-  command string (`cd x && make`).
+- **Every command runs in a fresh shell** unless you give it a `session`. `cd`,
+  `export` and `source` do not carry across calls or bulk steps otherwise. Use
+  `cwd`, `env`, or chain inside one command string (`cd x && make`).
 - Output is middle-truncated at `maxOutputBytes`. Raise it if you genuinely
   need the middle of a long log, or read the log file with
   `file_read { tail_lines: n }` instead.
@@ -1800,7 +1834,6 @@ the useful thing to paste.
 ## Roadmap
 
 - Parallel step groups in `shell_bulk`
-- Persistent shell sessions (keeping `cd` / `export` state)
 - Mouse and keyboard control of the desktop, not just capture of it
 - Firefox via WebDriver BiDi, alongside CDP
 - The Discord gateway, for push delivery instead of polled `wait`

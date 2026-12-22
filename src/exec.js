@@ -8,6 +8,8 @@ import { checkpoint, trackRun } from './running.js';
 import { buildInvocation, resolveShell } from './shells.js';
 
 const IS_WIN = process.platform === 'win32';
+/** What a session may say about itself. More than is kept of it (sessions.js). */
+const MAX_SAID = 16 * 1024 * 1024;
 
 /**
  * The environment of a child process. spawn() also passes on what an object
@@ -155,10 +157,14 @@ export function startCommand(cfg, opts) {
     mode,
     name = null,
     keepStdinOpen = false,
+    // Start from the state of a session (sessions.js), and unless it is only to
+    // look at it, leave it as it is after the command.
+    session = null,
+    keepState = true,
   } = opts;
 
-  const shell = resolveShell(shellSpec ?? cfg.shell, cfg.shells);
-  const workDir = resolveCwd(cfg, cwd);
+  const shell = session ? session.shell : resolveShell(shellSpec ?? cfg.shell, cfg.shells);
+  const workDir = session ? session.folder(cwd) : resolveCwd(cfg, cwd);
   const timeout = timeoutMs === undefined || timeoutMs === null ? cfg.timeoutMs : timeoutMs;
 
   const run = new CommandRun({
@@ -175,15 +181,18 @@ export function startCommand(cfg, opts) {
   run.done = (async () => {
     let cleanup = () => {};
     try {
-      const inv = await buildInvocation(shell, command, { login: login ?? cfg.login, mode });
+      const inv = session
+        ? await session.prepare(command, { cwd, env: extraEnv, login })
+        : await buildInvocation(shell, command, { login: login ?? cfg.login, mode });
       cleanup = inv.cleanup;
       // That took a moment, and until there is a process there is nothing to kill.
       checkpoint();
 
       const child = spawn(inv.file, inv.args, {
         cwd: workDir,
-        env: childEnv(cfg, extraEnv),
-        stdio: ['pipe', 'pipe', 'pipe'],
+        env: inv.env ? Object.assign(Object.create(null), inv.env) : childEnv(cfg, extraEnv),
+        // The fourth is for what has become of the session.
+        stdio: ['pipe', 'pipe', 'pipe', ...(inv.pipe ? ['pipe'] : [])],
         detached: !IS_WIN, // own process group => killable as a tree
         windowsHide: true,
       });
@@ -194,6 +203,14 @@ export function startCommand(cfg, opts) {
       child.stderr.setEncoding('utf8');
       child.stdout.on('data', (d) => run._append('stdout', d));
       child.stderr.on('data', (d) => run._append('stderr', d));
+
+      const said = [];
+      let size = 0;
+      child.stdio[3]?.on('data', (d) => { size += d.length; if (size < MAX_SAID) said.push(d); });
+      child.stdio[3]?.on('error', () => {});
+      // Something the command has left running may hold on to it. All that is
+      // said in it has been said by the time the shell is gone.
+      if (inv.pipe) child.on('exit', () => { setTimeout(() => child.stdio[3].destroy(), 250).unref(); });
 
       child.stdin.on('error', () => {}); // EPIPE when the child exits early
       if (stdin !== null && stdin !== undefined) child.stdin.write(stdin);
@@ -226,9 +243,11 @@ export function startCommand(cfg, opts) {
       });
       if (timer) clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
+      if (session && keepState && !run.error) run.note = inv.finish(Buffer.concat(said));
     } catch (err) {
       run.error = err.message;
     } finally {
+      if (session && keepState) run.session = { id: session.id, cwd: session.cwd };
       if (run.exitCode === undefined) run.exitCode = null;
       run._settle();
       await cleanup();

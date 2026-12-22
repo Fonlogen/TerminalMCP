@@ -110,6 +110,7 @@ function wordsFor(q) {
     say(':\n');
     say(c.text, 'pre');
     if (c.env) { say('\nwith these variables:\n'); say(c.env, 'pre'); }
+    if (c.uses) { say('\nwhere the session has:\n'); say(c.uses, 'pre'); }
     if (c.input) { say(`\n${c.inputIs ?? 'It reads'}:\n`); say(c.input, 'pre'); }
   });
   return out;

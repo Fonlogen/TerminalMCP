@@ -245,6 +245,7 @@ function drawAsking() {
             c.shell && h('span', { class: 'soft' }, ', with the shell ', h('code', {}, c.shell))),
           code(c.text),
           c.env && [h('p', { class: 'soft small' }, 'with these variables'), code(c.env)],
+          c.uses && [h('p', { class: 'soft small' }, 'where the session has'), code(c.uses)],
           c.input && [h('p', { class: 'soft small' }, c.inputIs ?? 'it reads'), code(c.input)])),
         h('div', { class: 'head' }, buttons, h('div', {}, time, h('p', { class: 'more-to-see small' }, 'There is more to read: scroll.')))),
       (now) => { time.textContent = `asked ${ago(now.at)}`; },
@@ -490,6 +491,7 @@ function activity() {
   return [
     h('section', {}, h('div', { class: 'head' }, h('h2', {}, 'Running now')), h('div', { id: 'running', class: 'card' })),
     h('section', {}, h('div', { class: 'head' }, h('h2', {}, 'Clients')), h('div', { id: 'clients', class: 'card' })),
+    h('section', { id: 'sessions-part', hidden: true }, h('div', {}, h('h2', {}, 'Shell sessions'), h('p', { class: 'soft' }, 'Folder and variables that clients keep from one command to the next. Nothing runs in them in between.')), h('div', { id: 'sessions', class: 'card' })),
     h('section', {},
       h('div', { class: 'head' }, h('h2', {}, 'Log'),
         h('div', { class: 'tools' },
@@ -516,6 +518,16 @@ function drawActivity() {
         if (shown !== String(now.levels)) { shown = String(now.levels); levels.replaceChildren(now.levels ? levelTags(now.levels) : ''); }
         revoke.hidden = ![...state.keys, ...state.logins].some((k) => k.id === now.id);
       },
+    ];
+  });
+  $('sessions-part').hidden = !state.sessions.length;
+  syncRows($('sessions'), state.sessions, (x) => x.id, 'None.', (x) => {
+    const line = h('p', { class: 'soft small' });
+    const where = h('code', {});
+    return [
+      h('li', {}, h('div', {}, h('p', { class: 'title' }, x.id, ' ', h('span', { class: 'soft' }, `· ${x.shell}${x.user === 'local' ? '' : `, ${x.user.replace(/^hub:/, '')}`}`)), where, line),
+        h('button', { type: 'button', onclick: () => act('endsession', { id: x.id }) }, 'End')),
+      (now) => { where.textContent = now.cwd; line.textContent = now.busy ? 'in use' : `used ${ago(now.usedAt)}`; },
     ];
   });
   const s = state.server;

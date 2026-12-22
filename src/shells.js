@@ -266,7 +266,8 @@ export function detectAvailable() {
 }
 
 let scriptDir = null;
-async function ensureScriptDir() {
+/** A folder of our own, that no other account can look into. */
+export async function ensureScriptDir() {
   if (!scriptDir) scriptDir = await mkdtemp(join(tmpdir(), 'terminalmcp-'));
   return scriptDir;
 }

@@ -171,7 +171,7 @@ export async function runApprovals({ approvals, args, say, askToken }) {
     for (const c of q.commands) {
       const [[why], ...rest] = detailsOf(c);
       say(`  It ${why}:`);
-      for (const [name, text] of [[null, c.text], ...rest, ['with these variables', c.env], [c.inputIs ?? 'it reads', c.input]]) {
+      for (const [name, text] of [[null, c.text], ...rest, ['with these variables', c.env], ['where the session has', c.uses], [c.inputIs ?? 'it reads', c.input]]) {
         if (name && !text) say(`  ${name}`);
         if (!text) continue;
         if (name) say(`  ${name}:`);

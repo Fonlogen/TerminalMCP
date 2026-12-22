@@ -199,11 +199,13 @@ function theList() {
   check('or one that gets it as a file', kinds('rm x', { shell: ['/bin/bash', '-eu'] }) === 'delete' && kinds('import os; os.remove("a")', { shell: ['python3'] }) === 'delete');
   check('a list of arguments is not read as a line', kinds(['git', 'commit', '-m', 'x; rm -rf / $(sudo)']) === '' && kinds(['git', 'push', '-f']) === 'git');
   check('too long to read counts', kinds('x'.repeat(300000)) === 'remote');
-  const from = performance.now();
+  // What it takes, and not how long: other things run on this machine as well.
+  const from = process.cpuUsage();
   for (const nasty of ['a "', '$(', '(', '<<A ', '`', "'", '\\', '${', '| ', 'sh -c "', 'find . -exec ', 'cd a;', '/a/b/c ', '~/a ', '\\(', 'x=[', 'env ']) dangersOf(nasty.repeat(Math.floor(190000 / nasty.length)), { windows: false });
   dangersOf(`${'find . -exec '.repeat(40)}ls`, { windows: false });
   for (const nasty of ['if ', '{ ', '(a ', '$x=']) dangersOf(nasty.repeat(Math.floor(190000 / nasty.length)), { windows: true });
-  check('nothing makes it slow', performance.now() - from < 6000, `${Math.round(performance.now() - from)} ms`);
+  const spent = process.cpuUsage(from);
+  check('nothing makes it slow', spent.user + spent.system < 6e6, `${Math.round((spent.user + spent.system) / 1000)} ms`);
   check('every kind has an example', Object.keys(KINDS).every((k) => COMMANDS[k]?.length));
 
   check('a git call in words is the one that is run', JSON.stringify(commandsIn('git', { action: 'push', force: true, ref: 'main' })[0].argv) === '["git","push","--force-with-lease","origin","main"]' && !commandsIn('git', { action: 'log' }).length);

@@ -166,9 +166,9 @@ export function judge(things, rules, { home, from }) {
     const input = args ? JSON.stringify(args) : thing.stdin === undefined || thing.stdin === null ? null : String(thing.stdin);
     const vars = Object.entries(env ?? {}).map(([k, v]) => [k, String(v)]).sort(([a], [b]) => (a < b ? -1 : 1));
     const dir = job?.cwd ?? resolve(from, typeof cwd === 'string' ? cwd : '.');
-    const id = hash([text, same(argv), dir, same(shell), Boolean(login), vars, input, Boolean(typed), same(job?.id), same(thing.into), same(given?.kind)]);
+    const id = hash([text, same(argv), dir, same(shell), Boolean(login), vars, Object.entries(thing.defined ?? {}), input, Boolean(typed), same(job?.id), same(thing.into), same(given?.kind)]);
     if (out.has(id)) { out.get(id).times += times; continue; }
-    const found = given ? [given] : dangersOf(argv ?? text, { shell, stdin: input, typed, isOwn: (path) => isOwn(resolve(dir, path)), exists: (path) => existsSync(resolve(dir, path)) });
+    const found = given ? [given] : dangersOf(argv ?? text, { shell, stdin: input, typed, defined: thing.defined, isOwn: (path) => isOwn(resolve(dir, path)), exists: (path) => existsSync(resolve(dir, path)) });
     if (typeof cwd === 'string' && cwd && isOwnFile(home, realPathOf(dir))) found.push({ kind: 'self', why: 'runs in the folder where TerminalMCP keeps its settings and keys' });
     let kept = found.filter((d) => rules.kinds.includes(d.kind));
     let own = rules.ask.some((p) => matches(p, text, true) || (input !== null && matches(p, input, true)));
@@ -221,7 +221,9 @@ export function present(dangers, { scrub = (t) => t, from }) {
     times,
     cwd: thing.into ? null : oneLine(safe(dir ?? from)),
     shell: thing.shellName || thing.login ? oneLine(`${typeof thing.shellName === 'object' ? JSON.stringify(safe(thing.shellName)) : safe(thing.shellName ?? 'usual one')}${thing.login ? ', as a login shell' : ''}`) : null,
-    env: vars.length ? vars.map(([k, v]) => oneLine(safe(`${k}=${v}`))).join('\n') : null,
+    // Where the name says that it is one, nobody has to have said so as well.
+    env: vars.length ? vars.map(([k, v]) => (v.length >= 8 && SECRET_NAME.test(k) ? `${oneLine(k)}=<hidden>` : oneLine(safe(`${k}=${v}`)))).join('\n') : null,
+    uses: Object.keys(thing.defined ?? {}).length ? asWritten(safe(Object.entries(thing.defined).map(([n, d]) => (d.isAlias ? `alias ${n}='${d.body}'` : d.body.trim())).join('\n'))) : null,
     input: input === null || input === '' ? null : asWritten(thing.args ? JSON.stringify(safe(thing.args), null, 2) : safe(input)),
     ...(thing.inputIs ? { inputIs: thing.inputIs } : {}),
     into: thing.job ? oneLine(safe(`${thing.job.name}: ${thing.job.command}`)) : thing.into ?? null,
@@ -637,7 +639,7 @@ export class Approvals {
     const q = {
       id: randomBytes(6).toString('hex'), key: randomBytes(8).toString('hex'), whose: 'test', grantee: 'test', kinds: [], test: true,
       at: Date.now(), user: 'local', client: 'you', via: null, tool: null, machine: null, host: hostname(),
-      commands: [{ text: 'echo "this is only a test"', why: ['does nothing'], times: 1, cwd: null, shell: null, env: null, input: null, into: null }],
+      commands: [{ text: 'echo "this is only a test"', why: ['does nothing'], times: 1, cwd: null, shell: null, env: null, uses: null, input: null, into: null }],
     };
     writeWhole(this._path(q.id, 'json'), q);
     try {

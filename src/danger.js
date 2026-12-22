@@ -571,15 +571,15 @@ const HOME_NAME = /^(~|\$\{?HOME\}?|%USERPROFILE%|\$env:USERPROFILE|\$\{?USERPRO
  * [program, ...flags]; `stdin` is what is typed into it, `typed` says that the
  * line itself is, into who knows what. `isOwn` says of a path, from the folder
  * where this runs, whether it leads to one of our own files; `exists` whether
- * there is anything.
+ * there is anything. `defined` has the functions and aliases there are.
  */
 export function dangersOf(command, {
-  shell = null, stdin = null, typed = false, isOwn = () => false, exists = () => false, windows = process.platform === 'win32',
+  shell = null, stdin = null, typed = false, defined = {}, isOwn = () => false, exists = () => false, windows = process.platform === 'win32',
 } = {}) {
   const out = new Map();
   const found = (kind, why) => { if (!out.has(kind)) out.set(kind, why); };
   const ctx = {
-    found, windows, depth: 0, isOwn, exists,
+    found, windows, depth: 0, isOwn, exists, defined: defined ?? {},
     // What was downloaded in this very line, to see it being run.
     fetched: new Set(),
     // Where `cd` has led so far; `lost` when that cannot be told.
@@ -664,6 +664,17 @@ function lookAt(commands, ctx) {
       const { rest, line } = unwrap(list, found, windows);
       if (line !== undefined) { deeper(line); return; }
       if (!rest.length) return;
+      // A function or an alias of the session: it is what it stands for. Not
+      // inside itself, where `ls` in `alias ls='ls -l'` is the program again.
+      const { text: name } = rest[0];
+      if (Object.hasOwn(ctx.defined, name)) {
+        const { body, isAlias } = ctx.defined[name];
+        const { [name]: _, ...others } = ctx.defined;
+        const inner = takeApart(body, { windows });
+        if (isAlias && inner.length) inner.at(-1).words.push(...rest.slice(1));
+        lookAt(inner, { ...ctx, depth: depth + 1, defined: others });
+        return;
+      }
       if (DOWNLOADERS.has(nameOf(rest[0]))) for (const file of [...into, ...savedBy(rest)]) ctx.fetched.add(posix.normalize(file));
       left.inside++;
       try { one(rest, { ...ctx, from, given, deeper, simple, called: command.called }); } finally { left.inside--; }

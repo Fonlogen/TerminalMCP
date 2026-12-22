@@ -22,7 +22,12 @@ function shellOf(cfg, spec) {
 }
 
 /** A command as it is asked about: with everything that decides what it does. */
-const lineFor = (cfg, { command, shell, login, cwd, env, stdin, times }) => ({
+const lineFor = (cfg, { command, shell, login, cwd, env, stdin, times, session = null }) => (session ? {
+  // In a session it is the session that has the folder, and variables and
+  // functions that mean something in the line.
+  text: command, shell: [session.shell.command, ...session.shell.argFlags], shellName: session.spec, login: !session.state && (login ?? cfg.login),
+  cwd: session.folder(cwd), env: { ...session.namesIn(`${command}\n${stdin ?? ''}`), ...env }, defined: session.definedIn(`${command}\n${stdin ?? ''}`), stdin, times,
+} : {
   text: command, shell: shellOf(cfg, shell), shellName: shell, login: login ?? cfg.login, cwd, env, stdin, times,
 });
 
@@ -30,9 +35,10 @@ const lineFor = (cfg, { command, shell, login, cwd, env, stdin, times }) => ({
  * May this command run? By the rules first, then by the owner. With `argv` no
  * shell gets to see it, and `command` is only how it is written down.
  */
-export async function mayRun(cfg, { command, argv = null, shell, login, cwd, env, stdin, times }) {
+export async function mayRun(cfg, { command, argv = null, shell, login, cwd, env, stdin, times, session = null }) {
   assertCommandAllowed(cfg, command);
-  await askAbout(cfg, argv ? { text: command, argv, cwd, stdin } : lineFor(cfg, { command, shell, login, cwd, env, stdin, times }));
+  if (!isAsking()) return;
+  await askAbout(cfg, argv ? { text: command, argv, cwd, stdin } : lineFor(cfg, { command, shell, login, cwd, env, stdin, times, session }));
 }
 
 /** Only the second half of that. `times` is how often it may come to run. */
@@ -77,7 +83,8 @@ const listOf = (value) => (Array.isArray(value) ? value : []);
  */
 export function commandsIn(tool, args, cfg) {
   if (!args || typeof args !== 'object') return [];
-  const line = (a) => (typeof a?.command === 'string' && a.command ? [lineFor(cfg, a)] : []);
+  // What a session has to offer by then is only known by then.
+  const line = (a) => (typeof a?.command === 'string' && a.command && (!a.session || a.session === 'none') ? [lineFor(cfg, a)] : []);
   // Each try is one time.
   const tries = (retry) => Math.max(1, (Number.isFinite(Number(retry?.count)) ? Math.floor(Number(retry.count)) : 0) + 1);
   switch (tool) {
@@ -86,7 +93,7 @@ export function commandsIn(tool, args, cfg) {
     case 'shell_bulk':
       return listOf(args.steps).flatMap((raw) => {
         const s = typeof raw === 'string' ? { command: raw } : raw ?? {};
-        return line({ ...s, cwd: s.cwd !== undefined ? s.cwd : args.cwd, shell: s.shell ?? args.shell, login: s.login ?? args.login, env: { ...args.env, ...s.env }, times: tries(s.retry) });
+        return line({ ...s, cwd: s.cwd !== undefined ? s.cwd : args.cwd, shell: s.shell ?? args.shell, login: s.login ?? args.login, env: { ...args.env, ...s.env }, times: tries(s.retry), session: s.session !== undefined ? s.session : args.session });
       });
     case 'tool_bulk': return listOf(args.steps).flatMap((s) => commandsIn(s?.tool, s?.args, cfg).map((c) => ({ ...c, times: (c.times ?? 1) * tries(s.retry) })));
     case 'git': return gitIn(args);

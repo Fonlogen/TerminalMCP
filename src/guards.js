@@ -5,17 +5,16 @@
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { lstatSync, readlinkSync, realpathSync } from 'node:fs';
 import process from 'node:process';
+import { PolicyError } from './policy.js';
+import { checkpoint } from './running.js';
 
-export class PolicyError extends Error {
-  constructor(message) {
-    super(message);
-    this.name = 'PolicyError';
-  }
-}
+export { PolicyError };
 
 /** Resolve a user-supplied path against the base cwd and enforce allowedRoots. */
 export function resolveSafePath(cfg, p, { forWrite = false } = {}) {
   if (typeof p !== 'string' || p === '') throw new PolicyError('path must be a non-empty string');
+  // Every write comes through here, also each one of a long loop.
+  if (forWrite) checkpoint();
   const abs = isAbsolute(p) ? resolve(p) : resolve(cfg.cwd, p);
 
   if (forWrite && cfg.readOnly) {

@@ -8,7 +8,7 @@ import process from 'node:process';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, resolve } from 'node:path';
-import { existsSync } from 'node:fs';
+import { existsSync, rmSync, writeFileSync } from 'node:fs';
 import { loadConfig } from '../src/config.js';
 import { Server, serveStdio, SERVER_NAME, SERVER_VERSION, log } from '../src/server.js';
 import { serveHttp } from '../src/http.js';
@@ -19,6 +19,7 @@ import { AuthStore, isLoopbackName } from '../src/auth/store.js';
 import { createGate } from '../src/auth/gate.js';
 import { blockedSince, onBlocked, setBlocked } from '../src/block.js';
 import { PANEL_PORT, RESTART_CODE, panelUrl, runningServers, startPanel } from '../src/panel/server.js';
+import { drain } from '../src/running.js';
 import { runService } from '../src/service.js';
 import { describeSettings, runKeys, runSetup } from '../src/setup.js';
 import { resolveSecret } from '../src/plugins.js';
@@ -457,7 +458,11 @@ async function main() {
       entry: ENTRY,
       argv: process.argv.slice(process.argv.indexOf('service') + 1),
       // What those options come to, with the config file taken into account.
-      understand: (argv) => ({ ...loadConfig({ overrides: overridesFrom(parseArgs(argv)) }).http, noAuth: argv.includes('--no-auth') }),
+      understand: (argv) => {
+        const given = parseArgs(argv);
+        if (typeof given.config === 'string') process.env.TERMINALMCP_CONFIG = given.config;
+        return { ...loadConfig({ overrides: overridesFrom(given) }).http, noAuth: Boolean(given.no_auth) };
+      },
     }),
   };
   if (Object.hasOwn(commands, args._[0] ?? '')) {
@@ -541,10 +546,21 @@ async function main() {
   if (blockedSince() !== null) log('BLOCKED by the owner: nothing runs until "terminalmcp unblock"');
   onBlocked(() => {
     log('blocked by the owner: stopping everything');
-    server.stopEverything();
+    server.stopEverything({ leftover: true });
   });
 
   if (!cfg.http.enabled) { serveStdio(server); return; }
+
+  // Not for the commands it runs: they are not the service.
+  const asService = process.env.TERMINALMCP_SERVICE === '1' && Boolean(process.channel);
+  delete process.env.TERMINALMCP_SERVICE;
+  if (asService) {
+    process.on('disconnect', () => {
+      log('the service is gone; stopping');
+      // The handlers, not the signal: Windows would end it without them.
+      process.emit('SIGTERM');
+    });
+  }
 
   // Everybody's values and everybody's calls are in the last two, so a folder
   // they are in cannot be given to somebody who may only see their own.
@@ -559,12 +575,14 @@ async function main() {
   }
 
   // Set once the tunnel is up; the panel and the gate both ask.
-  const open = { url: null };
+  // `active` from before there is an address: by the time there is one, it is
+  // too late to decide that it needed a login.
+  const open = { active: tunnel, url: null };
   let auth = null;
   const gate = createGate({
     store, log,
     disabled: Boolean(args.no_auth),
-    tunnelOpen: () => open.url !== null,
+    tunnelOpen: () => open.active,
     make: () => {
       auth = new Authenticator({
         store, log, mcpPath: cfg.http.path, ssePath: cfg.http.ssePath,
@@ -586,10 +604,10 @@ async function main() {
       await startPanel({
         store, server, log,
         port: args.panel_port === undefined ? PANEL_PORT : Number(args.panel_port),
-        restart: process.env.TERMINALMCP_SERVICE ? () => {
+        restart: asService ? () => {
           log('restarting, as asked in the panel');
           server.stopEverything();
-          process.exit(RESTART_CODE);
+          drain().then(() => process.exit(RESTART_CODE));
         } : null,
         status: (now) => ({
           version: SERVER_VERSION,
@@ -597,10 +615,10 @@ async function main() {
           startedAt: Date.now() - Math.round(process.uptime() * 1000),
           address: `http://${cfg.http.host}:${cfg.http.port}${cfg.http.path}`,
           publicAddress: open.url ? `${open.url}${cfg.http.path}` : (now?.enabled && now.publicUrl ? `${now.publicUrl}${cfg.http.path}` : null),
-          tunnelOpen: open.url !== null,
-          onNetwork: open.url !== null || !isLoopbackName(cfg.http.host),
+          tunnelOpen: open.active,
+          onNetwork: open.active || !isLoopbackName(cfg.http.host),
           noAuth: Boolean(args.no_auth),
-          service: Boolean(process.env.TERMINALMCP_SERVICE),
+          service: asService,
           tools: server.tools.length,
           readOnly: cfg.readOnly,
           // The login and the people apply at once; a tunnel is opened at start.
@@ -616,6 +634,7 @@ async function main() {
   if (tunnel) {
     await openTunnel(cfg, secured ? settings : null, (url) => {
       open.url = url;
+      open.active = url !== null;
       if (auth) auth.tunnelUrl = url;
     });
   }
@@ -631,7 +650,7 @@ function commandHint() {
  * something to set up, so a panel without a server is started for that.
  */
 async function openPanel(store, args, view = '') {
-  let [info] = runningServers(store.home);
+  let [info] = await runningServers(store.home);
   let alone = false;
   if (!info) {
     ({ info } = await startPanel({ store, port: args.panel_port === undefined ? PANEL_PORT : Number(args.panel_port) }));
@@ -641,16 +660,28 @@ async function openPanel(store, args, view = '') {
     process.on('SIGTERM', () => process.exit(0));
   }
   const url = panelUrl(store, info, view);
-  process.stdout.write(`${url}\n\nThis link works once, for two minutes, on this machine only.\n`);
+  process.stdout.write(`${url}\n\nThis link works once, for two minutes, on this machine only. If no page opens, paste it into a browser.\n`);
   if (process.env.SSH_CONNECTION) {
     process.stdout.write(`From another one:  ssh -L ${info.panelPort}:127.0.0.1:${info.panelPort} <this machine>  and then open it there.\n`);
   }
-  if (!args.no_open && !process.env.SSH_CONNECTION) openBrowser(url);
+  if (!args.no_open && !process.env.SSH_CONNECTION) openBrowser(url, store.home);
   if (alone) process.stdout.write('\nNo server is running over HTTP, so this only has the settings. Ctrl+C closes it.\n');
   return 0;
 }
 
-function openBrowser(url) {
+/**
+ * By way of a file. The address of the panel is as good as a key for the next
+ * two minutes, and what a program is started with can be read by every account
+ * of this machine.
+ */
+function openBrowser(address, home) {
+  const url = join(home, 'run', 'open.html');
+  try {
+    rmSync(url, { force: true });
+    writeFileSync(url, `<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=${address.replaceAll('&', '&amp;')}"><title>TerminalMCP</title>`, { mode: 0o600 });
+  } catch {
+    return;
+  }
   const [cmd, args] = process.platform === 'win32'
     ? ['rundll32', ['url.dll,FileProtocolHandler', url]]
     : process.platform === 'darwin' ? ['open', [url]] : ['xdg-open', [url]];
@@ -696,6 +727,7 @@ async function openTunnel(cfg, settings, onOpen) {
       `\n[terminalmcp] the tunnel could not be opened: ${err.message}\n` +
       `[terminalmcp] the server is still listening on http://${host}:${port}${path}\n\n`,
     );
+    onOpen(null);
     return;
   }
 
@@ -712,7 +744,7 @@ async function openTunnel(cfg, settings, onOpen) {
   for (const signal of ['SIGINT', 'SIGTERM']) {
     process.on(signal, () => {
       stop();
-      setTimeout(() => process.exit(0), 2500).unref();
+      setTimeout(() => process.exit(0), 5000).unref();
     });
   }
   // A tunnel to a server that has stopped serving is worse than no tunnel.

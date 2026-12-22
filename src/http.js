@@ -26,6 +26,7 @@ import { randomUUID } from 'node:crypto';
 import process from 'node:process';
 import { hostname } from 'node:os';
 import { isIP } from 'node:net';
+import { drain } from './running.js';
 import { META, SERVER_NAME, SERVER_VERSION, STATELESS_PROTOCOLS, isStateless, log } from './server.js';
 import { isLoopbackName } from './auth/store.js';
 
@@ -378,30 +379,35 @@ export function serveHttp(server, options = {}) {
 
       // ----------------------------------------------------- authentication
       let principal = null;
+      /** Who this is, answering with a 401 when it is nobody. */
+      const admit = () => {
+        const door = gate();
+        if (!door) { principal = null; return true; }
+        const who = door.authenticate(req);
+        if (who.principal) { principal = who.principal; return true; }
+        sendJson(
+          res,
+          401,
+          rpcError(null, -32001, who.problem === 'missing' ? 'Authentication required.' : 'The token is not valid here: unknown, expired or revoked.'),
+          { ...cors, 'WWW-Authenticate': door.challenge(req, who.problem, path), Connection: 'close' },
+        );
+        return false;
+      };
       if (auth) {
         // For browser-based clients; the pages a person sees are not for them.
         if (/^\/oauth\/(token|register|revoke)$/.test(path)) for (const [k, v] of Object.entries(cors)) res.setHeader(k, v);
         if (await auth.handle(req, res, url)) return;
 
-        if ([opts.path, opts.ssePath, opts.messagePath].includes(path)) {
-          const who = auth.authenticate(req);
-          if (!who.principal) {
-            sendJson(
-              res,
-              401,
-              rpcError(null, -32001, who.problem === 'missing' ? 'Authentication required.' : 'The token is not valid here: unknown, expired or revoked.'),
-              { ...cors, 'WWW-Authenticate': auth.challenge(req, who.problem, path), Connection: 'close' },
-            );
-            return;
-          }
-          principal = who.principal;
-        }
+        if ([opts.path, opts.ssePath, opts.messagePath].includes(path) && !admit()) return;
       }
-      const user = principal?.user ?? null;
+      let user = principal?.user ?? null;
 
       // -------------------------------------------- Streamable HTTP: POST
       if (req.method === 'POST' && path === opts.path) {
         const raw = await readBody(req, opts.maxBodyBytes);
+        // A body can take minutes to arrive, and the answer may have changed.
+        if (!admit()) return;
+        user = principal?.user ?? null;
         let parsed;
         try {
           parsed = JSON.parse(raw);
@@ -575,9 +581,15 @@ export function serveHttp(server, options = {}) {
           sendJson(res, 404, rpcError(null, -32001, 'Unknown sessionId; reconnect to the SSE endpoint.'), cors);
           return;
         }
-        session.touch();
-
         const raw = await readBody(req, opts.maxBodyBytes);
+        // A body can take minutes to arrive, and the answer may have changed.
+        if (!admit()) return;
+        user = principal?.user ?? null;
+        if (session.user !== user) {
+          sendJson(res, 404, rpcError(null, -32001, 'Unknown sessionId; reconnect to the SSE endpoint.'), cors);
+          return;
+        }
+        session.touch();
         let parsed;
         try {
           parsed = JSON.parse(raw);
@@ -645,9 +657,11 @@ export function serveHttp(server, options = {}) {
     for (const s of implicitSessions.values()) s.closeStreams();
     const { jobs, watchers } = server.stopEverything();
     if (jobs || watchers) log(`terminated ${jobs} job(s), closed ${watchers} watcher(s)`);
-    httpServer.close(() => process.exit(0));
-    // Do not let a lingering keep-alive socket hold the process open.
-    setTimeout(() => process.exit(0), 2000).unref();
+    drain().then(() => {
+      httpServer.close(() => process.exit(0));
+      // Do not let a lingering keep-alive socket hold the process open.
+      setTimeout(() => process.exit(0), 1000).unref();
+    });
   };
 
   process.on('SIGINT', () => shutdown('SIGINT'));

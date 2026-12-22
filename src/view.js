@@ -8,7 +8,8 @@
 import { appendFile } from 'node:fs/promises';
 import { buildToolset } from './tools/index.js';
 import { applyInterpolation, maskedContext, unresolvedNote, varContext } from './tools/interpolate.js';
-import { PolicyError } from './guards.js';
+import { PolicyError } from './policy.js';
+import { currentCall } from './running.js';
 import { checkArguments } from './validate.js';
 import { LEVELS, assertAllowed, expandLevels, filterTools, restrictConfig } from './access.js';
 
@@ -47,11 +48,9 @@ export class ToolView {
     this.toolTokens = same ? toolset.estimatedTokens : Math.round(this.toolBytes / 3.6);
   }
 
-  async audit(entry) {
+  async audit(entry, principal = this.principal) {
     if (!this.cfg.logFile) return;
-    const who = this.principal
-      ? { user: this.principal.user, client: this.principal.client, via: entry.via ?? this.principal.via }
-      : {};
+    const who = principal ? { user: principal.user, client: principal.client, via: entry.via ?? principal.via } : {};
     try {
       await appendFile(this.cfg.logFile, `${JSON.stringify({ ts: new Date().toISOString(), ...entry, ...who })}\n`);
     } catch {
@@ -65,14 +64,17 @@ export class ToolView {
    */
   async run(name, args, shown, { via, who } = {}) {
     const startedAt = Date.now();
+    // The handlers are shared by clients with the same permissions, so in a
+    // step of tool_bulk it is the call around it that knows whose it is.
+    const caller = currentCall()?.who ?? this.principal ?? who;
     // Put together before the call, while what is secret still is: a variable
     // can expire, or be deleted by the very call, before there is a result.
     const logged = redact(shown(), (n) => Boolean(this.vars.entry(n)?.secret));
     const record = (fields) => {
-      this.audit({ tool: name, ...(via ? { via } : {}), ...fields, ms: Date.now() - startedAt, args: logged });
+      this.audit({ tool: name, ...(via ? { via } : {}), ...fields, ms: Date.now() - startedAt, args: logged }, this.principal ? caller : null);
     };
     try {
-      const out = await this.monitor.follow({ who: this.principal ?? who, tool: name, via, describe: () => logged }, async () => {
+      const out = await this.monitor.follow({ who: caller, tool: name, via, describe: () => logged }, async () => {
         if (this.principal) assertAllowed(this.levels, name, args);
         if (this.cfg.restricted) checkArguments(this.schemas.get(name), args);
         try {

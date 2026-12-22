@@ -8,7 +8,8 @@ import { stopAllWatchers } from './tools/watch.js';
 import { killBrowserSync } from './tools/browser.js';
 import { VarStore } from './vars.js';
 import { JobManager } from './jobs.js';
-import { Monitor, killAllRuns } from './monitor.js';
+import { Monitor } from './monitor.js';
+import { drain, killRuns } from './running.js';
 import { ToolView } from './view.js';
 
 export const SERVER_NAME = 'terminalmcp';
@@ -57,6 +58,10 @@ const INSTRUCTIONS =
 export function isStateless(msg) {
   return msg?.method === 'server/discover' || msg?.params?._meta?.[META.version] !== undefined;
 }
+
+// Whoever was reading it is gone. That is no reason to fail, and certainly not
+// one to log.
+process.stderr.on('error', () => {});
 
 export function log(...args) {
   // stdout carries the protocol — diagnostics must go to stderr only.
@@ -161,15 +166,19 @@ export class Server {
     return view;
   }
 
-  /** Stop everything this server started. Returns the counts, for the log. */
-  stopEverything() {
+  /**
+   * Stop everything this server started. Returns the counts, for the log.
+   * What a command left running on purpose (`server &`) survives the end of
+   * the server, as it would the end of a terminal; it does not survive a block.
+   */
+  stopEverything({ leftover = false } = {}) {
     let jobs = 0;
     for (const ws of this.workspaces.values()) {
       ws.vars.flush();
       jobs += ws.jobs.killAll('SIGTERM');
     }
     // And what somebody is still waiting for, not just the background jobs.
-    killAllRuns();
+    killRuns(() => true, { leftover });
     // A browser we launched must not outlive the server that launched it.
     return { jobs, watchers: stopAllWatchers(), browsers: killBrowserSync() };
   }
@@ -378,7 +387,8 @@ export function serveStdio(server, { input = process.stdin, output = process.std
     if (jobs || watchers || browsers) {
       log(`${why}: terminated ${jobs} job(s), closed ${watchers} watcher(s), killed ${browsers} browser(s)`);
     }
-    process.exit(0);
+    // Not before they are gone: what ignores the first signal gets a second.
+    drain().then(() => process.exit(0));
   };
 
   input.on('end', () => shutdown('stdin closed'));

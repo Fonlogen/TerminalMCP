@@ -28,6 +28,7 @@ const MAX_LOG = 5 * 1024 * 1024;
 const files = (home) => ({
   config: join(home, 'service.json'),
   state: join(home, 'service-state.json'),
+  lock: join(home, 'service.lock'),
   log: join(home, 'server.log'),
   script: join(home, 'service.ps1'),
 });
@@ -50,11 +51,32 @@ const alive = (pid) => {
   }
 };
 
+/** What a process was started as, or null when the system will not say. */
+function commandLine(pid) {
+  try {
+    if (process.platform === 'linux') return readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0/g, ' ').trim();
+  } catch {
+    return null;
+  }
+  const r = process.platform === 'win32'
+    ? spawnSync('powershell.exe', ['-NoProfile', '-Command', `(Get-CimInstance Win32_Process -Filter 'ProcessId=${Number(pid)}').CommandLine`], { encoding: 'utf8', windowsHide: true, timeout: 15000 })
+    : spawnSync('ps', ['-ww', '-o', 'command=', '-p', String(pid)], { encoding: 'utf8', timeout: 5000 });
+  return r.status === 0 && r.stdout.trim() ? r.stdout.trim() : null;
+}
+
+/**
+ * A number in a file says little: after a crash or a power cut it may belong to
+ * something else by now. So it also has to look like what was written down.
+ */
+const isSupervisor = (pid) => alive(pid) && / service run$/.test(commandLine(pid) ?? ' service run');
+const isServer = (pid) => alive(pid) && / --http( |$)/.test(commandLine(pid) ?? ' --http');
+
 // ---------------------------------------------------- what starts it at login
 
 const xml = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' })[c]);
 const systemdQuote = (s) => `"${String(s).replace(/[\\"]/g, '\\$&').replace(/%/g, '%%').replace(/\$/g, '$$$$')}"`;
-const psQuote = (s) => `'${String(s).replace(/'/g, "''")}'`;
+// PowerShell takes the typographic ones for quotes as well.
+const psQuote = (s) => `'${String(s).replace(/['\u2018-\u201b]/g, '$&$&')}'`;
 
 /**
  * The file each system wants, where it goes, and the commands that make it
@@ -120,7 +142,9 @@ export function platformPlan({ platform = process.platform, node = process.execP
       'Description=TerminalMCP',
       '',
       '[Service]',
-      `ExecStart=${[node, entry].map(systemdQuote).join(' ')} service run`,
+      // Through env, because systemd is particular about the characters in the
+      // name of the program itself, and not about those in its arguments.
+      `ExecStart=/usr/bin/env ${[node, entry].map(systemdQuote).join(' ')} service run`,
       `Environment=${systemdQuote(`TERMINALMCP_HOME=${home}`).replace(/\$\$/g, '$')}`,
       'Restart=on-failure',
       'RestartSec=5',
@@ -177,21 +201,46 @@ class Log {
     this.size += data.length;
   }
 
-  line(text) { this.write(`${new Date().toISOString()} [service] ${text}\n`); }
+  /** A full disk is no reason to take the server down. */
+  put(chunk) {
+    try { this.write(chunk); } catch { /* nowhere to say so */ }
+  }
+
+  line(text) { this.put(`${new Date().toISOString()} [service] ${text}\n`); }
 }
 
 /** How long to wait before starting it again: at once at first, a minute at most. */
 export const backoff = (failures) => (failures === 0 ? 0 : Math.min(60000, 1000 * 2 ** (failures - 1)));
 
+/** Be the only one. The file names whoever is; one that is gone does not count. */
+async function claim(file) {
+  const mine = String(process.pid);
+  const holder = () => { try { return readFileSync(file, 'utf8'); } catch { return null; } };
+  for (let i = 0; i < 5; i++) {
+    try {
+      writeFileSync(file, mine, { flag: 'wx', mode: 0o600 });
+    } catch (err) {
+      if (err.code !== 'EEXIST') throw err;
+      const pid = Number(holder());
+      if (pid && pid !== process.pid && isSupervisor(pid)) throw new Error(`The service is already running (pid ${pid}).`);
+      rmSync(file, { force: true });
+      continue;
+    }
+    // Two that found the same dead one may both have cleared it away, the
+    // second taking the first one's file along. The last to write stays.
+    await new Promise((r) => setTimeout(r, 300));
+    if (holder() === mine) return;
+  }
+  throw new Error('Another copy of the service is starting.');
+}
+
 /** Runs until it is told to stop. This is what the system starts at login. */
-export function supervise({ home, entry, node = process.execPath }) {
+export async function supervise({ home, entry, node = process.execPath }) {
   const f = files(home);
   const config = readJson(f.config);
   if (!config) throw new Error('The service is not installed. Run "terminalmcp service install" first.');
-  const other = readJson(f.state);
-  if (other && other.pid !== process.pid && alive(other.pid)) throw new Error(`The service is already running (pid ${other.pid}).`);
-
   mkdirSync(home, { recursive: true, mode: 0o700 });
+  await claim(f.lock);
   const log = new Log(f.log);
   let child = null;
   let failures = 0;
@@ -206,15 +255,15 @@ export function supervise({ home, entry, node = process.execPath }) {
     const since = Date.now();
     child = spawn(node, [entry, '--http', ...config.args], {
       cwd: existsSync(config.cwd) ? config.cwd : homedir(),
-      // A program started at login gets a bare PATH. This is the one from the
-      // terminal the service was installed from.
-      env: { ...process.env, ...(config.path ? { PATH: config.path } : {}), TERMINALMCP_HOME: home, TERMINALMCP_SERVICE: '1' },
-      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, ...config.env, TERMINALMCP_HOME: home, TERMINALMCP_SERVICE: '1' },
+      // The last one is a line between the two: when this end goes, however it
+      // goes, the server notices and does not stay behind on its own.
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
       windowsHide: true,
     });
     log.line(`started the server (pid ${child.pid})`);
-    child.stdout.on('data', (d) => log.write(d));
-    child.stderr.on('data', (d) => log.write(d));
+    child.stdout.on('data', (d) => log.put(d));
+    child.stderr.on('data', (d) => log.put(d));
     let ended = false;
     const over = (why, code) => {
       if (ended) return;
@@ -235,6 +284,7 @@ export function supervise({ home, entry, node = process.execPath }) {
 
   const finish = () => {
     rmSync(f.state, { force: true });
+    rmSync(f.lock, { force: true });
     process.exit(0);
   };
   const stop = () => {
@@ -264,9 +314,10 @@ function killSupervisor(pid) {
   else process.kill(pid, 'SIGTERM');
 }
 
-async function gone(pid, ms = 12000) {
-  for (let t = 0; t < ms && alive(pid); t += 100) await new Promise((r) => setTimeout(r, 100));
-  return !alive(pid);
+/** Wait until it no longer is what it was. One that has ended may still have its number. */
+async function gone(pid, isIt, ms = 12000) {
+  for (let t = 0; t < ms && isIt(pid); t += 200) await new Promise((r) => setTimeout(r, 200));
+  return !isIt(pid);
 }
 
 function tail(file, lines) {
@@ -291,15 +342,23 @@ export async function runService({ store, argv, entry, understand, output = proc
   const plan = () => platformPlan({ entry, home, uid: userInfo().uid });
   const running = () => {
     const s = readJson(f.state);
-    return s && alive(s.pid) ? s : null;
+    return s && isSupervisor(s.pid) ? s : null;
   };
   const stopNow = async (p) => {
     const was = running();
+    const left = readJson(f.state)?.child;
     execute(p.stop);
     if (was && alive(was.pid)) killSupervisor(was.pid);
-    if (was && !await gone(was.pid)) throw new Error(`It is still running (pid ${was.pid}).`);
+    if (was && !await gone(was.pid, isSupervisor)) throw new Error(`It is still running (pid ${was.pid}).`);
+    // Normally it goes with the supervisor. Not if that one was killed.
+    const orphan = Boolean(left) && isServer(left);
+    if (orphan) {
+      killSupervisor(left);
+      if (!await gone(left, isServer)) throw new Error(`The server is still running (pid ${left}).`);
+    }
     rmSync(f.state, { force: true });
-    return Boolean(was);
+    rmSync(f.lock, { force: true });
+    return Boolean(was) || orphan;
   };
   const waitUntilUp = async () => {
     for (let i = 0; i < 60; i++) {
@@ -322,7 +381,7 @@ export async function runService({ store, argv, entry, understand, output = proc
 
   switch (action) {
     case 'run':
-      supervise({ home, entry });
+      await supervise({ home, entry });
       return undefined;
 
     case 'install': {
@@ -334,9 +393,15 @@ export async function runService({ store, argv, entry, understand, output = proc
         );
       }
       const p = plan();
-      await stopNow(p);
+      const before = [p.path, f.config].map((file) => [file, existsSync(file) ? readFileSync(file) : null]);
+      const wasRunning = await stopNow(p);
       mkdirSync(home, { recursive: true, mode: 0o700 });
-      writeFileSync(f.config, `${JSON.stringify({ args: rest.filter((a) => a !== '--http'), cwd: process.cwd(), path: process.env.PATH ?? null }, null, 2)}\n`, { mode: 0o600 });
+      // Started at login, a program gets a bare PATH and none of this program's
+      // own variables. It should get what it would have had from here.
+      const env = Object.fromEntries(Object.entries(process.env).filter(
+        ([k]) => k.toUpperCase() === 'PATH' || (k.startsWith('TERMINALMCP_') && !['TERMINALMCP_HOME', 'TERMINALMCP_SERVICE'].includes(k)),
+      ));
+      writeFileSync(f.config, `${JSON.stringify({ args: rest.filter((a) => a !== '--http'), cwd: process.cwd(), env }, null, 2)}\n`, { mode: 0o600 });
       mkdirSync(dirname(p.path), { recursive: true });
       // PowerShell 5 reads a file without a mark as the old code page.
       writeFileSync(p.path, process.platform === 'win32' ? `\ufeff${p.content}` : p.content);
@@ -344,10 +409,13 @@ export async function runService({ store, argv, entry, understand, output = proc
         execute(p.install);
         execute(p.start);
       } catch (err) {
-        rmSync(p.path, { force: true });
-        rmSync(f.config, { force: true });
+        for (const [file, content] of before) {
+          if (content === null) rmSync(file, { force: true });
+          else writeFileSync(file, content, { mode: 0o600 });
+        }
+        if (wasRunning) try { execute(p.start); } catch { /* the reason below is the one that counts */ }
         throw new Error(
-          `${err.message}\nNothing was installed.` +
+          `${err.message}\n${before[1][1] === null ? 'Nothing was installed.' : 'The service that was there has been left as it was.'}` +
           (process.platform === 'linux' ? ' This needs systemd with a user session, which containers and some distributions do not have.' : ''),
         );
       }

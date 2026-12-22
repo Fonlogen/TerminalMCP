@@ -13,6 +13,7 @@
 import process from 'node:process';
 import { PolicyError } from './guards.js';
 import { compile, evaluate } from './expr.js';
+import { checkpoint, pause } from './running.js';
 import { whenToExpr } from './bulk.js';
 import { applyInterpolation, envFor, maskedContext } from './tools/interpolate.js';
 import { truncateMiddle, ms } from './format.js';
@@ -20,7 +21,7 @@ import { truncateMiddle, ms } from './format.js';
 export const SELF = 'tool_bulk';
 const CAPTURES = ['full', 'on_failure', 'none'];
 
-const sleep = (n) => (n > 0 ? new Promise((r) => setTimeout(r, Math.min(n, 600000))) : Promise.resolve());
+const sleep = (n) => pause(Math.min(n, 600000));
 
 /**
  * A step may be a bare tool name ("shell_info", "git_status") when the tool
@@ -118,6 +119,7 @@ export async function runToolBulk(cfg, params, { call, known, store = null }) {
 
   let executed = 0;
   for (let i = 0; i < specs.length; i++) {
+    checkpoint();
     const spec = specs[i];
     const id = spec.id || `s${i + 1}`;
     const tool = spec.tool;

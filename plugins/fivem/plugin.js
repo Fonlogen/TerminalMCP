@@ -27,6 +27,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import process from 'node:process';
 import { PolicyError } from '../../src/guards.js';
+import { checkpoint } from '../../src/running.js';
 import { apiFetch } from '../../src/plugins.js';
 import { fileRead } from '../../src/files.js';
 import { ms, truncateMiddle } from '../../src/format.js';
@@ -418,6 +419,7 @@ export function createHandlers({ cfg, settings, redactor, secret }) {
   }
 
   async function rcon(command, { timeoutMs = 5000 } = {}) {
+    checkpoint();
     if (!rconPassword) {
       throw new Error(
         'No RCON password. Set pluginConfig.fivem.rconPassword (or "env:FIVEM_RCON_PASSWORD"), ' +

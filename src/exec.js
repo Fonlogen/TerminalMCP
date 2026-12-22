@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import process from 'node:process';
 import { existsSync, statSync } from 'node:fs';
 import { resolve as resolvePath, isAbsolute } from 'node:path';
-import { assertMayStart, trackRun } from './monitor.js';
+import { checkpoint, trackRun } from './running.js';
 import { buildInvocation, resolveShell } from './shells.js';
 
 const IS_WIN = process.platform === 'win32';
@@ -142,7 +142,7 @@ function resolveCwd(cfg, cwd) {
  * finished result.
  */
 export function startCommand(cfg, opts) {
-  assertMayStart();
+  checkpoint();
   const {
     command,
     cwd,
@@ -177,6 +177,8 @@ export function startCommand(cfg, opts) {
     try {
       const inv = await buildInvocation(shell, command, { login: login ?? cfg.login, mode });
       cleanup = inv.cleanup;
+      // That took a moment, and until there is a process there is nothing to kill.
+      checkpoint();
 
       const child = spawn(inv.file, inv.args, {
         cwd: workDir,
@@ -279,7 +281,7 @@ export function describeRunFailure(run, what = 'the command') {
 }
 
 export function startArgv(cfg, opts) {
-  assertMayStart();
+  checkpoint();
   const {
     file,
     args = [],

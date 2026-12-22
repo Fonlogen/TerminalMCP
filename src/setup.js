@@ -187,6 +187,7 @@ async function askLevels(ask, home, { levels, folders }, who) {
 async function interview(ask, store, tools) {
   const before = store.settings();
   const s = structuredClone(before ?? defaultSettings());
+  for (const p of s.people) p.was = p.name;
   const { say } = tools;
 
   say('TerminalMCP setup');
@@ -269,10 +270,8 @@ async function interview(ask, store, tools) {
   });
 
   say();
-  const owner = s.people[0] ?? { name: systemUser(), levels: [...LEVELS], folders: [], accounts: {} };
-  const before_ = owner.name;
+  const owner = s.people[0] ?? { was: null, name: systemUser(), levels: [...LEVELS], folders: [], accounts: {} };
   owner.name = await askName('Your name here', owner.name, s.people.slice(1));
-  const renamed = before_ === owner.name ? {} : { [before_]: owner.name };
   s.people[0] = await askPerson(owner, true);
   s.people[0].folders = await ask.until(
     'Folders for a client that you do not let run commands (empty: where the server is started)',
@@ -295,7 +294,7 @@ async function interview(ask, store, tools) {
       continue;
     }
     const name = await askName('Name', '', s.people);
-    const person = await askPerson({ name, accounts: {} }, false);
+    const person = await askPerson({ was: null, name, accounts: {} }, false);
     s.people.push({ ...person, ...await askLevels(ask, store.home, { levels: ['read'], folders: [] }, name) });
   }
 
@@ -328,7 +327,7 @@ async function interview(ask, store, tools) {
   const key = await ask.yes('Create an access key now, to paste into a client?', needsKey && !store.state().tokens.length)
     ? await ask.ask('Name for the key', { fallback: 'default' })
     : null;
-  return { settings: s, key, renamed };
+  return { settings: s, key };
 }
 
 const list = (v) => (v === undefined || v === true ? [] : (Array.isArray(v) ? v : [v]).flatMap((x) => String(x).split(',')).map((x) => x.trim()).filter(Boolean));
@@ -456,7 +455,6 @@ export async function applyForm({ store, form, fetch: fetchImpl, tunnelOpen = fa
     return folders;
   });
 
-  const renamed = {};
   const seen = new Set();
   s.people = [];
   for (const [i, row] of rows(form.people).entries()) {
@@ -467,7 +465,6 @@ export async function applyForm({ store, form, fetch: fetchImpl, tunnelOpen = fa
     if (seen.has(name.toLowerCase())) throw Object.assign(new Error('That name is listed twice.'), { field: `${field}.name` });
     seen.add(name.toLowerCase());
     const old = before.people.find((p) => p.name === row.was);
-    if (old && old.name !== name) renamed[old.name] = name;
     const levels = levelsOf(row, field);
     const accounts = {};
     for (const provider of PROVIDER_NAMES) {
@@ -479,7 +476,7 @@ export async function applyForm({ store, form, fetch: fetchImpl, tunnelOpen = fa
       accounts[provider] = account;
       if (note) notes.push(note);
     }
-    s.people.push({ name, levels, folders: foldersOf(row, levels, field), accounts });
+    s.people.push({ was: old?.name ?? null, name, levels, folders: foldersOf(row, levels, field), accounts });
   }
   if (!s.people.length) throw Object.assign(new Error('Somebody has to be able to come in: add yourself.'), { field: 'people' });
 
@@ -493,7 +490,7 @@ export async function applyForm({ store, form, fetch: fetchImpl, tunnelOpen = fa
     s.orgs.push({ provider: row.provider, org, levels, folders: foldersOf(row, levels, field) });
   }
 
-  store.saveSettings(validateSettings(s), renamed);
+  store.saveSettings(validateSettings(s));
   return { notes };
 }
 
@@ -547,7 +544,7 @@ export async function runSetup({ store, args = {}, input = process.stdin, output
   if (settings.enabled && settings.sessionDays === undefined) settings.sessionDays = DEFAULT_SESSION_DAYS;
   validateSettings(settings);
   // Replace, not merge: what was removed in the interview has to go.
-  const saved = store.saveSettings(settings, answers.renamed);
+  const saved = store.saveSettings(settings);
 
   say();
   say(`Saved in ${store.settingsFile}`);

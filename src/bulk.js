@@ -5,6 +5,7 @@
 import { runCommand } from './exec.js';
 import { assertCommandAllowed } from './guards.js';
 import { evaluate, interpolate } from './expr.js';
+import { checkpoint, pause as sleep } from './running.js';
 import { envFor } from './tools/interpolate.js';
 import { shapeOutput, ms } from './format.js';
 
@@ -20,7 +21,6 @@ const WHEN_ALIASES = {
   no_failure: 'failed_count == 0',
 };
 
-const sleep = (n) => (n > 0 ? new Promise((r) => setTimeout(r, n)) : Promise.resolve());
 
 export function whenToExpr(when) {
   if (when === undefined || when === null || when === '') return null;
@@ -90,6 +90,7 @@ export async function runBulk(cfg, params, { store = null } = {}) {
   });
 
   for (let i = 0; i < steps.length; i++) {
+    checkpoint();
     const raw = steps[i];
     const spec = typeof raw === 'string' ? { command: raw } : raw;
     if (!spec || typeof spec.command !== 'string' || spec.command.trim() === '') {

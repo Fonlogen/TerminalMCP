@@ -1030,12 +1030,15 @@ make a key, change the settings — and **stop everything**, with one button.
 The stop button (also `block` and `unblock` on the command line) ends what is
 running and refuses whatever comes next, for every client and every TerminalMCP
 on this machine, including the ones a desktop app started over stdio. It holds
-until you release it, restarts included. A program that has detached itself from
-the command that started it is beyond its reach.
+until you release it, restarts included. Something a command left in the
+background (`server &`) ends as well; only a program that has moved to a session
+of its own (`setsid`, or a system service it started) is beyond its reach. On
+Windows that also goes for what outlives the command that started it.
 
 The panel can hand out a shell, so it is kept apart from the server: a port of
 its own (8788), always on `127.0.0.1` and never behind the tunnel. The link the
-command prints works once, for two minutes; without one, the page shows nothing.
+command prints works once, for two minutes, for that one server; without it, the
+page shows nothing.
 `setup --web` opens it on the settings, whether or not a server is running.
 Authentication turned on there applies at once, without a restart. `--no-panel`
 leaves it out.
@@ -1050,9 +1053,10 @@ node bin/terminalmcp.js service status             # logs, stop, start, restart,
 It runs as you, from your login: a systemd user unit on Linux, a LaunchAgent on
 macOS, a Run entry in the registry on Windows. Not as a system service, because
 those have no desktop for `screen` and `input` to work with. If the server ends
-it is started again. The working folder and the `PATH` are those of the terminal
-you installed it from, and it refuses to put a server without a login on the
-network. The log is in `~/.terminalmcp/server.log`.
+it is started again. The working folder, the `PATH` and any `TERMINALMCP_…`
+variables are those of the terminal you installed it from. It will not install a
+server that is on the network without a login. The log is in
+`~/.terminalmcp/server.log`.
 
 #### A public URL, without touching the router
 
@@ -1382,6 +1386,7 @@ src/auth/pages.js         the login and consent pages
 src/auth/gate.js          whether to ask, decided again for every request
 src/setup.js              `terminalmcp setup` and `terminalmcp key`
 src/monitor.js            calls in progress, recent events, stopping one
+src/running.js            every process that was started, and the checkpoint before each
 src/block.js              the owner's stop button
 src/panel/                the panel: its own listener, and the page
 src/service.js            starting at login, and the supervisor that keeps it up
@@ -1467,7 +1472,7 @@ quietly disappear:
 ## Testing
 
 ```bash
-npm test                 # 1326 assertions
+npm test                 # 1349 assertions
 npm run test:smoke       # stdio protocol, exec, jobs, bulk, files, profiles (102)
 npm run test:guards      # guardrails: readOnly, allowedRoots, deny*         (14)
 npm run test:tools       # extended tools: search, git, fs, archive, bulk   (172)
@@ -1479,7 +1484,7 @@ npm run test:plugins     # loader + fivem, discord, telegram vs mocks       (183
 npm run test:browser     # a real browser: 32 actions end to end, downloads  (130)
 npm run test:http        # HTTP transport: streamable, legacy SSE, tunnel     (85)
 npm run test:auth        # keys, the OAuth flow, permissions, isolation      (191)
-npm run test:panel       # the panel, the stop button, the service           (69)
+npm run test:panel       # the panel, the stop button, the service           (92)
 ```
 
 The tests spawn the **real server** and speak MCP to it — over stdio for the

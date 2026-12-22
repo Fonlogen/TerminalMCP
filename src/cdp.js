@@ -19,6 +19,7 @@ import { existsSync, readFileSync, readdirSync, mkdtempSync } from 'node:fs';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { checkpoint, trackChild } from './running.js';
 import process from 'node:process';
 import { wsConnect } from './ws.js';
 
@@ -311,12 +312,13 @@ export async function launchBrowser({
   }
   flags.push(...args);
 
-  const child = spawn(found.path, flags, {
+  checkpoint();
+  const child = trackChild(spawn(found.path, flags, {
     stdio: ['ignore', 'ignore', 'pipe'],
     env: { ...process.env, ...env },
     detached: false,
     windowsHide: true,
-  });
+  }));
 
   let stderr = '';
   child.stderr?.on('data', (c) => {

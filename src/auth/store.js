@@ -14,10 +14,10 @@ import { createHash, randomBytes } from 'node:crypto';
 import {
   chmodSync, closeSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync,
 } from 'node:fs';
-import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import process from 'node:process';
 import { LEVELS, normaliseLevels } from '../access.js';
+import { authHome } from '../home.js';
 
 export const PROVIDER_NAMES = ['github', 'ervisio'];
 export const DEFAULT_SESSION_DAYS = 30;
@@ -25,11 +25,6 @@ export const DEFAULT_SESSION_DAYS = 30;
 const NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 const RESERVED = new Set(['local']);
 const LOCK_STALE_MS = 10000;
-
-export function authHome(env = process.env) {
-  const dir = env.TERMINALMCP_HOME;
-  return dir ? resolve(dir) : join(homedir(), '.terminalmcp');
-}
 
 export const sha256 = (text) => createHash('sha256').update(text).digest('hex');
 export const randomToken = (prefix = '') => prefix + randomBytes(32).toString('base64url');
@@ -229,15 +224,18 @@ export class AuthStore {
   /**
    * Replace the settings, and drop the keys and logins of whoever is no longer
    * in them. Otherwise they would come back to life the day somebody of the
-   * same name is added. `renamed` maps old names to new ones.
+   * same name is added — or at once, if that happens in the same change. So
+   * each person says who they were before, in `was`: null for a new one, and
+   * left out by whoever changes the settings without touching the people.
    */
-  saveSettings(settings, renamed = {}) {
-    this.updateSettings(() => settings);
+  saveSettings(settings) {
+    const now = new Map();
+    for (const { was, name } of settings.people) if (was !== null) now.set(was ?? name, name);
+    this.updateSettings(() => ({ ...settings, people: settings.people.map(({ was: _, ...p }) => p) }));
     const saved = this.settings();
-    const names = new Set(saved.people.map((p) => p.name));
     this.updateState((s) => {
-      for (const t of s.tokens) if (Object.hasOwn(renamed, t.person)) t.person = renamed[t.person];
-      s.tokens = s.tokens.filter((t) => names.has(t.person));
+      s.tokens = s.tokens.filter((t) => now.has(t.person));
+      for (const t of s.tokens) t.person = now.get(t.person);
       s.grants = s.grants.filter((g) => whoIs(saved, g.identity));
     });
     return saved;

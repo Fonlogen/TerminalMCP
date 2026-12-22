@@ -5,15 +5,19 @@
 // TerminalMCP on the machine — the ones a desktop client started over stdio
 // too — and so that a restart does not quietly release it.
 
-import { mkdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { authHome } from './auth/store.js';
+import { authHome } from './home.js';
 
 export const BLOCKED_MESSAGE =
   'The owner of this machine has blocked TerminalMCP, so nothing runs until they release it ' +
   '("terminalmcp unblock", or the panel). Do not look for a way around it: tell them, and wait.';
 
 const file = () => join(authHome(), 'blocked');
+// Stays behind when the block is released, so that a process that looks a
+// moment later still learns that there was one.
+const lastFile = () => join(authHome(), 'last-block');
 
 /** When it was pressed, or null. */
 export function blockedSince() {
@@ -30,6 +34,7 @@ export function setBlocked(on) {
   if (on) {
     mkdirSync(authHome(), { recursive: true, mode: 0o700 });
     writeFileSync(file(), `${new Date().toISOString()}\n`, { mode: 0o600 });
+    writeFileSync(lastFile(), randomBytes(12).toString('hex'), { mode: 0o600 });
     return;
   }
   try {
@@ -44,10 +49,17 @@ export function setBlocked(on) {
  * refused anyway; this is for what is already under way.
  */
 export function onBlocked(callback, everyMs = 500) {
-  let was = blockedSince() !== null;
+  const look = () => {
+    try {
+      return readFileSync(lastFile(), 'utf8');
+    } catch {
+      return null;
+    }
+  };
+  let was = look();
   const timer = setInterval(() => {
-    const is = blockedSince() !== null;
-    if (is && !was) callback();
+    const is = look();
+    if (is !== null && is !== was) callback();
     was = is;
   }, everyMs);
   timer.unref();

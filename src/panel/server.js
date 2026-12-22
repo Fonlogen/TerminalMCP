@@ -79,8 +79,19 @@ const isAlive = (pid) => {
   }
 };
 
+/** Is the panel of this very process what answers there? The number may be somebody else's by now. */
+async function answers(info) {
+  try {
+    const res = await fetch(`http://127.0.0.1:${info.panelPort}/`, { signal: AbortSignal.timeout(3000) });
+    await res.body?.cancel();
+    return res.headers.get('x-terminalmcp-panel') === info.id;
+  } catch {
+    return false;
+  }
+}
+
 /** Servers with a panel, newest first. Files left behind by dead ones are removed. */
-export function runningServers(home) {
+export async function runningServers(home) {
   let names;
   try {
     names = readdirSync(runDir(home));
@@ -93,7 +104,7 @@ export function runningServers(home) {
     const file = join(runDir(home), name);
     try {
       const info = JSON.parse(readFileSync(file, 'utf8'));
-      if (isAlive(info.pid)) out.push(info);
+      if (isAlive(info.pid) && await answers(info)) out.push(info);
       else unlinkSync(file);
     } catch {
       /* being written, or already gone */
@@ -103,7 +114,7 @@ export function runningServers(home) {
 }
 
 export const panelUrl = (store, info, view = '') =>
-  `http://127.0.0.1:${info.panelPort}/#ticket=${mint(panelKey(store), 'ticket', TICKET_MS)}${view ? `&view=${view}` : ''}`;
+  `http://127.0.0.1:${info.panelPort}/#ticket=${mint(panelKey(store), `ticket ${info.id}`, TICKET_MS)}${view ? `&view=${view}` : ''}`;
 
 // ------------------------------------------------------------------- server
 
@@ -180,6 +191,9 @@ export async function startPanel({
 }) {
   const key = panelKey(store);
   const usedTickets = new Map();
+  // A ticket is for one server, and only until it is started again: that is
+  // how far this memory of the used ones reaches.
+  const id = randomBytes(9).toString('base64url');
   const streams = new Set();
   const monitor = server?.monitor ?? null;
   let ownHosts = new Set();
@@ -216,7 +230,8 @@ export async function startPanel({
       people: [...people],
       calls: monitor?.running() ?? [],
       jobs: jobs(),
-      clients: monitor ? [...monitor.clients.values()].sort((a, b) => b.lastSeen - a.lastSeen) : [],
+      // In the order they came, so that the list holds still.
+      clients: monitor ? [...monitor.clients.values()].reverse() : [],
       keys: tokens.map(({ hash: _, ...t }) => t),
       logins: grants.map((g) => ({
         id: g.id, client: g.clientName, login: g.identity.login, provider: g.identity.provider, levels: g.levels,
@@ -232,7 +247,7 @@ export async function startPanel({
     block({ on }) {
       if (typeof on !== 'boolean') throw new Problem(400, '"on" must be true or false.');
       setBlocked(on);
-      if (on) server?.stopEverything();
+      if (on) server?.stopEverything({ leftover: true });
       note(on ? 'blocked everything' : 'released the block');
       log(on ? 'blocked from the panel' : 'released from the panel');
       return state();
@@ -290,7 +305,7 @@ export async function startPanel({
   const enter = (ticket) => {
     const now = Date.now();
     for (const [t, until] of usedTickets) if (until <= now) usedTickets.delete(t);
-    const until = check(key, 'ticket', ticket, now);
+    const until = check(key, `ticket ${id}`, ticket, now);
     if (!until || usedTickets.has(ticket)) throw new Problem(401, 'This link has expired or was already used.');
     usedTickets.set(ticket, until);
     return { session: mint(key, 'session', SESSION_MS, now) };
@@ -330,6 +345,7 @@ export async function startPanel({
           'X-Frame-Options': 'DENY',
           'X-Content-Type-Options': 'nosniff',
           'Referrer-Policy': 'no-referrer',
+          'X-TerminalMCP-Panel': id,
         });
         res.end(body);
         return;
@@ -366,7 +382,7 @@ export async function startPanel({
   ownHosts = new Set([`127.0.0.1:${actual}`, `localhost:${actual}`]);
   http.on('error', (err) => log(`panel: ${err.message}`));
 
-  const info = { pid: process.pid, panelPort: actual, startedAt: Date.now(), cwd: process.cwd(), server: Boolean(server) };
+  const info = { id, pid: process.pid, panelPort: actual, startedAt: Date.now(), cwd: process.cwd(), server: Boolean(server) };
   mkdirSync(runDir(store.home), { recursive: true, mode: 0o700 });
   const file = join(runDir(store.home), `${process.pid}.json`);
   writeFileSync(file, JSON.stringify(info), { mode: 0o600 });

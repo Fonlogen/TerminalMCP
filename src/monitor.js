@@ -5,71 +5,44 @@
 // the call a process belongs to is carried along by AsyncLocalStorage, so the
 // handlers do not have to know about any of this.
 
-import { AsyncLocalStorage } from 'node:async_hooks';
-import { BLOCKED_MESSAGE, blockedSince } from './block.js';
-import { PolicyError } from './guards.js';
+import { PolicyError } from './policy.js';
+import { currentCall, haltReason, isPartOf, killRuns, withCall } from './running.js';
 
 const KEEP_EVENTS = 500;
 const KEEP_CLIENTS = 200;
 const MAX_ARGS = 4000;
 const MAX_SUMMARY = 300;
 
-export const STOPPED_MESSAGE =
-  'The owner of this machine stopped this call. Do not repeat it unless they ask for it.';
-
-const context = new AsyncLocalStorage();
-const runs = new Set();
-
-/** The call the current code runs for, if any. */
-export const currentCall = () => context.getStore() ?? null;
-
-const isPartOf = (call, id) => {
-  for (let c = call; c; c = c.parent) if (c.id === id) return true;
-  return false;
-};
-const isStopped = (call) => {
-  for (let c = call; c; c = c.parent) if (c.stopped) return true;
-  return false;
-};
-
-/** Asked before a process starts, so that a sequence ends at the step it was stopped at. */
-export function assertMayStart() {
-  if (blockedSince() !== null) throw new PolicyError(BLOCKED_MESSAGE);
-  if (isStopped(currentCall())) throw new PolicyError(STOPPED_MESSAGE);
+/**
+ * The beginning of a string, as a string of its own. slice() alone gives a
+ * view into the original, and keeping 300 characters would keep all 30 MB.
+ */
+function cut(text, max) {
+  const s = String(text);
+  return s.length > max ? `${Buffer.from(s.slice(0, max)).toString('utf8')}…` : s;
 }
 
-/** Keep hold of a process for as long as it lives. */
-export function trackRun(run) {
-  run.call = currentCall();
-  runs.add(run);
-  const forget = () => runs.delete(run);
-  run.done.then(forget, forget);
-  return run;
+/** A copy small enough to keep, whatever was sent. */
+function brief(value, depth = 0) {
+  if (typeof value === 'string') return cut(value, 1000);
+  if (value === null || typeof value !== 'object') return value;
+  if (depth > 5) return '…';
+  if (Array.isArray(value)) return [...value.slice(0, 40).map((v) => brief(v, depth + 1)), ...(value.length > 40 ? ['…'] : [])];
+  return Object.fromEntries(Object.entries(value).slice(0, 40).map(([k, v]) => [cut(k, 100), brief(v, depth + 1)]));
 }
 
-function killRuns(which) {
-  const hit = [...runs].filter((r) => r.running && which(r));
-  for (const r of hit) r.kill('SIGTERM');
-  if (hit.length) {
-    // Some programs take SIGTERM as a suggestion.
-    setTimeout(() => { for (const r of hit) if (r.running) r.kill('SIGKILL'); }, 2000).unref();
-  }
-  return hit.length;
-}
-
-export const killAllRuns = () => killRuns(() => true);
+const plain = (v) => typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean';
 
 /** One line that says what a call is about. */
 export function summarise(args) {
   if (!args || typeof args !== 'object') return '';
+  const first = (...values) => values.find(plain);
   const steps = Array.isArray(args.steps)
-    ? `${args.steps.length} step(s): ${args.steps.slice(0, 6).map((s) => (typeof s === 'string' ? s : s?.command ?? s?.tool ?? s?.action ?? '?')).join('; ')}`
-    : null;
-  const main = args.command ?? args.url ?? args.path ?? args.pattern ?? args.name ?? args.job_id ?? args.text ?? args.selector ?? steps
-    ?? (Array.isArray(args.args) ? args.args.join(' ') : null);
-  const to = args.to ? `-> ${args.to}` : null;
-  const line = [args.action, main, to].filter((x) => x !== undefined && x !== null && typeof x !== 'object').join(' ').replace(/\s+/g, ' ').trim();
-  return line.length > MAX_SUMMARY ? `${line.slice(0, MAX_SUMMARY)}…` : line;
+    ? `${args.steps.length} step(s): ${args.steps.slice(0, 6).map((s) => first(s, s?.command, s?.tool, s?.action, '?')).join('; ')}`
+    : undefined;
+  const list = Array.isArray(args.args) ? args.args.filter(plain).join(' ') : undefined;
+  const main = first(args.command, args.url, args.path, args.pattern, args.name, args.job_id, args.text, args.selector, steps, list);
+  return cut([args.action, main, plain(args.to) ? `-> ${args.to}` : undefined].filter(plain).join(' ').replace(/\s+/g, ' ').trim(), MAX_SUMMARY);
 }
 
 /**
@@ -112,45 +85,63 @@ export class Monitor {
    */
   async follow({ who, tool, via, describe }, work) {
     const parent = currentCall();
-    const caller = who ?? parent?.who ?? { id: 'local', user: 'local', client: 'this machine', via: 'local' };
-    const args = describe();
-    const call = {
-      id: this.nextId++, parent, who: caller, tool, via: via ?? null, args, startedAt: Date.now(), stopped: false,
+    // A step belongs to whoever made the call it is part of.
+    const caller = parent?.who ?? who ?? { id: 'local', user: 'local', client: 'this machine', via: 'local' };
+    const args = brief(describe());
+    // All that is kept of it. Put together here, where it can fail this call
+    // and nothing else.
+    const shown = {
+      id: this.nextId++,
+      parent: parent?.id ?? null,
+      user: cut(caller.user, 100),
+      client: cut(caller.client, 100),
+      tool,
+      via: via ?? null,
+      summary: summarise(args),
+      args: cut(JSON.stringify(args, null, 2) ?? '', MAX_ARGS),
+      startedAt: Date.now(),
     };
+    const call = { id: shown.id, parent, who: caller, stopped: false, shown };
     const client = this.seen(caller);
     if (!parent) client.calls++;
     this.calls.set(call.id, call);
-    this._tell({ type: 'begin', call: this._public(call) });
+    this._tell({ type: 'begin', call: shown });
 
     const finish = (fields) => {
       this.calls.delete(call.id);
-      const event = { ...this._public(call), at: Date.now(), ms: Date.now() - call.startedAt, ...fields };
+      const event = { ...shown, at: Date.now(), ms: Date.now() - shown.startedAt, ...fields };
       if (event.refused && !parent) client.refused++;
-      this.events.push(event);
-      if (this.events.length > KEEP_EVENTS) this.events.shift();
-      this._tell({ type: 'end', event });
+      this._keep(event);
     };
     try {
-      const out = await context.run(call, async () => {
-        assertMayStart();
+      const out = await withCall(call, async () => {
+        const reason = haltReason();
+        if (reason) throw new PolicyError(reason);
         return work();
       });
       // Killed halfway, it returns whatever it had, as if that were a result.
-      if (isStopped(call)) throw new PolicyError(STOPPED_MESSAGE);
+      const reason = haltReason(call);
+      if (reason) throw new PolicyError(reason);
       finish({ ok: true, ...exitOf(tool, out) });
       return out;
     } catch (err) {
-      finish({ ok: false, refused: err instanceof PolicyError, error: String(err.logged ?? err.message).slice(0, 500) });
-      throw err;
+      // Whatever broke when it was stopped, that is why.
+      const reason = haltReason(call);
+      const told = reason && !(err instanceof PolicyError) ? new PolicyError(reason) : err;
+      finish({ ok: false, refused: told instanceof PolicyError, error: cut(told.logged ?? told.message, 500) });
+      throw told;
     }
+  }
+
+  _keep(event) {
+    this.events.push(event);
+    if (this.events.length > KEEP_EVENTS) this.events.shift();
+    this._tell({ type: 'end', event });
   }
 
   /** Something other than a call: a sign-in, a refusal, a change made in the panel. */
   note(entry) {
-    const event = { id: this.nextId++, at: Date.now(), ...entry };
-    this.events.push(event);
-    if (this.events.length > KEEP_EVENTS) this.events.shift();
-    this._tell({ type: 'end', event });
+    this._keep({ id: this.nextId++, at: Date.now(), ...brief(entry) });
   }
 
   /** Stop a call and everything it started. False when it is already over. */
@@ -158,12 +149,12 @@ export class Monitor {
     const call = this.calls.get(id);
     if (!call) return false;
     call.stopped = true;
-    killRuns((r) => isPartOf(r.call, id));
+    killRuns((c) => isPartOf(c, id));
     return true;
   }
 
   running() {
-    return [...this.calls.values()].filter((c) => !c.parent).map((c) => this._public(c));
+    return [...this.calls.values()].filter((c) => !c.parent).map((c) => c.shown);
   }
 
   subscribe(listener) {
@@ -175,23 +166,5 @@ export class Monitor {
     for (const l of this.listeners) {
       try { l(message); } catch { /* a listener that broke is its own problem */ }
     }
-  }
-
-  _public(call) {
-    let args = null;
-    try {
-      args = JSON.stringify(call.args, null, 2) ?? null;
-    } catch { /* nothing worth showing */ }
-    return {
-      id: call.id,
-      parent: call.parent?.id ?? null,
-      user: call.who.user,
-      client: call.who.client,
-      tool: call.tool,
-      via: call.via,
-      summary: summarise(call.args),
-      args: args && args.length > MAX_ARGS ? `${args.slice(0, MAX_ARGS)}…` : args,
-      startedAt: call.startedAt,
-    };
   }
 }

@@ -109,17 +109,63 @@ function copyable(text, label = 'Copy') {
 /** A button that asks once more, in place, before it does something final. */
 function sureButton(label, sure, run) {
   let armed = null;
+  const calm = () => {
+    clearTimeout(armed);
+    armed = null;
+    button.textContent = label;
+    button.classList.remove('sure');
+  };
   const button = h('button', {
     type: 'button',
     class: 'quiet',
-    onclick: () => {
-      if (armed) { clearTimeout(armed); armed = null; button.disabled = true; run(); return; }
-      button.textContent = sure;
-      button.classList.add('sure');
-      armed = setTimeout(() => { armed = null; button.textContent = label; button.classList.remove('sure'); }, 4000);
+    onclick: async () => {
+      if (!armed) {
+        button.textContent = sure;
+        button.classList.add('sure');
+        armed = setTimeout(calm, 4000);
+        return;
+      }
+      calm();
+      button.disabled = true;
+      await run();
+      // Usually the row is gone by now. If not, it did not work.
+      button.disabled = false;
     },
   }, label);
   return button;
+}
+
+/**
+ * Show `items` as rows that stay the same elements for as long as they are
+ * there. The page is brought up to date all the time, and a button must not be
+ * replaced between the press and the release. `make(item)` returns the row
+ * and a function that writes into it what may change.
+ */
+function syncRows(box, items, key, empty, make) {
+  let rows = box.querySelector(':scope > .rows');
+  if (!items.length) {
+    if (rows || !box.firstChild) box.replaceChildren(h('p', { class: 'empty' }, empty));
+    return;
+  }
+  if (!rows) {
+    rows = h('ul', { class: 'rows' });
+    box.replaceChildren(rows);
+  }
+  const old = new Map([...rows.children].map((li) => [li.dataset.key, li]));
+  items.forEach((item, i) => {
+    const k = String(key(item));
+    let li = old.get(k);
+    old.delete(k);
+    if (!li) {
+      const [element, update] = make(item);
+      li = element;
+      li.dataset.key = k;
+      li.update = update;
+    }
+    li.update?.(item);
+    if (rows.children[i] !== li) rows.insertBefore(li, rows.children[i] ?? null);
+  });
+  for (const li of old.values()) li.remove();
 }
 
 function dialog(...content) {
@@ -132,7 +178,6 @@ const closeButton = (label = 'Close') => h('button', { type: 'button', onclick: 
 const tell = (title, text) => dialog(h('div', { class: 'stack' }, h('h2', {}, title), h('p', {}, text), h('div', { class: 'tools' }, closeButton())));
 
 const card = (...c) => h('div', { class: 'card' }, ...c);
-const list = (items, empty) => card(items.length ? h('ul', { class: 'rows' }, items) : h('p', { class: 'empty' }, empty));
 
 // ----------------------------------------------------------------- notices
 
@@ -187,29 +232,38 @@ function logRow(e, isNew = false) {
 const matches = (e) => (!filter.failed || !e.ok || e.exit) && (filter.steps || !e.parent)
   && (!filter.text || `${e.client} ${e.user} ${e.tool ?? ''} ${e.summary} ${e.error ?? ''}`.toLowerCase().includes(filter.text));
 
-function drawLog(fresh = null) {
+const LOG_ROWS = 200;
+
+function drawLog() {
   const box = $('log');
   if (!box) return;
-  const shown = events.filter(matches).slice(-200).reverse();
+  const shown = events.filter(matches).slice(-LOG_ROWS).reverse();
   box.replaceChildren(...(shown.length
-    ? shown.map((e) => logRow(e, e === fresh))
+    ? shown.map((e) => logRow(e))
     : [h('p', { class: 'empty' }, events.length ? 'Nothing matches.' : 'Nothing has happened since the server started.')]));
 }
 
-function runningRows() {
+/** One more at the top, leaving the others alone. */
+function addToLog(e) {
+  const box = $('log');
+  if (!box || !matches(e)) return;
+  box.querySelector(':scope > .empty')?.remove();
+  box.prepend(logRow(e, true));
+  while (box.children.length > LOG_ROWS) box.lastChild.remove();
+}
+
+const running = () => [
+  ...state.calls.map((c) => ({ key: `call ${c.id}`, title: c.tool, note: `· ${c.client}`, text: c.summary, since: c.startedAt, stop: { call: c.id } })),
+  ...state.jobs.map((j) => ({ key: `job ${j.id}`, title: j.name ?? j.id, note: `· in the background${j.client ? `, by ${j.client}` : ''}`, text: j.command, since: j.startedAt, pid: j.pid, stop: { job: j.id } })),
+];
+
+function runningRow(item) {
+  const time = h('p', { class: 'soft small num' });
   return [
-    ...state.calls.map((c) => h('li', {},
-      h('div', {},
-        h('p', { class: 'title' }, c.tool, ' ', h('span', { class: 'soft' }, `· ${c.client}`)),
-        h('code', {}, c.summary),
-        h('p', { class: 'soft small num' }, `for ${span(Date.now() - c.startedAt)}`)),
-      h('button', { type: 'button', onclick: () => act('stop', { call: c.id }) }, 'Stop'))),
-    ...state.jobs.map((j) => h('li', {},
-      h('div', {},
-        h('p', { class: 'title' }, j.name ?? j.id, ' ', h('span', { class: 'soft' }, `· in the background${j.client ? `, by ${j.client}` : ''}`)),
-        h('code', {}, j.command),
-        h('p', { class: 'soft small num' }, `for ${span(Date.now() - j.startedAt)}${j.pid ? ` · pid ${j.pid}` : ''}`)),
-      h('button', { type: 'button', onclick: () => act('stop', { job: j.id }) }, 'Stop'))),
+    h('li', {},
+      h('div', {}, h('p', { class: 'title' }, item.title, ' ', h('span', { class: 'soft' }, item.note)), h('code', {}, item.text), time),
+      h('button', { type: 'button', onclick: () => act('stop', item.stop) }, 'Stop')),
+    (now) => { time.textContent = `for ${span(Date.now() - now.since)}${now.pid ? ` · pid ${now.pid}` : ''}`; },
   ];
 }
 
@@ -225,8 +279,8 @@ function activity() {
       copyable('terminalmcp service install'))];
   }
   return [
-    h('section', {}, h('div', { class: 'head' }, h('h2', {}, 'Running now')), h('div', { id: 'running' })),
-    h('section', {}, h('div', { class: 'head' }, h('h2', {}, 'Clients')), h('div', { id: 'clients' })),
+    h('section', {}, h('div', { class: 'head' }, h('h2', {}, 'Running now')), h('div', { id: 'running', class: 'card' })),
+    h('section', {}, h('div', { class: 'head' }, h('h2', {}, 'Clients')), h('div', { id: 'clients', class: 'card' })),
     h('section', {},
       h('div', { class: 'head' }, h('h2', {}, 'Log'),
         h('div', { class: 'tools' },
@@ -240,14 +294,21 @@ function activity() {
 
 function drawActivity() {
   if (!$('running')) return;
-  $('running').replaceChildren(list(runningRows(), 'Nothing.'));
-  $('clients').replaceChildren(list(state.clients.map((c) => h('li', {},
-    h('div', {},
-      h('p', { class: 'title' }, c.client),
-      h('p', { class: 'soft small' }, `${c.user === 'local' ? '' : `${c.user}, `}${VIA[c.via] ?? c.via} · ${c.calls} call${c.calls === 1 ? '' : 's'}${c.refused ? `, ${c.refused} refused` : ''} · last ${ago(c.lastSeen)}`),
-      c.levels && levelTags(c.levels)),
-    (state.keys.some((k) => k.id === c.id) || state.logins.some((l) => l.id === c.id))
-      && sureButton('Revoke', 'Revoke its access?', () => act('revoke', { id: c.id })))), 'None since the server started.'));
+  syncRows($('running'), running(), (x) => x.key, 'Nothing.', runningRow);
+  syncRows($('clients'), state.clients, (c) => c.id, 'None since the server started.', (c) => {
+    const line = h('p', { class: 'soft small' });
+    const levels = h('div', {});
+    const revoke = sureButton('Revoke', 'Revoke its access?', () => act('revoke', { id: c.id }));
+    let shown = null;
+    return [
+      h('li', {}, h('div', {}, h('p', { class: 'title' }, c.client), line, levels), revoke),
+      (now) => {
+        line.textContent = `${now.user === 'local' ? '' : `${now.user}, `}${VIA[now.via] ?? now.via} · ${now.calls} call${now.calls === 1 ? '' : 's'}${now.refused ? `, ${now.refused} refused` : ''} · last ${ago(now.lastSeen)}`;
+        if (shown !== String(now.levels)) { shown = String(now.levels); levels.replaceChildren(now.levels ? levelTags(now.levels) : ''); }
+        revoke.hidden = ![...state.keys, ...state.logins].some((k) => k.id === now.id);
+      },
+    ];
+  });
   const s = state.server;
   const fact = (name, value) => value && [h('div', {}, h('dt', {}, name), h('dd', {}, value))];
   $('facts').replaceChildren(card(h('dl', { class: 'facts' },
@@ -261,31 +322,35 @@ function drawActivity() {
 // ------------------------------------------------------------------ access
 
 function access() {
-  return [h('section', { id: 'keys' }), h('section', { id: 'logins' })];
+  return [
+    h('section', {},
+      h('div', { class: 'head' },
+        h('div', {}, h('h2', {}, 'Access keys'), h('p', { class: 'soft' }, 'For scripts, and for clients that cannot open a browser to sign in.')),
+        h('button', { type: 'button', class: 'main', id: 'new-key', onclick: newKey }, 'New key')),
+      h('div', { class: 'card', id: 'keys' })),
+    h('section', {},
+      h('div', {}, h('h2', {}, 'Logins'), h('p', { class: 'soft' }, 'Clients that somebody has connected by signing in.')),
+      h('div', { class: 'card', id: 'logins' })),
+  ];
 }
 
 function drawAccess() {
   if (!$('keys')) return;
   const until = (t) => (t ? `until ${day.format(t)}` : 'no expiry');
-  $('keys').replaceChildren(
-    h('div', { class: 'head' },
-      h('div', {}, h('h2', {}, 'Access keys'), h('p', { class: 'soft' }, 'For scripts, and for clients that cannot open a browser to sign in.')),
-      h('button', { type: 'button', class: 'main', disabled: !state.people.length, onclick: newKey }, 'New key')),
-    list(state.keys.map((k) => h('li', {},
-      h('div', {},
-        h('p', { class: 'title' }, k.name),
-        h('p', { class: 'soft small' }, `${k.person} · ${used(k.lastUsedAt)} · made ${day.format(k.createdAt)} · ${until(k.expiresAt)}`),
-        levelTags(k.levels)),
-      sureButton('Revoke', 'Revoke this key?', () => act('revoke', { id: k.id })))),
-    state.people.length ? 'No keys.' : 'Add a person in Settings first: every key belongs to somebody.'));
-  $('logins').replaceChildren(
-    h('div', {}, h('h2', {}, 'Logins'), h('p', { class: 'soft' }, 'Clients that somebody has connected by signing in.')),
-    list(state.logins.map((l) => h('li', {},
-      h('div', {},
-        h('p', { class: 'title' }, l.client),
-        h('p', { class: 'soft small' }, `${l.login} on ${VIA[l.provider] ?? l.provider} · ${used(l.lastUsedAt)} · ${until(l.expiresAt)}`),
-        levelTags(l.levels)),
-      sureButton('Revoke', 'Sign it out?', () => act('revoke', { id: l.id })))), 'Nobody has signed in.'));
+  const row = (title, sure, describe) => (item) => {
+    const line = h('p', { class: 'soft small' });
+    return [
+      h('li', {}, h('div', {}, h('p', { class: 'title' }, title(item)), line, levelTags(item.levels)),
+        sureButton('Revoke', sure, () => act('revoke', { id: item.id }))),
+      (now) => { line.textContent = describe(now); },
+    ];
+  };
+  $('new-key').disabled = !state.people.length;
+  syncRows($('keys'), state.keys, (k) => k.id,
+    state.people.length ? 'No keys.' : 'Add a person in Settings first: every key belongs to somebody.',
+    row((k) => k.name, 'Revoke this key?', (k) => `${k.person} · ${used(k.lastUsedAt)} · made ${day.format(k.createdAt)} · ${until(k.expiresAt)}`));
+  syncRows($('logins'), state.logins, (l) => l.id, 'Nobody has signed in.',
+    row((l) => l.client, 'Sign it out?', (l) => `${l.login} on ${VIA[l.provider] ?? l.provider} · ${used(l.lastUsedAt)} · ${until(l.expiresAt)}`));
 }
 
 async function newKey() {
@@ -361,16 +426,19 @@ function levelPicker(all, chosen, offered = null) {
 }
 const pickedLevels = (box) => [...box.querySelectorAll('input:checked')].map((i) => i.value);
 
-let form = null;
+// What somebody has typed and not saved, while they look at something else.
+let draft = null;
 
 async function settings() {
+  if (draft) return draft;
   let data;
   try { data = await call('settings'); } catch (err) { return [h('p', { class: 'empty' }, err.message)]; }
-  form = buildForm(data);
-  return [h('section', {},
+  const form = buildForm(data, () => { draft = nodes; });
+  const nodes = [h('section', {},
     h('h1', {}, data.exists ? 'Settings' : 'Decide who can use this machine'),
     h('p', { class: 'soft' }, 'For access over HTTP. A client on this machine that starts the server itself is not affected.')),
   form.element];
+  return nodes;
 }
 
 let fieldId = 0;
@@ -382,7 +450,7 @@ function field(name, label, control, ...hints) {
     target ? h('label', { for: id }, label) : h('p', { class: 'label' }, label), control, ...hints.filter(Boolean).map((t) => (typeof t === 'string' ? h('p', { class: 'soft small' }, t) : t)));
 }
 
-function buildForm(data) {
+function buildForm(data, onChange) {
   const text = (value, props = {}) => h('input', { value: value ?? '', autocomplete: 'off', spellcheck: 'false', ...props });
   const folders = (value) => h('textarea', { value: (value ?? []).join('\n'), spellcheck: 'false', rows: Math.max(2, (value ?? []).length) });
 
@@ -428,7 +496,7 @@ function buildForm(data) {
     const rows = [];
     const renumber = () => rows.forEach((r, i) => r.element.querySelectorAll('[data-part]').forEach((el) => { el.dataset.field = `${kind}.${i}.${el.dataset.part}`; }));
     const add = (value) => {
-      const row = build(value, (r) => { rows.splice(rows.indexOf(r), 1); r.element.remove(); renumber(); sync(); });
+      const row = build(value, (r) => { rows.splice(rows.indexOf(r), 1); r.element.remove(); renumber(); sync(); touched(); });
       rows.push(row);
       element.append(row.element);
       renumber();
@@ -491,15 +559,16 @@ function buildForm(data) {
   // ---- put together
   const status = h('p', { class: 'soft', role: 'status' }, data.exists ? `Kept in ${data.file}` : 'Nothing is saved yet.');
   const save = h('button', { class: 'main' }, 'Save');
+  const touched = () => { status.textContent = 'Not saved yet.'; onChange(); };
   const rest = h('div', { class: 'card' },
     h('fieldset', { 'data-field': 'address' }, h('legend', {}, 'How this machine is reached'), address, publicField, tokenField),
     h('fieldset', {}, h('legend', {}, 'Signing in'),
       h('p', { class: 'soft' }, 'The service only says who somebody is. TerminalMCP gets no access to their repositories.'),
       providers.map((p) => p.element)),
     h('fieldset', {}, h('legend', {}, 'People'), people.element,
-      h('div', {}, h('button', { type: 'button', onclick: () => { people.add({ name: '', levels: ['read'], folders: [], accounts: {} }).name.focus(); sync(); } }, 'Add a person'))),
+      h('div', {}, h('button', { type: 'button', onclick: () => { people.add({ name: '', levels: ['read'], folders: [], accounts: {} }).name.focus(); sync(); touched(); } }, 'Add a person'))),
     h('fieldset', { id: 'orgs' }, h('legend', {}, 'Organizations'), orgs.element,
-      h('div', {}, h('button', { type: 'button', onclick: () => { orgs.add({ provider: providers.find((p) => p.on.checked)?.name ?? 'github', org: '', levels: ['read'], folders: [] }).org.focus(); } }, 'Let in an organization'))),
+      h('div', {}, h('button', { type: 'button', onclick: () => { orgs.add({ provider: providers.find((p) => p.on.checked)?.name ?? 'github', org: '', levels: ['read'], folders: [] }).org.focus(); touched(); } }, 'Let in an organization'))),
     h('fieldset', { id: 'duration' }, h('legend', {}, 'How long a login lasts'), field('sessionDays', 'Days', sessionDays, '0 means until it is revoked. For logins from now on.')));
 
   function sync() {
@@ -522,7 +591,7 @@ function buildForm(data) {
   const element = h('form', {
     novalidate: true,
     oninput: (e) => {
-      status.textContent = 'Not saved yet.';
+      touched();
       const wrong = e.target.closest('[data-field]:has(> .error)');
       if (wrong) clearErrors(wrong);
     },
@@ -546,6 +615,7 @@ function buildForm(data) {
           orgs: element.querySelector('#orgs').hidden ? [] : orgs.rows.map((r) => ({ provider: r.provider.value, org: r.org.value, levels: pickedLevels(r.levels), folders: r.folder.value.split('\n') })),
         });
         state = out.state;
+        draft = null;
         await show('settings');
         const said = document.querySelector('.savebar p');
         said.textContent = ['Saved. It applies from now on.', ...out.notes].join(' ');
@@ -603,13 +673,13 @@ async function show(name) {
 }
 
 function draw() {
-  $('notices').replaceChildren(...notices());
+  const said = h('div', {}, notices());
+  // The same words, the same buttons: leave them where they are.
+  if (said.textContent !== $('notices').textContent) $('notices').replaceChildren(...said.childNodes);
   if (!state) return;
   $('machine').textContent = state.machine;
   document.title = `${state.blockedSince ? 'Stopped · ' : ''}TerminalMCP on ${state.machine}`;
   $('block').hidden = Boolean(state.blockedSince) || !session;
-  // Not while a button in there is asking "sure?".
-  if (document.querySelector('main button.sure')) return;
   if (state.server.running) drawActivity();
   drawAccess();
 }
@@ -645,7 +715,7 @@ function take(message) {
   if (message.type === 'end') {
     events.push(message.event);
     if (events.length > 500) events.shift();
-    if (matches(message.event)) drawLog(message.event);
+    addToLog(message.event);
   }
   refreshSoon();
 }

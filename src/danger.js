@@ -619,9 +619,17 @@ export function dangersOf(command, {
     const win = windows || ['cmd', ...POWERSHELLS].includes(nameOf(wordOf(shell?.[0] ?? '')));
     const known = Object.fromEntries(Object.entries(values).map(([k, v]) => [win ? k.toLowerCase() : k, v]));
     // With what is known of it already. Next to how it is written, not instead.
-    const filled = (text) => text.replace(/\$\{(\w+)\}|\$(?:env:)?(\w+)|%(\w+)%/gi, (all, a, b, c) => { const n = win ? (a ?? b ?? c).toLowerCase() : a ?? b ?? c; return Object.hasOwn(known, n) ? known[n] : all; });
+    const filled = (text) => text.replace(/"(\$\{\w+\[@\]\})"/g, '$1').replace(/\$\{[=~^]*(\w+)(?:\[[^\]]*\])?\}|\$(?:env:|[=~^]+)?(\w+)|%(\w+)%/gi, (all, a, b, c) => { const n = win ? (a ?? b ?? c).toLowerCase() : a ?? b ?? c; return Object.hasOwn(known, n) ? known[n] : all; });
     const text = String(command);
     if (filled(text) !== text) line(filled(text), win);
+    // An alias can stand in the middle of a line as well: in zsh one of any
+    // place, elsewhere behind one that ends in a blank.
+    const aliases = Object.entries(ctx.defined).filter(([, d]) => d.isAlias);
+    let spelledOut = filled(text);
+    for (let round = 0; aliases.length && round < 3 && spelledOut.length < 20000; round++) {
+      for (const [n, { body }] of aliases) spelledOut = spelledOut.replace(new RegExp(`(^|[\\s;&|(){}])${n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=$|[\\s;&|(){}])`, win ? 'gi' : 'g'), (_, a) => `${a}${body}`);
+      line(spelledOut, win);
+    }
     // Each for itself: whether, and with what, it is called does not always show.
     for (const [name, { body }] of Object.entries(ctx.defined)) {
       const { [name]: _, ...others } = ctx.defined;
@@ -686,25 +694,34 @@ function lookAt(commands, ctx) {
      */
     const standsFor = ([first, ...rest]) => {
       const name = first && Object.keys(ctx.defined).find((n) => n === first.text || (windows && n.toLowerCase() === first.text.toLowerCase()));
-      if (!name || ctx.within > 3) return;
+      if (!name || ctx.within > 6) return;
       const { body, isAlias } = ctx.defined[name];
       const what = `${name} ${rest.map((w) => w.text).join(' ')}`;
       if (left.seen.has(what)) return;
       left.seen.add(what);
-      const inner = takeApart(body, { windows });
-      if (isAlias && inner.length) inner.at(-1).words.push(...rest);
-      else {
+      // Not inside itself, where `ls` in `alias ls='ls -l'` is the program again.
+      const { [name]: _, ...others } = ctx.defined;
+      const next = { ...ctx, depth: depth + 1, within: ctx.within + 1, defined: others };
+      if (isAlias) {
+        const inner = takeApart(body, { windows });
+        inner.at(-1)?.words.push(...rest);
+        lookAt(inner, next);
+        return;
+      }
+      // With all of them, and without those that `shift` may have taken off.
+      const shifts = Math.min(3, rest.length, body.match(/\bshift\b/g)?.length ?? 0);
+      for (let k = 0; k <= shifts; k++) {
+        const inner = takeApart(body, { windows });
+        const given = rest.slice(k);
         for (const c of inner) {
           c.words = c.words.flatMap((w) => {
-            if (ALL_OF_THEM.test(w.text)) return rest;
+            if (ALL_OF_THEM.test(w.text)) return given;
             const n = ONE_OF_THEM.exec(w.text);
             return n ? rest.slice((n[1] ?? n[2] ?? n[3]) - 1, n[1] ?? n[2] ?? n[3]) : [w];
           });
         }
+        lookAt(inner, next);
       }
-      // Not inside itself, where `ls` in `alias ls='ls -l'` is the program again.
-      const { [name]: _, ...others } = ctx.defined;
-      lookAt(inner, { ...ctx, depth: depth + 1, within: ctx.within + 1, defined: others });
     };
     const simple = (list) => {
       // A line can be built so that it comes to more than there are stars.

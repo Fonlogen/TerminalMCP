@@ -32,7 +32,7 @@ const SKIP = `__tmcp*|__TMCP*|${PASSING.join('|')}`;
 // in it can contain:
 //   p folder   P folder before   v NAME=value   e NAME (exported)
 //   d declarations: of the variable named before, or of its own
-//   f name, then its definition (F: definitions in one)   x exported functions
+//   f name, then its definition   x exported functions
 //   a aliases   s, o options   l what could not be put back at the start
 // The last one is "end": without it, it is not all there. The first command of a
 // session says it twice, and ahead of it all how things are in a shell that has
@@ -74,6 +74,8 @@ const SAVE = {
     builtin printf 'a\0'; builtin alias -L; builtin alias -sL; builtin printf '\0s\0umask %s\0' "$(builtin umask)"`,
   // dash, busybox, ksh, mksh: what POSIX has, and functions where there is a way to print them.
   sh: sh`
+    IFS=' 	
+'
     if [ "@{KSH_VERSION-}" ]; then command printf 'k\0ksh\0'; else command printf 'k\0sh\0'; fi
     command export -p | while IFS= read -r __tmcp_l; do
       __tmcp_l=@{__tmcp_l#export }; __tmcp_l=@{__tmcp_l#typeset -x }; __tmcp_l=@{__tmcp_l#declare -x }; __tmcp_n=@{__tmcp_l%%=*}
@@ -96,7 +98,15 @@ const SAVE = {
       fi
     done
     if [ "$__tmcp_j" ]; then command printf 'v\0IFS=%s\0' "$__tmcp_i"; else command printf 's\0unset IFS\0'; fi
-    command printf 'F\0'; command typeset -f 2>/dev/null; command printf '\0a\0'; alias; command printf '\0s\0umask %s\0' "$(umask)"`,
+    if [ "@{KSH_VERSION-}" ]; then
+      # One by one: ksh does not always put a line break between two.
+      for __tmcp_n in $(command typeset +f); do
+        __tmcp_n=@{__tmcp_n%%\(*}
+        case $__tmcp_n in __tmcp*) continue;; esac
+        command printf 'f\0%s\0' "$__tmcp_n"; command typeset -f "$__tmcp_n"; command printf '\0'
+      done
+    fi
+    command printf 'a\0'; alias; command printf '\0s\0umask %s\0' "$(umask)"`,
 };
 
 // All of it is read before the state is in place, so that no alias of the
@@ -107,7 +117,7 @@ const SAVE = {
 // something aside. What the command starts could write to it, but does not
 // know of it; whoever reads it does not wait for the end of it. Only dash and
 // its like cannot name a number above 9; they close it for as long as the
-// command runs, and mksh has a look whether 9 is still what it was.
+// command runs. mksh has 9 for it.
 const wrapper = (chunks) => sh`
 __tmcp_b=command; [ "@{ZSH_VERSION-}" ] && __tmcp_b=builtin
 __tmcp_out=3
@@ -119,11 +129,12 @@ __tmcp_save() {
   __tmcp_f=$-; __tmcp_i=@{IFS-}; __tmcp_j=@{IFS+x}
   if [ "@{ZSH_VERSION-}" ]; then __tmcp_o=$(builtin setopt); builtin emulate -L zsh; else __tmcp_o=$($__tmcp_b set +o 2>/dev/null); fi
   $__tmcp_b set +euxvf
-  if [ "$__tmcp_out" = 9 ]; then
-    [ -S /dev/fd/9 ] || return 0
-    [ /dev/fd/9 -ef /dev/fd/1 ] && return 0
-    [ /dev/fd/9 -ef /dev/fd/2 ] && return 0
-  fi
+  # These two have a number of ours that the command can have used all the same.
+  case $__tmcp_out@{__tmcp_file-} in 9|187)
+    [ -S /dev/fd/$__tmcp_out ] || return 0
+    [ /dev/fd/$__tmcp_out -ef /dev/fd/1 ] && return 0
+    [ /dev/fd/$__tmcp_out -ef /dev/fd/2 ] && return 0
+  esac
   {
     $__tmcp_b printf 'p\0%s\0P\0%s\0l\0%s\0' "$PWD" "@{OLDPWD-}" "$__tmcp_lost"
     if [ "@{BASH_VERSION-}" ]; then eval "$__tmcp_bash"; elif [ "@{ZSH_VERSION-}" ]; then eval "$__tmcp_zsh"; else eval "$__tmcp_sh"; fi
@@ -206,15 +217,17 @@ const unix = {
     let last = null;
     for (let i = 0; i + 1 < parts.length; i += 2) {
       const [what, text] = [parts[i], parts[i + 1]];
-      if (what === 'end') { base = madeOf(state, flags); state = nothing(); } else if (what === 'k') state.kind = text;
+      // It is said before the command runs. Whoever says it once more is not us.
+      if (what === 'end' && base) return null;
+      if (what === 'end') { base = madeOf(state, flags); state = nothing(); continue; }
+      if (what === 'k') state.kind = text;
       else if (what === 'p') state.cwd = text;
       else if (what === 'P') state.before = text;
       else if (what === 'l') state.lost = text.split(' ').filter(Boolean);
       else if (what === 'e') { if (!PASSING.includes(text)) state.exported.push(text); } else if (what === 'v') { last = text.slice(0, text.indexOf('=')); state.variables[last] = text.slice(last.length + 1); continue; } else if (what === 'd') {
         if (text.trim()) state.declared.push(text.trimEnd());
         if (last && text.trim()) state.declarations[last] = text.trimEnd();
-      } else if (what === 'f') { state.functions[text] = parts[i + 2]; i++; } else if (what === 'F') state.functions = definitions(text);
-      else if (what === 'x') state.exportedFunctions = [...text.matchAll(/^declare -\w*x\w* (\S+)$/gm)].map((m) => m[1]).filter((n) => !n.startsWith('__tmcp'));
+      } else if (what === 'f') { state.functions[text] = parts[i + 2]; i++; } else if (what === 'x') state.exportedFunctions = [...text.matchAll(/^declare -\w*x\w* (\S+)$/gm)].map((m) => m[1]).filter((n) => !n.startsWith('__tmcp'));
       else if (what === 'a') state.aliasText = text;
       else if (what === 's') { if (text.trim()) state.settings.push(...text.trim().split('\n').filter((l) => !/expand_aliases|-u compat\d/.test(l)).map((l) => l.replace(/^(?=(shopt|umask) )/, state.kind === 'bash' ? 'builtin ' : ''))); } else if (what === 'o') state.options = text.trim().split('\n').filter(Boolean);
       else if (what === '-') flags = text;
@@ -254,17 +267,6 @@ const unquoted = (word) => word.replace(/\$'((?:\\[\s\S]|[^'\\])*)'|'([^']*)'|\\
   c !== undefined ? c.replace(/\\([\s\S])/g, (__, x) => ({ n: '\n', t: '\t', r: '\r', e: '\x1b' })[x] ?? x) : plain ?? one
 ));
 
-/** Functions printed one after the other, by name. */
-function definitions(text) {
-  const out = {};
-  const starts = [...text.matchAll(/^(?:function\s+([\w.-]+)|([\w.-]+)\s*\(\s*\))\s*\{?/gm)];
-  starts.forEach((m, i) => {
-    const name = m[1] ?? m[2];
-    if (!name.startsWith('__tmcp')) out[name] = text.slice(m.index, starts[i + 1]?.index).trimEnd();
-  });
-  return out;
-}
-
 /** Whether what came back is whole, as a list. Null when it is not. */
 export function partsOf(text) {
   const parts = text.split('\0');
@@ -295,7 +297,8 @@ const fish = {
     return [
       // For `cd -`, which looks at this.
       'set -g __fish_cd_direction prev',
-      ...state.settings, ...state.declared,
+      // PATH last: where fish_user_paths is set, fish puts that in front of it.
+      ...state.settings, ...state.declared.filter((l) => !/^set -gx? PATH /.test(l)), ...state.declared.filter((l) => /^set -gx? PATH /.test(l)),
       ...Object.entries(env).filter(([n]) => NAME.test(n)).map(([n, v]) => `set -gx ${n} ${fishQuote(v)}`),
       // Each by itself: one that cannot be read must not take the others with it.
       ...Object.entries(state.functions).map(([n, body]) => `printf '%s\\n' ${fishQuote(body)} | source; or set -ga __tmcp_lost ${fishQuote(n)}`),

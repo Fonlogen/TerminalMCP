@@ -51,7 +51,7 @@ try { . $__tmcp_run } finally {
     if ($__tmcp_x.Name -match '^(__tmcp.*|args|input|this|_|PSItem|Matches|foreach|switch|MyInvocation|PSBoundParameters|PSCommandPath|PSScriptRoot|LASTEXITCODE|StackTrace|\\?|\\^|\\$)$') { continue }
     $__tmcp_v[$__tmcp_x.Name] = $__tmcp_x.Value
     if ($__tmcp_x.Value -is [string] -or $__tmcp_x.Value -is [ValueType]) { $__tmcp_shown[$__tmcp_x.Name] = "$($__tmcp_x.Value)" }
-    elseif ($__tmcp_x.Value -is [System.Collections.IEnumerable]) { try { $__tmcp_l[$__tmcp_x.Name] = ConvertTo-Json -InputObject $__tmcp_x.Value -Compress -Depth 2 -WarningAction SilentlyContinue } catch { } }
+    elseif ($__tmcp_x.Value -is [System.Collections.IEnumerable] -or $__tmcp_x.Value -is [System.Management.Automation.PSCustomObject]) { try { $__tmcp_l[$__tmcp_x.Name] = ConvertTo-Json -InputObject $__tmcp_x.Value -Compress -Depth 2 -WarningAction SilentlyContinue } catch { } }
   }
   $__tmcp_f = @{}; Get-ChildItem Function: | Where-Object { $__tmcp_functions[$_.Name] -ne "$($_.Definition)" } | ForEach-Object { $__tmcp_f[$_.Name] = "$($_.Definition)" }
   $__tmcp_a = @{}; Get-Alias | Where-Object { $__tmcp_aliases[$_.Name] -ne $_.Definition } | ForEach-Object { $__tmcp_a[$_.Name] = $_.Definition }
@@ -72,7 +72,7 @@ if ($null -eq $__tmcp_code) { exit 0 } else { exit $__tmcp_code }
       kind: 'powershell',
       cwd: data.cwd,
       env: data.env ?? {},
-      variables: { ...data.env, ...data.variables, ...Object.fromEntries(Object.entries(data.lists ?? {}).map(([n, v]) => [n, inOrder(v)])) },
+      variables: both(data.env, { ...data.variables, ...Object.fromEntries(Object.entries(data.lists ?? {}).map(([n, v]) => [n, inOrder(v)])) }),
       functions: data.functions ?? {},
       aliases: Object.fromEntries(Object.entries(data.aliases ?? {})),
       script: data.script,
@@ -81,6 +81,43 @@ if ($null -eq $__tmcp_code) { exit 0 } else { exit $__tmcp_code }
     };
   },
 };
+
+/** $env:X and $X are two. Where there are both, the first is called so. */
+function both(env = {}, own) {
+  const names = new Set(Object.keys(own).map((n) => n.toLowerCase()));
+  return { ...Object.fromEntries(Object.entries(env).map(([n, v]) => [names.has(n.toLowerCase()) ? `env:${n}` : n, v])), ...own };
+}
+
+/**
+ * What PSSerializer has written, so that the same is the same: tables sorted,
+ * and what it says once and refers to later said each time. What is left of it
+ * is of no use but to be compared.
+ */
+export function comparable(xml) {
+  if (!xml) return null;
+  const root = { name: '', attrs: '', inner: [], text: '' };
+  const byId = {};
+  const open = [root];
+  for (const [, end, name, attrs, single, text] of xml.matchAll(/<(\/?)([\w]+)((?:\s+[\w:]+="[^"]*")*)\s*(\/?)>([^<]*)/g)) {
+    if (end) { if (open.length > 1) open.pop(); open.at(-1).text += ''; continue; }
+    const node = { name, attrs: attrs.replace(/ RefId="\d+"/, '').trim(), inner: [], text, ref: / RefId="(\d+)"/.exec(attrs)?.[1] };
+    if (node.ref && /^(Obj|TN)$/.test(name)) byId[`${name} ${node.ref}`] = node;
+    open.at(-1).inner.push(node);
+    if (!single) open.push(node);
+  }
+  const written = new Map();
+  const write = (node, within) => {
+    const target = node.name === 'Ref' ? byId[`Obj ${node.ref}`] : node.name === 'TNRef' ? byId[`TN ${node.ref}`] : null;
+    if (target) return within.includes(target) ? `(up ${within.length - within.indexOf(target)})` : write(target, within);
+    if (written.has(node)) return written.get(node);
+    const inner = node.inner.map((n) => write(n, [...within, node]));
+    if (/^(DCT|Props|MS)$/.test(node.name)) inner.sort();
+    const out = `(${node.name} ${node.attrs} ${JSON.stringify(node.text.trim() ? node.text : '')}${inner.join('')})`;
+    written.set(node, out);
+    return out;
+  };
+  return write(root, []);
+}
 
 /** The tables of PowerShell are in another order every time it runs. */
 function inOrder(json) {

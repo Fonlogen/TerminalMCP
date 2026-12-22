@@ -18,7 +18,7 @@ import { PolicyError } from './policy.js';
 import { checkpoint, isGone } from './running.js';
 import { ensureScriptDir, resolveShell } from './shells.js';
 import { KINDS_OF_STATE, chunksOf, partsOf } from './shellstate.js';
-import { cmd, power, psFile, psPipe } from './shellstate-windows.js';
+import { cmd, comparable, power, psFile, psPipe } from './shellstate-windows.js';
 
 const IS_WIN = process.platform === 'win32';
 const IDLE_MS = 24 * 60 * 60 * 1000;
@@ -31,9 +31,9 @@ const NAME = /^[A-Za-z_]\w*$/;
 /** Shown and known without being asked for: they are of the shell itself. */
 const PASSING = /^(PWD|OLDPWD|SHLVL|_)$/;
 /** These decide where a command goes or what it finds, whether it is an exported one or not. */
-const DECIDES = /^(PATH|PATHEXT|CDPATH|IFS|HOME|USERPROFILE)$/i;
+const DECIDES = /^(PATH|PATHEXT|CDPATH|IFS|HOME|USERPROFILE|PS4)$/i;
 /** And these only what something looks like. */
-const LOOKS = /^(PS[1-4]|PROMPT|COLUMNS|LINES|TERM|COLORTERM|LANG|LC_\w+|VIRTUAL_ENV_PROMPT)$/i;
+const LOOKS = /^(PS[1-3]|PROMPT|COLUMNS|LINES|TERM|COLORTERM|LANG|LC_\w+|VIRTUAL_ENV_PROMPT)$/i;
 /** What makes a pattern mean something else. */
 const PATTERNS = /glob|nomatch|brace|shwordsplit|cshnull|autocd|cdable/i;
 /** Between the words of a line, when quotes do not count. */
@@ -41,9 +41,6 @@ const BETWEEN = /[\s;&|()<>{}$=,:[\]`]+/;
 
 const size = (text) => Buffer.byteLength(text, 'utf8');
 const sorted = (object) => Object.entries(object ?? {}).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-
-/** What PowerShell has written down, whatever the order of it: every line with the one before. */
-const anyOrder = (script) => script && script.replace(/ RefId="\d+"/g, '').split('\n').map((l, i, all) => `${all[i - 1] ?? ''}${l}`).sort();
 
 /** Which of the ways to carry the state a shell has. */
 function carrierOf(shell) {
@@ -62,6 +59,12 @@ function namedIn(text) {
   for (const [place] of String(text).matchAll(/\$\{[^}]*\}|\(\([^)]*\)\)|\$[^\s"';&|)]+|@\w+|%[^%\s]+%|![^!\s]+!/g)) for (const [name] of place.matchAll(/[A-Za-z_]\w*/g)) out.add(name);
   return out;
 }
+
+/** What $'…' stands for, as far as letters go. */
+const spelled = (text) => text.replace(/\\(?:x([\da-f]{1,2})|u([\da-f]{1,4})|([0-7]{1,3}))/gi, (_, x, u, o) => String.fromCharCode(x || u ? parseInt(x ?? u, 16) : parseInt(o, 8)));
+
+/** The words in a list as bash, zsh and ksh write it: ([0]="a b" [1]="c"). */
+const wordsOf = (list) => list.slice(1, -1).replace(/(^|\s)\[[^\]]*\]=/g, '$1').replace(/["']/g, '').trim();
 
 export class Session {
   constructor(cfg, { shell: spec, room = () => MAX_STATE }) {
@@ -131,7 +134,7 @@ export class Session {
     if (!at.digest) {
       const s = at.state;
       at.digest = createHash('sha256').update(JSON.stringify([this.shell.command, at.cwd, s && [
-        s.before, sorted(s.variables), sorted(s.env), sorted(s.functions), sorted(s.aliases), sorted(s.endings), s.aliasText, [...s.exported ?? []].sort(), [...s.declared ?? []].sort(), s.settings, s.options, anyOrder(s.script),
+        s.before, sorted(s.variables), sorted(s.env), sorted(s.functions), sorted(s.aliases), sorted(s.endings), s.aliasText, [...s.exported ?? []].sort(), [...s.declared ?? []].sort(), s.settings, s.options, comparable(s.script), [...s.exportedFunctions ?? []].sort(),
       ], sorted(at.odd)])).digest('hex');
     }
     return at.digest;
@@ -147,7 +150,9 @@ export class Session {
   definedIn(text) {
     const out = {};
     if (!this.state) return out;
-    const { functions = {}, aliases = {}, endings = {} } = this.state;
+    const { functions = {}, aliases = {}, endings = {}, variables = {} } = this.state;
+    // With `set -x`, the shell runs what is in there in front of every line.
+    if (/\$\(|`/.test(variables.PS4 ?? '') && variables.PS4 !== this._usual().PS4) out.PS4 = { body: `: "${variables.PS4}"`, isAlias: false };
     const anyCase = this.carrier === 'power' || this.carrier === 'cmd';
     const same = (t) => (anyCase ? t.toLowerCase() : t);
     const all = new Map();
@@ -161,10 +166,14 @@ export class Session {
     if (!all.size) return out;
     const anywhere = [...all].filter(([n, d]) => d.anywhere || BETWEEN.test(n)).map(([n]) => n);
     // `cl'ea'n` and `\clean` are clean.
-    const bare = (t) => same(String(t).replace(/\\\r?\n/g, '').replace(/\$(?=['"])/g, '').replace(anyCase ? /[`'"^]/g : /[\\'"]/g, ''));
+    const bare = (t) => same(String(t).replace(/\\\r?\n/g, '').replace(/\$'((?:\\[\s\S]|[^'\\])*)'/g, (_, c) => spelled(c)).replace(/\$(?=['"])/g, '').replace(anyCase ? /[`'"^]/g : /[\\'"]/g, ''));
     const queue = [text, this._byThemselves(bare(text))];
+    const filled = new Set();
     while (queue.length) {
-      const t = bare(queue.pop());
+      const next = queue.pop();
+      // `$EDITOR x` calls what that says.
+      for (const n of namedIn(next)) if (!filled.has(n) && Object.hasOwn(variables, n)) { filled.add(n); queue.push(variables[n]); }
+      const t = bare(next);
       for (const n of [...new Set(t.split(BETWEEN)), ...anywhere.filter((a) => t.includes(a))]) {
         const d = all.get(n);
         if (!d) continue;
@@ -204,20 +213,21 @@ export class Session {
     const anyCase = this.carrier === 'power' || this.carrier === 'cmd';
     const same = (n) => (anyCase ? n.toLowerCase() : n);
     const named = new Set([...namedIn(all)].map(same));
-    const usual = { ...(this.carrier === 'unix' ? { IFS: ' \t\n' } : {}), ...this._usual() };
+    const usual = { ...(this.carrier === 'unix' ? { IFS: ' \t\n', PS4: programOf(this.shell) === 'zsh' ? '+%N:%i> ' : '+ ' } : {}), ...this._usual() };
     const handed = new Set(state.env ? Object.keys(state.env) : state.exported);
     const vars = [];
     const values = {};
-    for (const [n, value] of sorted(state.variables)) {
+    for (const [name, value] of sorted(state.variables)) {
+      const n = name.replace(/^env:/, '');
       if (PASSING.test(n) || value === usual[n]) continue;
       const isNamed = named.has(same(n));
-      if (!isNamed && (LOOKS.test(n) || (!handed.has(n) && !DECIDES.test(n)))) continue;
+      if (!isNamed && (LOOKS.test(n) || (!(handed.has(n) && (n !== name || !Object.hasOwn(state.variables, `env:${n}`))) && !DECIDES.test(n)))) continue;
       // All of a list, and not only what comes first in it.
       const list = /^(?:declare|typeset|set|local|export)\b[^=]*?(?:=|\s)(\(.*\))$/s.exec(state.declarations?.[n] ?? '')?.[1];
-      vars.push([n, list ?? value]);
-      if (isNamed) values[n] = value;
+      vars.push([name, list ?? value]);
+      if (isNamed) values[n] = list ? wordsOf(list) : value;
     }
-    const has = new Set(Object.keys(state.variables).map(same));
+    const has = new Set(Object.keys(state.variables).map((n) => same(n.replace(/^env:/, ''))));
     for (const n of Object.keys(usual)) if (NAME.test(n) && !PASSING.test(n) && !has.has(same(n)) && (named.has(same(n)) || DECIDES.test(n))) vars.push([n, null]);
     if (state.before && /(^|[\s;&|(])(cd|pushd|chdir)\s+(-|\+)|~[-+\d]|OLDPWD|\b(popd|dirs)\b/.test(all)) vars.push(['OLDPWD', state.before], ...(state.settings ?? []).filter((l) => l.includes('pushd')).map((l) => ['next folder', l.replace(/^builtin pushd -n -- | >\/dev\/null$/g, '')]));
     const { base } = this.at;
@@ -241,7 +251,8 @@ export class Session {
     const state = was && (dir === was.cwd ? was : { ...was, cwd: dir, before: was.cwd });
     const usual = this._handed();
     // No shell has a name for these, and some lose them.
-    const odd = { ...Object.fromEntries(Object.entries({ ...usual, ...this.at.odd, ...env }).filter(([n]) => !NAME.test(n))) };
+    // (Functions that bash has handed over are in the state, or have been unset.)
+    const odd = Object.fromEntries(Object.entries({ ...usual, ...this.at.odd, ...env }).filter(([n]) => !NAME.test(n) && !(state?.kind === 'bash' && n.startsWith('BASH_FUNC_') && !Object.hasOwn(env, n))));
     // The variables it had, and not those of the server: one may have been unset.
     const has = !state ? { ...usual, ...env } : { ...(state.env ?? {
       ...odd,
@@ -283,7 +294,7 @@ export class Session {
         // What ~/.zshenv sets is in there already, and may have been changed since.
         ...(state && name === 'zsh' ? ['-f'] : []),
         ...(this.shell.mode === 'script' ? ['-c'] : flags),
-        `${out ? `exec 3>${KINDS_OF_STATE.unix.quote(out.replace(/\\/g, '/'))}\n` : ''}${kind.wrap(names)}`,
+        `${out ? `exec 3>${KINDS_OF_STATE.unix.quote(out.replace(/\\/g, '/'))}\n__tmcp_file=1\n` : ''}${kind.wrap(names)}`,
       ];
     }
     return {
@@ -310,12 +321,13 @@ export class Session {
     if (!state.cwd) return 'the session is as it was before: the command ended the shell, or was ended, before it could say what had changed';
     const notes = [];
     if (state.lost?.length) notes.push(`could not be put back, and is gone from the session: ${state.lost.slice(0, 10).join(', ')}`);
-    const spoilt = Object.entries(state.variables).filter(([, v]) => v.includes('\uFFFD')).map(([n]) => n);
+    const spoilt = Object.entries(state.variables).filter(([n, v]) => (state.declarations?.[n] ?? v).includes('\uFFFD')).map(([n]) => n);
     if (spoilt.length && this.carrier === 'unix' && state.kind !== 'bash') notes.push(`not text in UTF-8, and not kept as it was: ${spoilt.slice(0, 10).join(', ')}`);
     const handed = Object.entries(state.env ?? Object.fromEntries((state.exported ?? []).map((n) => [n, state.variables[n] ?? '']))).filter(([, v]) => size(String(v)) <= MAX_VARIABLE);
     const bytes = handed.reduce((n, [k, v]) => n + k.length + size(String(v)) + 2, 0) + (kind ? size(kind.before(state, '', {}, { name })) : 0);
-    // What the first call has given it is none of the usual ones.
-    const base = first ? { ...first, variables: Object.fromEntries(Object.entries(first.variables).filter(([n]) => !Object.hasOwn(env, n))) } : this.at.base;
+    // Unless the first call has had a say in it: what a variable can bring in at
+    // the start goes from another ~/.zshenv to a function called git.
+    const base = first && Object.keys(env).length ? null : first ?? this.at.base;
     if (bytes > Math.min(MAX_STATE, this.room() + this.at.bytes)) {
       // The rest stays as it was, but it is not in the old folder any more.
       this.at = { ...this.at, base, cwd: state.cwd, digest: null, state: this.state && { ...this.state, cwd: state.cwd, before: this.state.cwd } };

@@ -202,8 +202,22 @@ export function judge(things, rules, { home, from }) {
       last.why.push(...more.map((d) => d.why));
     }
     if (!steps.some((d) => d.why.length)) { for (const d of steps) out.delete(d.id); continue; }
-    const covers = [...new Set(steps.flatMap((d) => d.kinds))];
-    for (const d of steps) { d.covers = covers; if (!d.why.length) d.why.push('is part of the same run'); }
+    const covers = {
+      all: [...new Set(steps.flatMap((d) => d.kinds))],
+      // Functions that they get to see, here or in what the steps say.
+      bodies: Object.assign({}, ...steps.map((d) => d.thing.defined)),
+      names: new Set([...whole.matchAll(/(?:^|[\s;{&|(])(?:function\s+)?([\w.:-]+)\s*\(\s*\)|\bfunction\s+([\w.:-]+)|\balias\s+(?:-\w\s+)*([\w.:-]+)[=\s]/gi)].map((m) => m[1] ?? m[2] ?? m[3])),
+    };
+    for (const d of steps) { d.covers = { ...covers, own: [...d.kinds] }; if (!d.why.length) d.why.push('is part of the same run'); }
+    // What the session is like is said once, for the point where they begin. By
+    // the third step it may be something else, and that is there to be read.
+    const [first, ...rest] = steps;
+    first.shown = {
+      vars: [...new Map(steps.flatMap((d) => (d.thing.vars ?? []).filter(([k]) => d === first || !Object.hasOwn(d.thing.env ?? {}, k))).map((v) => [v[0], v])).values()],
+      options: [...new Set(steps.flatMap((d) => d.thing.options ?? []))],
+      defined: covers.bodies,
+    };
+    for (const d of rest) d.shown = { vars: Object.entries(d.thing.env ?? {}).map(([k, v]) => [k, String(v)]), options: [], defined: {} };
   }
   return [...out.values()];
 }
@@ -256,18 +270,21 @@ export const asWritten = (text) => String(text).split('\n').map(visible).join('\
 export function present(dangers, { scrub = (t) => t, from }) {
   // Before it is put into any other form: a secret in JSON is spelled otherwise.
   const safe = (value) => inEveryText(value, (t) => withoutSecrets(scrub(t)));
-  return dangers.map(({ thing, dir, input, vars, times, why }) => ({
-    text: asWritten(safe(thing.text)),
-    why,
-    times,
-    cwd: thing.into ? null : `${thing.isLater ? 'wherever the steps before it have led, from ' : ''}${oneLine(safe(dir ?? from))}`,
-    shell: thing.shellName || thing.login ? oneLine(`${typeof thing.shellName === 'object' ? JSON.stringify(safe(thing.shellName)) : safe(thing.shellName ?? 'usual one')}${thing.login ? ', as a login shell' : ''}`) : null,
-    env: vars.length ? vars.map(([k, v]) => (v === null ? `${oneLine(k)} is not set` : thing.state && isSecret(k, v) ? `${oneLine(k)}=<hidden, ${v.length} characters>` : oneLine(safe(`${k}=${v}`)))).join('\n') : null,
-    uses: asWritten(safe([...(thing.options ?? []), ...Object.entries(thing.defined ?? {}).map(([n, d]) => (d.isAlias ? `alias ${n}='${d.body}'` : d.body.trim()))].join('\n'))) || null,
-    input: input === null || input === '' ? null : asWritten(thing.args ? JSON.stringify(safe(thing.args), null, 2) : safe(input)),
-    ...(thing.inputIs ? { inputIs: thing.inputIs } : {}),
-    into: thing.job ? oneLine(safe(`${thing.job.name}: ${thing.job.command}`)) : thing.into ?? null,
-  }));
+  return dangers.map(({ thing, dir, input, times, why, shown = thing, vars: all }) => {
+    const vars = shown.vars ?? all;
+    return {
+      text: asWritten(safe(thing.text)),
+      why,
+      times,
+      cwd: thing.into ? null : `${thing.isLater ? 'wherever the steps before it have led, from ' : ''}${oneLine(safe(dir ?? from))}`,
+      shell: thing.shellName || thing.login ? oneLine(`${typeof thing.shellName === 'object' ? JSON.stringify(safe(thing.shellName)) : safe(thing.shellName ?? 'usual one')}${thing.login ? ', as a login shell' : ''}`) : null,
+      env: vars.length ? vars.map(([k, v]) => (v === null ? `${oneLine(k)} is not set` : thing.state && isSecret(k, v) ? `${oneLine(k)}=<hidden, ${v.length} characters>` : oneLine(safe(`${k}=${v}`)))).join('\n') : null,
+      uses: asWritten(safe([...(shown.options ?? []), ...Object.entries(shown.defined ?? {}).map(([n, d]) => (d.isAlias ? `alias ${n}='${d.body}'` : d.body.trim()))].join('\n'))) || null,
+      input: input === null || input === '' ? null : asWritten(thing.args ? JSON.stringify(safe(thing.args), null, 2) : safe(input)),
+      ...(thing.inputIs ? { inputIs: thing.inputIs } : {}),
+      into: thing.job ? oneLine(safe(`${thing.job.name}: ${thing.job.command}`)) : thing.into ?? null,
+    };
+  });
 }
 
 /**
@@ -289,7 +306,9 @@ export class Allowed {
       const entry = (d.planned && has.get(d.planned)) || has.get(d.id);
       if (!entry || entry.at <= since || entry.left < 1) return true;
       // It has turned out to be more than was said when they were asked.
-      if (entry.covers && d.kinds.some((k) => !entry.covers.includes(k))) return true;
+      if (entry.covers && d.kinds.some((k) => !entry.covers.all.includes(k))) return true;
+      // Or by something that they could not see, like a function from a file.
+      if (entry.covers && d.kinds.some((k) => !entry.covers.own.includes(k)) && Object.entries(d.thing.defined ?? {}).some(([n, f]) => !entry.covers.names.has(n) && entry.covers.bodies[n]?.body !== f.body)) return true;
       entry.left--;
       return false;
     });

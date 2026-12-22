@@ -95,7 +95,7 @@ async function runSteps(cfg, params, { store, sessions, used }) {
   const shared = params.session ? sessions.take(params.session, { shell: baseShell }) : null;
   if (shared) { used.set(shared.id, shared); shared.held++; }
   // Until a step has made something else of it.
-  const begins = shared?.at;
+  let hasBegun = false;
 
   const ctx = () => ({
     prev: results.length ? results[results.length - 1] : { exit: null, ok: true, stdout: '', stderr: '', skipped: false },
@@ -165,7 +165,7 @@ async function runSteps(cfg, params, { store, sessions, used }) {
     const work = async () => {
       // A second try starts from where the first one did.
       const before = session?.at;
-      if (session === shared && shared && spec.cwd === undefined) stepCwd = begins && begins === shared.at ? baseCwd : undefined;
+      if (session && session === shared && spec.cwd === undefined) stepCwd = hasBegun ? undefined : baseCwd;
       const what = { command, cwd: stepCwd, shell: spec.shell ?? baseShell, login: spec.login ?? baseLogin, env: { ...baseEnv, ...(spec.env || {}) }, stdin, session };
       while (attempt < maxAttempts) {
         attempt++;
@@ -196,7 +196,10 @@ async function runSteps(cfg, params, { store, sessions, used }) {
       else if (shared && spec.shell !== undefined) sessions.take(shared.id, { shell: spec.shell });
       if (session && spec.cwd === undefined) stepCwd = undefined;
       if (session && !used.has(session.id)) { used.set(session.id, session); session.held++; }
-      await (session ? session.within(work) : work());
+      await (session ? session.within(async () => {
+        const { at } = session;
+        try { await work(); } finally { if (session === shared && at !== session.at) hasBegun = true; }
+      }) : work());
     } catch (err) {
       // Label policy refusals the same way single-tool errors are, so the
       // caller recognises "the operator forbade this" in either place.

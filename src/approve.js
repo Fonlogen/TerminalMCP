@@ -126,9 +126,11 @@ const scriptOf = (session) => (things) => things.map((t) => `${typeof t.goTo ===
  */
 export function commandsIn(tool, args, cfg, sessions = null, chains = new Map()) {
   if (!args || typeof args !== 'object') return [];
+  /** Not when: whether it is run is not what is asked. */
+  const isOpen = (a) => [a.command, a.cwd, a.stdin, a.env].some(isLater);
   const line = (a) => {
     if (typeof a?.command !== 'string' || !a.command) return [];
-    if (!a.session || a.session === 'none') return isLater(a) ? [] : [lineFor(cfg, a)];
+    if (!a.session || a.session === 'none') return isOpen(a) ? [] : [lineFor(cfg, a)];
     return inChain(a);
   };
   /**
@@ -143,9 +145,11 @@ export function commandsIn(tool, args, cfg, sessions = null, chains = new Map())
     }
     const c = chains.get(key);
     if (!c) return [];
-    if (isLater(a)) { chains.set(key, null); return []; }
+    if (isOpen(a)) { if (!a.isCopy) chains.set(key, null); return []; }
     let thing;
     try { thing = inSession(cfg, c.session, a, c); } catch { chains.set(key, null); return []; }
+    // A job starts from a copy, and leaves the session as it is.
+    if (a.isCopy) return [thing];
     c.mark = markAfter(thing);
     c.isLater = true;
     return [thing];
@@ -154,14 +158,14 @@ export function commandsIn(tool, args, cfg, sessions = null, chains = new Map())
   const tries = (retry) => Math.max(1, (Number.isFinite(Number(retry?.count)) ? Math.floor(Number(retry.count)) : 0) + 1);
   switch (tool) {
     case 'shell_exec': return line(args);
-    case 'shell_exec_async': return line({ ...args, stdin: undefined });
+    case 'shell_exec_async': return line({ ...args, stdin: undefined, isCopy: true });
     case 'shell_bulk': {
       // The folder for the whole run is where its session begins (bulk.js).
       let hasBegun = false;
       return listOf(args.steps).flatMap((raw) => {
         const s = typeof raw === 'string' ? { command: raw } : raw ?? {};
-        const isShared = s.session === undefined && Boolean(args.session);
-        const cwd = s.cwd !== undefined ? s.cwd : (isShared && hasBegun) || (s.session && s.session !== 'none') ? undefined : args.cwd;
+        const isShared = Boolean(args.session) && (s.session === undefined || (s.session === args.session && s.session !== 'new'));
+        const cwd = s.cwd !== undefined ? s.cwd : (isShared ? hasBegun : s.session && s.session !== 'none') ? undefined : args.cwd;
         if (isShared) hasBegun = true;
         return line({ ...s, cwd, shell: s.shell ?? args.shell, login: s.login ?? args.login, env: { ...args.env, ...s.env }, times: tries(s.retry), session: isShared ? args.session : s.session, isShared });
       });

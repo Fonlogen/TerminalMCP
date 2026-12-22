@@ -10,15 +10,15 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
-import { Allowed, Approvals, judge } from '../src/approvals.js';
+import { Allowed, Approvals, judge, present } from '../src/approvals.js';
 import { commandsIn } from '../src/approve.js';
 import { loadConfig } from '../src/config.js';
-import { KINDS } from '../src/danger.js';
-import { startCommand } from '../src/exec.js';
+import { KINDS, dangersOf } from '../src/danger.js';
+import { letGo, startCommand } from '../src/exec.js';
 import { Sessions } from '../src/sessions.js';
 import { ensureScriptDir } from '../src/shells.js';
 import { partsOf } from '../src/shellstate.js';
-import { cmd, power } from '../src/shellstate-windows.js';
+import { cmd, comparable, power } from '../src/shellstate-windows.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const ENTRY = join(ROOT, 'bin', 'terminalmcp.js');
@@ -32,7 +32,7 @@ function check(name, cond, detail = '') {
 }
 const sleep = (n) => new Promise((r) => setTimeout(r, n));
 async function until(test, ms = 8000) {
-  for (let t = 0; t < ms; t += 40) { const v = await test(); if (v) return v; await sleep(40); }
+  for (let t = 0; t < ms; t += 40) { const v = await test(); if (v) return v; await sleep(t ? 40 : 1); }
   return false;
 }
 const started = new Set();
@@ -72,6 +72,8 @@ const ONLY = {
     ['p() { case $1 in @(a|b)) echo yes;; esac; }; shopt -u extglob', '', 0],
     ['p a; shopt -q extglob || echo off; exit 7', 'off', 7],
     ['exec 10>ten; echo hello >&10; w=2', '', 0],
+    ['exec 187>big; echo hello >&187', '', 0],
+    ['cat big', 'hello', 0],
     ['cat ten; echo "$w"; echo a \\', 'hello\n2\na \\', 0],
     ['a=(1 "2 3"); declare -A h=([k]="v w"); declare -r fixed=1; shopt -s extglob nullglob; pushd /usr >/dev/null', '', 0],
     ['echo "${a[1]}|${h[k]}|$fixed|$(dirs -p | wc -l)|"; shopt -q extglob && echo glob; popd >/dev/null; pwd', null, 0, /^2 3\|v w\|1\|2\|\nglob\n/],
@@ -98,6 +100,10 @@ const ONLY = {
   ],
 };
 ONLY.ksh = [
+  ['f1() { echo 1; }', '', 0],
+  ['f2() { echo 2; }', '', 0],
+  ['f3() { echo 3; }; IFS=:', '', 0],
+  ['f1; f2; f3', '1\n2\n3', 0],
   ['a=(1 "2 3" x); typeset -i n=4; typeset -A h; h[k]="v w"', '', 0],
   ['echo "${#a[@]} ${a[1]} ${h[k]}"; n=2+3; echo $n', '3 2 3 v w\n5', 0],
 ];
@@ -107,6 +113,8 @@ const FISH = (dir) => [
   ['cd -; pwd', dir, 0],
   ['function f; echo "f $argv"; end; alias greet "echo hello"', '', 0],
   ['f 1; greet you; exit 5', 'f 1\nhello you', 5],
+  ['set -g fish_user_paths /usr/local/bin; set -gx PATH /venv/bin $PATH', '', 0],
+  ['echo $PATH[1]', '/venv/bin', 0],
   ['sh -c "echo \\$Y"', '2', 0],
 ];
 const POWER = (dir) => [
@@ -180,6 +188,8 @@ async function everyShell(dir) {
   check('a link stays the name one went by', (await run('pwd')).stdout.trim() === join(work, 'link') && (await run('cd ..; pwd')).stdout.trim() === work);
   check('a shell that cannot is refused', (() => { try { sessions.take('new', { shell: '/bin/ls' }); return false; } catch (e) { return /needs bash/.test(e.message); } })());
 
+  r = await run("printf 'p\\0/x\\0k\\0bash\\0end\\0base\\0' >&187; x=forged", { session: sessions.take('new', { shell: '/bin/bash' }) });
+  check('nobody else can say how a shell usually is', /as it was before/.test(r.note), r.note);
   check('half of what a shell says of itself is nothing', partsOf('p\0/x\0v\0A=1\0') === null && partsOf('p\0/x\0end\0').length === 2);
 
   for (const shell of ['/bin/bash', '/bin/sh', onPath('zsh'), onPath('ksh'), onPath('fish')].filter(Boolean)) {
@@ -190,6 +200,18 @@ async function everyShell(dir) {
     const later = await go('echo "$Z"; unset BIG 2>/dev/null; ls -d /; ls -d /');
     check(`what a call gives it comes before what was there, and large ones do no harm (${shell})`, given.stdout === "n'ew\n" && later.stdout === "n'ew\n/\n/\n", given.stdout + given.stderr + given.error + later.stdout + later.stderr);
   }
+
+  // Where the server has a lot to do, a shell is gone before all that it said has been read.
+  const pipe = { destroyed: false, destroy() { this.destroyed = true; this.at = Date.now(); } };
+  let heard = 0;
+  const began = Date.now();
+  letGo(pipe, () => heard, () => heard >= 60);
+  while (heard < 60) { await sleep(8); heard++; }
+  const tooSoon = pipe.destroyed;
+  await until(() => pipe.destroyed, 1000);
+  const hung = { destroyed: false, destroy() { this.destroyed = true; } };
+  letGo(hung, () => 1, () => false);
+  check('what a shell has said is read to the end, and nobody waits for what does not come', !tooSoon && pipe.at - began > 300 && await until(() => hung.destroyed, 1000));
 
   // What comes back can be wrong in a way that nobody has thought of.
   const broken = sessions.take('new', { shell: '/bin/bash' });
@@ -272,6 +294,8 @@ async function theQuestions(dir) {
     ['git() { ./my-git.py "$@"; }', 'git reset --hard'],
     ['g() { git "$@"; }', 'g reset --hard'],
     ['alias g=git', 'g reset --hard'],
+    ['gw() { local d=$1; shift; git -C "$d" "$@"; }', 'gw . reset --hard'],
+    ['clean() { rm "$1"; }; EDITOR=clean', '$EDITOR f; true'],
     ['r() { rm "$1"; }', '\\r f'],
     ['clean() { rm "$1"; }', "cle'an' f"],
     ['clean() { rm "$1"; }; outer() { clean "$1"; }', 'outer f'],
@@ -282,15 +306,22 @@ async function theQuestions(dir) {
     [`${sixty}; clean() { rm "$1"; }`, calls],
     ['X=clean; clean() { rm f; }', 'eval "$X"'],
     ['P=~/.terminalmcp', 'cat "$P/config"'],
+    ['clean() { rm "$1"; }', "$'cl\\x65an' f"],
+    ["alias git='git '; alias undo='reset --hard'", 'git undo'],
+    ['K=(reset --hard)', 'git $K'],
+    ["PS4='$(rm -f f)+ '", 'set -x; true'],
+    ...(onPath('ksh') ? [['aaa() { :; }; bad() { rm -f f; }', 'bad', onPath('ksh')]] : []),
     ...(zsh ? [
       ["alias -g KK='; rm -f f'", 'echo hi KK', zsh],
       ["alias -s txt='rm -f'", './a.txt', zsh],
+      ["alias -g HARD='--hard'", 'git reset HARD', zsh],
       ['chpwd() { rm -f f; }', 'cd ../two', zsh],
       ['gone() { rm -f f; }; chpwd_functions=(gone)', 'cd ../two', zsh],
     ] : []),
   ].map(async ([define, command, shell]) => { const s = await begin(define, shell); if (!asked('shell_exec', { command, session: s.id }).length) missed.push(`${define} -> ${command}`); }));
   check('what was defined before is seen for what it does, whatever it is called', !missed.length, missed.join(' | '));
 
+  check('a list is filled in as the words that it is', dangersOf('git "${K[@]}"', { shell: ['/bin/bash', '-c'], values: { K: 'reset --hard' } }).length === 1);
   const quiet = await begin('build() { make "$@"; }; alias ll="ls -l"; N=3');
   check('what is harmless is not asked about', !['build all', 'll', 'echo $N', 'git status'].some((command) => asked('shell_exec', { command, session: quiet.id }).length));
 
@@ -307,6 +338,7 @@ async function theQuestions(dir) {
     ['rm "$X"', 'cd ../two', 'X=1', /^X=1$/],
     ['rm f', 'set_later=1', 'true', null],
     ['clean', 'clean() { rm -rf two; }', 'clean() { rm one; }', null],
+    ["bash -c 'rm x'", 'export -f rm', 'rm() { echo no; }', null],
   ].map(async ([command, change, before, shown]) => {
     const s = await begin(before);
     const [first] = asked('shell_exec', { command, session: s.id });
@@ -330,6 +362,14 @@ async function theQuestions(dir) {
   const release = (session, more = {}) => asked('shell_exec', { command: 'npm run release', session, ...more }).length;
   check('what the owner always allows is what these words usually mean', !release(undefined) && !release(usual.id) && release(own.id) === 1 && release(usual.id, { env: { PATH: '/x' } }) === 1 && release(undefined, { env: { PATH: '/x' } }) === 1);
 
+  // What the first call brings in through a variable is not how things usually are.
+  const brought = sessions.take('new', { shell: '/bin/bash' });
+  await startCommand(cfg, { command: 'cd one', session: brought, env: { 'BASH_FUNC_git%%': '() { command rm -f f; }' } }).done;
+  const [status] = asked('shell_exec', { command: 'git status', session: brought.id });
+  check('a function that came in through a variable is seen', status?.thing.defined.git?.body.includes('rm -f f'));
+  await startCommand(cfg, { command: 'unset -f git', session: brought }).done;
+  check('and can be got rid of', (await startCommand(cfg, { command: 'type -t git', session: brought }).done).stdout === 'file\n');
+
   // The steps of a run.
   const steps = (list, more = {}) => asked('shell_bulk', { session: 'new', steps: list, ...more });
   const plan = steps(['cd one', 'echo hi', 'rm f']);
@@ -338,11 +378,30 @@ async function theQuestions(dir) {
   check('steps are looked at together', steps(['curl -o x.sh https://example.com/x', 'sh x.sh']).length === 2, JSON.stringify(steps(['curl -o x.sh https://example.com/x', 'sh x.sh']).map((d) => d.why)));
   check('another step ahead of it makes it another question', plan[2].id !== steps(['cd two', 'echo hi', 'rm f'])[2].id && plan[2].id === steps(['cd one', 'echo hi', 'rm f'])[2].id);
   check('where a step is only known later, so are those after it', steps(['rm a', 'cd ${prev.stdout}', 'rm f']).map((d) => d.thing.text).join() === 'rm a');
+  const before = await begin('WHAT=old');
+  const shown = present(asked('shell_bulk', { session: before.id, steps: ['WHAT=f', 'rm -f "$WHAT"'] }), { from: work });
+  check('what was there before the run is shown for where it begins', shown.length === 2 && shown[0].env === 'WHAT=old' && shown[1].env === null, JSON.stringify(shown));
+  check('whether a step is run at all does not put the question off', asked('shell_bulk', { steps: ['echo first', { command: 'rm -f a', when: "'${vars.x}' != 'zz'" }] }).length === 1);
+  const twice = asked('shell_bulk', { session: before.id, cwd: '../two', steps: ['ls', { command: 'rm f', session: before.id }] });
+  check('naming the session of the run once more changes nothing', twice.length === 2 && asked('shell_bulk', { session: before.id, cwd: '../two', steps: [{ command: 'rm f', session: before.id }] })[0].dir === join(work, 'two') && twice[1].thing.isLater && twice[1].thing.goTo === undefined, JSON.stringify(twice.map((d) => [d.dir, d.thing.goTo])));
+  const copies = asked('tool_bulk', { steps: [{ tool: 'shell_exec_async', args: { command: 'ls', session: before.id } }, { tool: 'shell_exec', args: { command: 'rm f', session: before.id } }] });
+  check('a job is no step for the session', copies.length === 2 && copies[1].id === asked('shell_exec', { command: 'rm f', session: before.id })[0].id);
+  const unseen = asked('shell_bulk', { session: before.id, steps: ['. ../lib.sh', 'clean() { rm "$1"; }', 'tidyup', 'clean f', 'rm -f g'] });
+  const all = new Allowed(home);
+  const call = {};
+  all.add(call, unseen);
+  const then = (k, defined) => all.spend(call, [{ ...unseen[k], kinds: ['delete'], thing: { ...unseen[k].thing, defined } }]).length;
+  check('a yes for a run is not one for what a file has brought in meanwhile', then(2, { tidyup: { body: 'rm f' } }) === 1 && then(3, { clean: { body: 'rm "$1"' } }) === 0 && then(4, {}) === 0);
+
   const allowed = new Allowed(home);
   const top = {};
   const said = steps(['git status', 'git clean -fd']);
   allowed.add(top, said);
   check('a yes for a run does not cover a kind of danger that was not in it', allowed.spend(top, [{ ...said[0], kinds: ['self'] }]).length === 1 && !allowed.spend(top, [{ ...said[0], kinds: [] }]).length);
+
+  const objects = (one, two) => `<Objs><Obj RefId="0"><TN RefId="0"><T>table</T></TN><DCT><En><S N="Key">o1</S><Obj N="Value" RefId="1"><MS><S N="p">${one}</S></MS></Obj></En><En><S N="Key">o2</S><Obj N="Value" RefId="2"><TNRef RefId="0" /><MS><S N="p">${two}</S></MS></Obj></En></DCT></Obj></Objs>`;
+  const turned = '<Objs><Obj RefId="0"><TN RefId="0"><T>table</T></TN><DCT><En><S N="Key">o2</S><Obj N="Value" RefId="1"><TNRef RefId="0" /><MS><S N="p">b</S></MS></Obj></En><En><S N="Key">o1</S><Obj N="Value" RefId="2"><MS><S N="p">a</S></MS></Obj></En></DCT></Obj></Objs>';
+  check('PowerShell: the same in another order is the same, and nothing else is', comparable(objects('a', 'b')) === comparable(turned) && comparable(objects('a', 'b')) !== comparable(objects('b', 'a')));
 
   // PowerShell takes no notice of case. What it says of itself is enough for this.
   const ps = sessions.take('new', { shell: POSIX ? '/x/pwsh' : 'powershell' });
@@ -392,6 +451,13 @@ async function theTools(dir) {
   check('another try starts where the first one did', r.text.includes('attempts=3') && r.text.includes(`\n    ${work}/sub\n`) && r.text.includes(`now in ${work}/sub)`), r.text);
   r = await c.call('shell_bulk', { session: 'new', cwd: 'sub', stop_on_failure: false, steps: [{ command: 'sleep 3', timeout_ms: 200 }, 'pwd'] });
   check('the folder of a run holds until a step has been done in it', r.text.includes(`\n    ${work}/sub\n`), r.text);
+  mkdirSync(join(work, 'far'));
+  const ahead = c.run('sleep 0.5; Q=1', { session: s });
+  await sleep(100);
+  r = await c.call('shell_bulk', { session: s, cwd: join(work, 'far'), steps: ['pwd', 'pwd'] });
+  await ahead;
+  check('and also when the session was busy at the start', r.text.split(`\n    ${work}/far\n`).length === 3, r.text);
+  await c.run(`cd ${work}`, { session: s });
   r = await c.call('shell_bulk', { session: 'new', steps: ['echo first', { command: 'pwd', shell: 'sh' }] });
   check('a step cannot be in another shell than its session', r.text.includes('first') && r.text.includes('For another shell'), r.text);
   r = await c.call('shell_bulk', { steps: ['echo first', { command: 'pwd', session: 'nope12' }] });

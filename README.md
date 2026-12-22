@@ -12,7 +12,7 @@ fraction of the tokens a naive tool server burns.
 
 [![Node](https://img.shields.io/badge/node-%E2%89%A5%2018-5FA04E?logo=node.js&logoColor=white)](https://nodejs.org)
 [![Dependencies](https://img.shields.io/badge/dependencies-0-success)](package.json)
-[![Tests](https://img.shields.io/badge/tests-1939%20assertions-success)](test)
+[![Tests](https://img.shields.io/badge/tests-1951%20assertions-success)](test)
 [![MCP](https://img.shields.io/badge/MCP-stdio%20%2B%20HTTP-635BFF)](https://modelcontextprotocol.io)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-informational)](#compatibility)
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
@@ -497,7 +497,9 @@ or a step, and a background job can start from one.
 - With [approvals](#asking-you-first), you are shown the folder and what the session
   has changed that matters to the command: variables, functions, options. **A yes
   is for the session as it is**; any change to it is another question. The steps of
-  a bulk run in a session are asked about together, before the first. What you
+  a bulk run in a session are asked about together, before the first. A function
+  that can delete something is asked about whenever it is called, whatever it is
+  told to do this time. What you
   always `allow` counts as long as nothing in the session gives these words
   another meaning.
 
@@ -1699,7 +1701,7 @@ quietly disappear:
 ## Testing
 
 ```bash
-npm test                 # 1939 assertions
+npm test                 # 1951 assertions
 npm run test:smoke       # stdio protocol, exec, jobs, bulk, files, profiles (102)
 npm run test:guards      # guardrails: readOnly, allowedRoots, deny*         (14)
 npm run test:tools       # extended tools: search, git, fs, archive, bulk   (172)
@@ -1715,7 +1717,7 @@ npm run test:panel       # the panel, the stop button, the service           (93
 npm run test:hub         # several machines, a bad line, a hub gone bad       (121)
 npm run test:undo        # every file tool there and back, random runs of them (134)
 npm run test:approvals   # 970 commands, the questions, Telegram, a hub       (248)
-npm run test:sessions    # what stays from one command to the next, per shell  (84 with all of them installed)
+npm run test:sessions    # what stays from one command to the next, per shell  (96 with all of them installed)
 ```
 
 The tests spawn the **real server** and speak MCP to it — over stdio for the

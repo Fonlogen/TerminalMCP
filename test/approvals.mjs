@@ -108,7 +108,7 @@ class FakeTelegram {
         const [, token, method] = /^\/bot([^/]+)\/(\w+)$/.exec(req.url) ?? [];
         const reply = (status, body) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(body)); };
         if (this.down) { req.socket.destroy(); return; }
-        if (this.slow && method === 'sendMessage') { setTimeout(() => this[method](JSON.parse(text || '{}'), (result) => reply(200, { ok: true, result }), (code, description) => reply(code, { ok: false, error_code: code, description }), res), this.slow); return; }
+        if (this.slow && method === 'sendMessage') { this.onItsWay = (this.onItsWay ?? 0) + 1; setTimeout(() => this[method](JSON.parse(text || '{}'), (result) => reply(200, { ok: true, result }), (code, description) => reply(code, { ok: false, error_code: code, description }), res), this.slow); return; }
         if (this.sick) { reply(500, { ok: false, error_code: 500, description: `Internal error at /bot${token}` }); return; }
         if (token !== TOKEN) { this.wrong++; reply(401, { ok: false, error_code: 401, description: 'Unauthorized' }); return; }
         this[method]?.(JSON.parse(text || '{}'), (result) => reply(200, { ok: true, result }), (code, description) => reply(code, { ok: false, error_code: code, description }), res);
@@ -610,8 +610,9 @@ async function withTelegram(dir) {
   tg.slowEdits = 0;
   tg.slow = 700;
   const c7 = new Client(home, work, [], { env, name: 'gone' });
+  const onItsWay = tg.onItsWay ?? 0;
   c7.run('rm f --gone');
-  await sleep(400);
+  await until(() => tg.onItsWay > onItsWay);
   c7.proc.kill('SIGKILL');
   tg.slow = 0;
   m = await message('rm f --gone');

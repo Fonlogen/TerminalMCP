@@ -209,9 +209,7 @@ export function startCommand(cfg, opts) {
       let size = 0;
       child.stdio[3]?.on('data', (d) => { size += d.length; if (size < MAX_SAID) said.push(d); });
       child.stdio[3]?.on('error', () => {});
-      // Something the command has left running may hold on to it. All that is
-      // said in it has been said by the time the shell is gone.
-      if (inv.pipe) child.on('exit', () => { setTimeout(() => child.stdio[3].destroy(), 250).unref(); });
+      if (inv.pipe) child.on('exit', () => letGo(child.stdio[3], () => size, () => Buffer.concat(said.slice(-5)).subarray(-5).toString() === '\0end\0'));
 
       child.stdin.on('error', () => {}); // EPIPE when the child exits early
       if (stdin !== null && stdin !== undefined) child.stdin.write(stdin);
@@ -259,6 +257,25 @@ export function startCommand(cfg, opts) {
   })();
 
   return trackRun(run);
+}
+
+/**
+ * Close the pipe of a shell that is gone. Something it has left running may hold
+ * on to it, so nobody waits for the end of it: only until all of it is there, or
+ * nothing more comes. Where a lot is going on that can take a moment, so first
+ * what has arrived is read, and then it is looked at.
+ */
+export function letGo(pipe, sizeNow, isWhole) {
+  const since = Date.now();
+  let seen = -1;
+  const look = () => {
+    if (pipe.destroyed) return;
+    const size = sizeNow();
+    if (size === seen && (isWhole() || Date.now() - since > 250)) { pipe.destroy(); return; }
+    seen = size;
+    setTimeout(() => setImmediate(look), isWhole() ? 0 : 20).unref();
+  };
+  setImmediate(look);
 }
 
 /** Convenience: run to completion. */

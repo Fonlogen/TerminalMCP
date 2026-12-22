@@ -38,7 +38,6 @@ const REFRESH_GRACE_MS = 60 * 1000;
 const MAX_PENDING = 500;
 const MAX_BODY = 64 * 1024;
 const TOUCH_EVERY_MS = 60 * 1000;
-const COOKIE = 'tmcp_login';
 const PROXY_HEADERS = ['cf-connecting-ip', 'x-forwarded-for', 'x-forwarded-host', 'forwarded'];
 
 class OAuthError extends Error {
@@ -389,11 +388,10 @@ export class Authenticator {
     }
 
     this._sweep(this.requests);
-    const cookie = this._cookie(req) ?? randomToken();
     const id = randomToken();
     this.requests.set(id, {
       expiresAt: Date.now() + REQUEST_TTL_MS,
-      browser: sha256(cookie),
+      browser: null,
       base, client, redirectUri, state,
       redirectGiven: Boolean(asked),
       challenge: single(q, 'code_challenge'),
@@ -401,10 +399,7 @@ export class Authenticator {
       wanted: normaliseLevels(single(q, 'scope')),
     });
 
-    res.setHeader(
-      'Set-Cookie',
-      `${COOKIE}=${cookie}; Path=/oauth; HttpOnly; SameSite=Lax; Max-Age=${REQUEST_TTL_MS / 1000}${base.startsWith('https:') ? '; Secure' : ''}`,
-    );
+    this._bind(res, id);
     loginPage(res, { request: id, client, redirectUri, providers, machine: hostname() });
   }
 
@@ -479,6 +474,10 @@ export class Authenticator {
     }
     request.identity = identity;
     request.providerLabel = provider.label;
+    // From here on it takes a new cookie, which only the browser that has just
+    // signed in receives. Whoever started this sign-in and planted theirs there
+    // must not be the one to answer the question on the next page.
+    this._bind(res, id);
     this._redirect(res, `${request.base}/oauth/consent?request=${encodeURIComponent(id)}`);
   }
 
@@ -668,10 +667,28 @@ export class Authenticator {
 
   // --------------------------------------------------------------- plumbing
 
+  /** Tie a request to the browser this response goes to, and to no other. */
+  _bind(res, id) {
+    const request = this.requests.get(id);
+    const cookie = randomToken();
+    request.browser = sha256(cookie);
+    const secure = request.base.startsWith('https:');
+    // __Host-: not to be set by a neighbouring subdomain. It needs https.
+    res.setHeader(
+      'Set-Cookie',
+      `${this._cookieName(request, id)}=${cookie}; Path=${secure ? '/; Secure' : '/oauth'}; HttpOnly; SameSite=Lax; Max-Age=${REQUEST_TTL_MS / 1000}`,
+    );
+  }
+
+  /** One per request, so that two sign-ins at once do not get in each other's way. */
+  _cookieName(request, id) {
+    return `${request.base.startsWith('https:') ? '__Host-' : ''}tmcp_${sha256(id).slice(0, 12)}`;
+  }
+
   _pending(req, id) {
     this._sweep(this.requests);
     const request = this.requests.get(id);
-    const cookie = this._cookie(req);
+    const cookie = request ? this._cookie(req, this._cookieName(request, id)) : null;
     // Bound to the browser that started it, or a link could sign somebody in
     // on behalf of a client they have never seen.
     if (!request || !cookie || !sameText(sha256(cookie), request.browser)) {
@@ -680,9 +697,10 @@ export class Authenticator {
     return request;
   }
 
-  _cookie(req) {
-    const m = new RegExp(`(?:^|;\\s*)${COOKIE}=([A-Za-z0-9_-]{43})(?:;|$)`).exec(String(req.headers.cookie ?? ''));
-    return m ? m[1] : null;
+  _cookie(req, name) {
+    const found = String(req.headers.cookie ?? '').split(/;\s*/).filter((c) => c.startsWith(`${name}=`));
+    // Two with the same name: one of them is not ours, and there is no telling which.
+    return found.length === 1 ? found[0].slice(name.length + 1) : null;
   }
 
   _sweep(map) {

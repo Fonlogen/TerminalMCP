@@ -158,8 +158,8 @@ function restrictedGit(cfg, p) {
   if (Array.isArray(p.args) && p.args.length) {
     throw new PolicyError('Extra git flags ("args") need the "shell" permission.');
   }
-  if (typeof p.ref === 'string' && p.ref.startsWith('-')) {
-    throw new PolicyError(`"${p.ref}" is a flag, not a ref.`);
+  if (p.ref !== undefined && p.ref !== null && (typeof p.ref !== 'string' || p.ref.startsWith('-'))) {
+    throw new PolicyError(`${JSON.stringify(p.ref)} is not a ref.`);
   }
   if (p.limit !== undefined && !Number.isInteger(p.limit)) throw new PolicyError('"limit" must be a whole number.');
 

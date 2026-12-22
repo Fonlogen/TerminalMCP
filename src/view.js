@@ -9,11 +9,12 @@ import { appendFile } from 'node:fs/promises';
 import { buildToolset } from './tools/index.js';
 import { applyInterpolation, maskedContext, unresolvedNote, varContext } from './tools/interpolate.js';
 import { PolicyError } from './guards.js';
+import { checkArguments } from './validate.js';
 import { LEVELS, assertAllowed, expandLevels, filterTools, restrictConfig } from './access.js';
 
 export class ToolView {
   /**
-   * `workspace` is what belongs to the account: { owner, jobs, vars }.
+   * `workspace` is what belongs to the account: { owner, jobs, vars, corner() }.
    * `principal` is who is calling and with which permissions; null means the
    * local user, who has them all.
    */
@@ -23,9 +24,13 @@ export class ToolView {
     const trusted = this.levels.includes('shell');
 
     this.cfg = trusted ? cfg : restrictConfig(cfg, { folders: principal.folders, privateDirs });
-    this.owner = workspace.owner;
-    this.jobs = workspace.jobs;
-    this.vars = trusted ? workspace.vars : workspace.vars.withoutSecrets();
+    // A client without `shell` gets a corner of its own, even among clients of
+    // the same person. Otherwise it could read what the stronger ones keep in
+    // variables or, worse, change one that ends up in a command they run.
+    const corner = trusted ? workspace : workspace.corner(JSON.stringify([this.levels, this.cfg.allowedRoots]));
+    this.owner = corner.owner;
+    this.jobs = corner.jobs;
+    this.vars = corner.vars;
 
     const toolset = buildToolset(
       cfg.tools,
@@ -33,6 +38,7 @@ export class ToolView {
       plugins.groups,
     );
     this.handlers = toolset.handlers;
+    this.schemas = new Map(toolset.tools.map((t) => [t.name, t.inputSchema]));
     this.toolGroups = toolset.groups;
     this.tools = filterTools(toolset.tools, this.levels);
     const same = this.tools === toolset.tools;
@@ -58,12 +64,15 @@ export class ToolView {
    */
   async run(name, args, shown, extra = {}) {
     const startedAt = Date.now();
+    // Put together before the call, while what is secret still is: a variable
+    // can expire, or be deleted by the very call, before there is a result.
+    const logged = this.cfg.logFile ? redact(shown(), (n) => Boolean(this.vars.entry(n)?.secret)) : null;
     const record = (fields) => {
-      if (!this.cfg.logFile) return;
-      this.audit({ tool: name, ...extra, ...fields, ms: Date.now() - startedAt, args: redact(shown()) });
+      if (logged) this.audit({ tool: name, ...extra, ...fields, ms: Date.now() - startedAt, args: logged });
     };
     try {
       if (this.principal) assertAllowed(this.levels, name, args);
+      if (this.cfg.restricted) checkArguments(this.schemas.get(name), args);
       const out = await this.handlers[name](args);
       record({ ok: true });
       return out;
@@ -129,25 +138,38 @@ function toContent(out, note) {
   return content;
 }
 
-const SECRET_HEADER = /^(authorization|proxy-authorization|cookie|x-api-key|x-auth-token)$/i;
+// The headers whose value says nothing about who is asking. Every service names
+// its key differently, so it is these that are listed and not the secret ones.
+const PLAIN_HEADERS = new Set([
+  'accept', 'accept-encoding', 'accept-language', 'cache-control', 'content-encoding', 'content-length',
+  'content-type', 'host', 'if-modified-since', 'if-none-match', 'origin', 'range', 'user-agent',
+]);
 
-/** Arguments fit for a log: no secrets being stored, no file bodies. */
-export function redact(args) {
+/** Keep the names, not the values. */
+const hideValues = (obj, keep = () => false) =>
+  Object.fromEntries(Object.entries(obj).map(([k, v]) => [k, keep(k) ? v : '<hidden>']));
+
+/**
+ * Arguments fit for a log: no secrets being stored, no file bodies.
+ * `isSecret` says whether a variable of that name already is one: writing to it
+ * again is storing a secret, whether or not the call says so.
+ */
+export function redact(args, isSecret = () => false) {
   if (!args || typeof args !== 'object' || Array.isArray(args)) return args;
   const out = { ...args };
-  // A secret being stored must not land in the audit log in plain text.
-  if (out.secret === true && out.value !== undefined) out.value = '<secret>';
+  if (out.secret === true || (typeof out.name === 'string' && isSecret(out.name))) {
+    for (const key of ['value', 'text', 'delta']) if (out[key] !== undefined) out[key] = '<secret>';
+  }
   if (typeof out.content === 'string') out.content = `<${out.content.length} chars>`;
   if (typeof out.stdin === 'string') out.stdin = `<${out.stdin.length} chars>`;
   if (typeof out.data === 'string') out.data = `<${out.data.length} chars>`;
-  if (out.headers && typeof out.headers === 'object') {
-    out.headers = Object.fromEntries(
-      Object.entries(out.headers).map(([k, v]) => [k, SECRET_HEADER.test(k) ? '<secret>' : v]),
-    );
-  }
+  if (out.headers && typeof out.headers === 'object') out.headers = hideValues(out.headers, (k) => PLAIN_HEADERS.has(k.toLowerCase()));
+  if (out.env && typeof out.env === 'object') out.env = hideValues(out.env);
   // The steps of a bulk run carry the same fields, one level down.
   if (Array.isArray(out.steps)) {
-    out.steps = out.steps.map((s) => (s && typeof s === 'object' && s.args ? { ...redact(s), args: redact(s.args) } : redact(s)));
+    out.steps = out.steps.map((s) => (
+      s && typeof s === 'object' && s.args ? { ...redact(s, isSecret), args: redact(s.args, isSecret) } : redact(s, isSecret)
+    ));
   }
   return out;
 }

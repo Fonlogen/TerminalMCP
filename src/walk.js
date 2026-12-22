@@ -2,7 +2,7 @@
 // Centralising it keeps the skip rules (and therefore the results) consistent
 // across every tool that crawls a tree.
 
-import { readdir, stat, readFile } from 'node:fs/promises';
+import { lstat, readdir, stat, readFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { parseIgnore, isIgnored, toPosix } from './glob.js';
 
@@ -63,7 +63,9 @@ export async function* walk(root, options = {}) {
   // Ignore rules accumulated from .gitignore files, deepest last.
   let rules = [];
   if (respectGitignore) {
-    const top = await readFile(join(root, '.gitignore'), 'utf8').catch(() => null);
+    const file = join(root, '.gitignore');
+    // A link is skipped here like everywhere else in the walk.
+    const top = await lstat(file).then((st) => (st.isFile() ? readFile(file, 'utf8') : null)).catch(() => null);
     if (top !== null) rules = parseIgnore(top, '');
   }
 

@@ -9,6 +9,14 @@ import { buildInvocation, resolveShell } from './shells.js';
 const IS_WIN = process.platform === 'win32';
 
 /**
+ * The environment of a child process. spawn() also passes on what an object
+ * inherits, so this one inherits nothing.
+ */
+function childEnv(cfg, extra) {
+  return Object.assign(Object.create(null), process.env, cfg.env, extra);
+}
+
+/**
  * A running (or finished) command. Buffers output so background jobs can be
  * polled incrementally by byte offset.
  */
@@ -170,7 +178,7 @@ export function startCommand(cfg, opts) {
 
       const child = spawn(inv.file, inv.args, {
         cwd: workDir,
-        env: { ...process.env, ...cfg.env, ...extraEnv },
+        env: childEnv(cfg, extraEnv),
         stdio: ['pipe', 'pipe', 'pipe'],
         detached: !IS_WIN, // own process group => killable as a tree
         windowsHide: true,
@@ -301,7 +309,7 @@ export function startArgv(cfg, opts) {
     try {
       const child = spawn(file, args, {
         cwd: workDir,
-        env: { ...process.env, ...cfg.env, ...extraEnv },
+        env: childEnv(cfg, extraEnv),
         stdio: ['pipe', 'pipe', 'pipe'],
         detached: !IS_WIN,
         windowsHide: true,

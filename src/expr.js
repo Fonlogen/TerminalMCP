@@ -215,7 +215,7 @@ function evalNode(n, ctx) {
     case 'and': return truthy(evalNode(n.left, ctx)) ? truthy(evalNode(n.right, ctx)) : false;
     case 'or': return truthy(evalNode(n.left, ctx)) ? true : truthy(evalNode(n.right, ctx));
     case 'call': {
-      const fn = FUNCS[n.name];
+      const fn = Object.hasOwn(FUNCS, n.name) ? FUNCS[n.name] : null;
       if (!fn) {
         throw new Error(`Unknown function "${n.name}". Available: ${Object.keys(FUNCS).join(', ')}`);
       }

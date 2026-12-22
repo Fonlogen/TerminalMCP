@@ -2,7 +2,7 @@
 // cost far more tokens than a targeted read, and because quoting a big file
 // body through a shell command is fragile on Windows.
 
-import { readFile, writeFile, mkdir, stat, readdir } from 'node:fs/promises';
+import { lstat, readFile, writeFile, mkdir, stat, readdir } from 'node:fs/promises';
 import { dirname, join, extname } from 'node:path';
 import { resolveSafePath } from './guards.js';
 import { truncateMiddle } from './format.js';
@@ -420,6 +420,15 @@ function diffPreview(before, after, ctx) {
 
 // ------------------------------------------------------------------ list
 
+/** What a link points at — or the link itself, when that is out of bounds. */
+async function statLink(cfg, path) {
+  try {
+    return await stat(resolveSafePath(cfg, path));
+  } catch {
+    return lstat(path);
+  }
+}
+
 export async function fsList(cfg, p) {
   const abs = resolveSafePath(cfg, p.path ?? '.');
   const st = await stat(abs).catch(() => null);
@@ -468,7 +477,7 @@ export async function fsList(cfg, p) {
         let size = 0;
         let mtime = 0;
         if (p.details !== false) {
-          const s = await stat(full).catch(() => null);
+          const s = await (ent.isSymbolicLink() ? statLink(cfg, full) : stat(full)).catch(() => null);
           if (s) { size = s.size; mtime = s.mtimeMs; }
         }
         rows.push({ name: rel, dir: false, size, mtime });

@@ -281,8 +281,20 @@ function langOf(path) {
   return LANGS[extname(path).toLowerCase()] ?? null;
 }
 
-async function readJsonIfPresent(dir, name) {
-  const text = await readFile(join(dir, name), 'utf8').catch(() => null);
+/**
+ * A file by its usual name, or null. The folder being allowed says nothing
+ * about where a link inside it called "package.json" goes.
+ */
+async function readIfPresent(cfg, dir, name) {
+  try {
+    return await readFile(resolveSafePath(cfg, join(dir, name)), 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+async function readJsonIfPresent(cfg, dir, name) {
+  const text = await readIfPresent(cfg, dir, name);
   if (text === null) return null;
   try {
     return JSON.parse(text);
@@ -291,12 +303,17 @@ async function readJsonIfPresent(dir, name) {
   }
 }
 
-async function exists(dir, name) {
-  return stat(join(dir, name)).then(() => true, () => false);
+async function exists(cfg, dir, name) {
+  try {
+    await stat(resolveSafePath(cfg, join(dir, name)));
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Which manager runs this project? Lockfiles win over manifests. */
-async function detectManager(dir, forced) {
+async function detectManager(cfg, dir, forced) {
   if (forced) {
     if (!MANAGERS[forced]) {
       throw new Error(`Unknown manager "${forced}". One of: ${MANAGER_ORDER.join(', ')}`);
@@ -313,7 +330,7 @@ async function detectManager(dir, forced) {
         if (items.some((f) => re.test(f.relPath))) return { name, ...m, why: marker };
         continue;
       }
-      if (await exists(dir, marker)) return { name, ...m, why: marker };
+      if (await exists(cfg, dir, marker)) return { name, ...m, why: marker };
     }
   }
   return null;
@@ -324,7 +341,7 @@ export function createHandlers({ cfg }) {
     async pkg(p) {
       const action = p.action || 'detect';
       const dir = resolveSafePath(cfg, p.cwd ?? '.', { forWrite: action !== 'detect' && action !== 'scripts' });
-      const mgr = await detectManager(dir, p.manager);
+      const mgr = await detectManager(cfg, dir, p.manager);
       if (!mgr) {
         return (
           `No package manager detected in ${dir}.\n` +
@@ -335,7 +352,7 @@ export function createHandlers({ cfg }) {
       const bin = mgr.bin ?? mgr.name;
 
       if (action === 'detect') {
-        const manifest = await readJsonIfPresent(dir, 'package.json');
+        const manifest = await readJsonIfPresent(cfg, dir, 'package.json');
         return [
           `manager   ${mgr.name} (${bin}) — detected from ${mgr.why}`,
           `ecosystem ${mgr.ecosystem}`,
@@ -349,7 +366,7 @@ export function createHandlers({ cfg }) {
 
       if (action === 'scripts') {
         if (mgr.ecosystem === 'node') {
-          const manifest = await readJsonIfPresent(dir, 'package.json');
+          const manifest = await readJsonIfPresent(cfg, dir, 'package.json');
           const scripts = manifest?.scripts ?? {};
           const names = Object.keys(scripts);
           if (!names.length) return `${mgr.manifest} defines no scripts`;
@@ -360,7 +377,7 @@ export function createHandlers({ cfg }) {
           );
         }
         if (mgr.name === 'deno') {
-          const manifest = await readJsonIfPresent(dir, 'deno.json');
+          const manifest = await readJsonIfPresent(cfg, dir, 'deno.json');
           const tasks = manifest?.tasks ?? {};
           const names = Object.keys(tasks);
           return names.length
@@ -460,8 +477,8 @@ export function createHandlers({ cfg }) {
         byLang.set(lang, cur);
       }
 
-      const manifest = await readJsonIfPresent(dir, 'package.json');
-      const mgr = await detectManager(dir, null);
+      const manifest = await readJsonIfPresent(cfg, dir, 'package.json');
+      const mgr = await detectManager(cfg, dir, null);
 
       // Dependencies, from whichever manifest exists.
       const deps = [];
@@ -478,7 +495,7 @@ export function createHandlers({ cfg }) {
         ['go.mod', /^\s+([^\s]+)\s+(v\S+)/],
       ]) {
         if (deps.length) break;
-        const text = await readFile(join(dir, file), 'utf8').catch(() => null);
+        const text = await readIfPresent(cfg, dir, file);
         if (text === null) continue;
         let inDeps = file !== 'Cargo.toml';
         for (const line of text.split('\n')) {
@@ -509,7 +526,7 @@ export function createHandlers({ cfg }) {
         'CLAUDE.md', 'README.md', 'CONTRIBUTING.md', 'LICENSE',
       ];
       const found = [];
-      for (const c of configCandidates) if (await exists(dir, c)) found.push(c);
+      for (const c of configCandidates) if (await exists(cfg, dir, c)) found.push(c);
 
       // Entry points.
       const entries = [];
@@ -519,12 +536,12 @@ export function createHandlers({ cfg }) {
         entries.push(`bin: ${typeof manifest.bin === 'string' ? manifest.bin : Object.keys(manifest.bin).join(', ')}`);
       }
       for (const guess of ['src/index.ts', 'src/index.js', 'src/main.ts', 'src/main.py', 'main.go', 'src/main.rs', 'app.py', 'manage.py', 'index.js']) {
-        if (await exists(dir, guess)) entries.push(guess);
+        if (await exists(cfg, dir, guess)) entries.push(guess);
       }
 
       // Git state.
       let gitLine = null;
-      if (await exists(dir, '.git')) {
+      if (await exists(cfg, dir, '.git')) {
         const branch = await runArgv(cfg, { file: 'git', args: ['rev-parse', '--abbrev-ref', 'HEAD'], cwd: dir, timeoutMs: 10000 }).catch(() => null);
         const status = await runArgv(cfg, { file: 'git', args: ['status', '--porcelain'], cwd: dir, timeoutMs: 10000 }).catch(() => null);
         const count = status?.stdout.split('\n').filter(Boolean).length ?? 0;

@@ -22,6 +22,11 @@ import { findBrowser } from '../src/cdp.js';
 import { LINUX_CAPTURERS, sessionType } from '../src/screen.js';
 import { BUILTIN_PLUGINS, describePlugins, loadPlugins, parsePluginList } from '../src/plugins.js';
 
+// Every object in the process inherits from this one, so a property that found
+// its way onto it would turn up everywhere, in the environment of a command for
+// a start. Nothing here ever adds one.
+Object.preventExtensions(Object.prototype);
+
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, '..');
 const ENTRY = join(ROOT, 'bin', 'terminalmcp.js');

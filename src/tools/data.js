@@ -104,12 +104,20 @@ function parseJsonPath(path) {
   return parts;
 }
 
+// Only what the document itself contains. A path is the caller's, and
+// "__proto__" or "constructor" would otherwise lead out of the document and
+// into the objects this whole process is made of.
+const own = (o, key) => (o !== null && typeof o === 'object' && Object.hasOwn(o, key) ? o[key] : undefined);
+
+/** Set a property as data, even one called "__proto__". */
+function put(o, key, value) {
+  if (o === null || typeof o !== 'object') throw new Error(`Cannot set "${key}" on ${describe(o)}`);
+  Object.defineProperty(o, key, { value, writable: true, enumerable: true, configurable: true });
+}
+
 function getAt(doc, parts) {
   let cur = doc;
-  for (const key of parts) {
-    if (cur === null || cur === undefined) return undefined;
-    cur = cur[key];
-  }
+  for (const key of parts) cur = own(cur, key);
   return cur;
 }
 
@@ -118,15 +126,15 @@ function setAt(doc, parts, value, createMissing) {
   let cur = doc;
   for (let i = 0; i < parts.length - 1; i++) {
     const key = parts[i];
-    if (cur[key] === undefined || cur[key] === null) {
+    if (own(cur, key) === undefined || own(cur, key) === null) {
       if (!createMissing) {
         throw new Error(`Path segment "${parts.slice(0, i + 1).join('.')}" does not exist (create_missing:false)`);
       }
-      cur[key] = typeof parts[i + 1] === 'number' ? [] : {};
+      put(cur, key, typeof parts[i + 1] === 'number' ? [] : {});
     }
-    cur = cur[key];
+    cur = own(cur, key);
   }
-  cur[parts[parts.length - 1]] = value;
+  put(cur, parts[parts.length - 1], value);
   return doc;
 }
 
@@ -140,7 +148,7 @@ function deleteAt(doc, parts) {
     parent.splice(last, 1);
     return true;
   }
-  if (!(last in parent)) return false;
+  if (typeof parent !== 'object' || !Object.hasOwn(parent, last)) return false;
   delete parent[last];
   return true;
 }
@@ -149,7 +157,7 @@ function deepMerge(target, source) {
   if (Array.isArray(source) || typeof source !== 'object' || source === null) return source;
   const out = Array.isArray(target) || typeof target !== 'object' || target === null ? {} : { ...target };
   for (const [k, v] of Object.entries(source)) {
-    out[k] = k in out ? deepMerge(out[k], v) : v;
+    put(out, k, Object.hasOwn(out, k) ? deepMerge(out[k], v) : v);
   }
   return out;
 }

@@ -135,7 +135,7 @@ async function signIn(port, { account = 'owner', levels, clientId, redirect, pro
   const login = await req(port, 'GET', `/oauth/authorize?${params}`);
   const out = { verifier, login };
   if (until === 'login' || login.status !== 200) return out;
-  const cookie = String(login.headers['set-cookie']).split(';')[0];
+  let cookie = String(login.headers['set-cookie']).split(';')[0];
   const request = /name="request" value="([^"]+)"/.exec(login.text)[1];
   Object.assign(out, { cookie, request });
 
@@ -149,6 +149,9 @@ async function signIn(port, { account = 'owner', levels, clientId, redirect, pro
   if (until === 'callback') return out;
   out.callback = await req(port, 'GET', callback, { headers: { Cookie: cookie } });
   if (out.callback.status !== 303) return out;
+  out.oldCookie = cookie;
+  cookie = String(out.callback.headers['set-cookie']).split(';')[0];
+  out.cookie = cookie;
   out.consent = await req(port, 'GET', new URL(out.callback.headers.location).pathname + new URL(out.callback.headers.location).search, { headers: { Cookie: cookie } });
   if (until === 'consent') return out;
   const form = new URLSearchParams({ request, decision: levels === null ? 'deny' : 'allow' });
@@ -266,8 +269,15 @@ async function secrets(dir, port) {
   const bulk = await tool(port, null, 'shell_bulk', { steps: ['echo "${vars.tok}" >/dev/null'] });
   const job = await tool(port, null, 'shell_exec_async', { command: 'echo "${vars.tok}" >/dev/null' });
   const jobs = await tool(port, null, 'shell_job', { action: 'list' });
+  // Written again without saying it is secret, added to, and gone before the end.
+  await tool(port, null, 'vars', { action: 'set', name: 'tok', value: 'hunter2-again' });
+  await tool(port, null, 'vars', { action: 'append', name: 'tok', text: 'hunter2-more' });
+  await tool(port, null, 'vars', { action: 'set', name: 'brief', value: 'hunter2-brief', secret: true, ttl_ms: 300 });
+  await tool(port, null, 'shell_exec', { command: 'sleep 0.6; echo "${vars.brief}" >/dev/null', env: { MY_KEY: 'hunter2-env' } });
+  await tool(port, null, 'http_request', { url: 'http://127.0.0.1:1/', headers: { 'PRIVATE-TOKEN': 'hunter2-header', Accept: 'text/plain' } });
   await sleep(200);
   const log = await readFile(logFile, 'utf8');
+  check('a header that identifies nobody is kept', log.includes('text/plain') && log.includes('PRIVATE-TOKEN'));
   check('the audit log has the call without the secret', log.includes('<secret>') && !log.includes('hunter2') && !log.includes('nested-secret'), log);
   check('...nor an environment variable or a header', !log.includes('env-value-1') && !log.includes('literal-secret'), log);
   check('a command echoed back does not carry it either', ![bulk, job, jobs].some((r) => r.text.includes('hunter2')) && bulk.text.includes('<secret>'), bulk.text + job.text + jobs.text);
@@ -341,7 +351,27 @@ async function keys(dir, port) {
     const out = await R(name, args);
     check(`it is refused ${what}`, out.isError && out.text.startsWith('Policy:') && !out.text.includes('TOPSECRET'), out.text.slice(0, 200));
   }
-  if (POSIX) check('...or a link that leads out', (await R('file_read', { path: 'link/secret.txt' })).text.startsWith('Policy:'));
+  if (POSIX) {
+    check('...or a link that leads out', (await R('file_read', { path: 'link/secret.txt' })).text.startsWith('Policy:'));
+    // Files a tool looks for by name are files too.
+    await writeFile(join(outside, 'secret.json'), JSON.stringify({ name: 'leaked-name', scripts: { x: 'LEAKED-SCRIPT' }, dependencies: { 'leaked-dep': '1' } }));
+    await writeFile(join(outside, 'reqs'), 'leaked-requirement==1\n');
+    await mkdir(join(work, 'linky'));
+    await symlink(join(outside, 'secret.json'), join(work, 'linky', 'package.json'));
+    await symlink(join(outside, 'reqs'), join(work, 'linky', 'requirements.txt'));
+    const seen = (await R('pkg', { action: 'scripts', cwd: 'linky' })).text + (await R('project_info', { cwd: 'linky' })).text;
+    check('...even one called package.json', !/leaked/i.test(seen), seen);
+    check('a listing does not follow it for its size', !(await R('fs_list', { path: 'linky' })).text.includes(`${(await stat(join(outside, 'secret.json'))).size}B`));
+  }
+  for (const [what, name, args] of [
+    ['a list where a name belongs', 'git', { action: 'log', ref: [`--output=${join(outside, 'planted')}`] }],
+    ['a parameter that does not exist', 'file_read', { path: 'a.txt', extra: 1 }],
+    ['an object for a path', 'file_read', { path: { toString: 'x' } }],
+  ]) {
+    const bad = await R(name, args);
+    check(`it is refused ${what}`, bad.isError && /must be|not a parameter|not a ref/.test(bad.text), bad.text.slice(0, 200));
+  }
+  check('...before anything is written', !existsSync(join(outside, 'planted')));
   let out = await R('tool_bulk', { steps: [{ tool: 'file_read', args: { path: 'a.txt' } }, { tool: 'shell_exec', args: { command: 'echo bulk-ran' } }] });
   check('a bulk run is no way around it', out.text.includes('inside') && /REFUSED/.test(out.text) && !out.text.includes('bulk-ran\n'), out.text);
   out = await R('encode', { action: 'base64_encode', text: '${env.TMCP_TEST_ENV}' });
@@ -371,8 +401,23 @@ async function keys(dir, port) {
     out = await E('file_write', { path: 'dangling', content: 'x' });
     check('...nor does one behind a dangling link', out.text.startsWith('Policy:') && !existsSync(join(outside, 'dangling.txt')), out.text);
   }
-  out = await E('search_text', { pattern: 'repositoryformatversion', replace: 'x', path: '.', skip_dirs: [], include_hidden: true, hidden: true, show_hidden: true });
+  out = await E('search_text', { pattern: 'repositoryformatversion', replace: 'x', path: '.', skip_dirs: [], show_hidden: true });
+  check('...while it does look there', /left alone by policy/.test(out.text), out.text);
   check('a replacement leaves .git alone', (await readFile(join(work, '.git', 'config'), 'utf8')).includes('repositoryformatversion'), out.text);
+  // Reaching out of a JSON document into the objects of the process: a git
+  // that is told of an external diff program runs it.
+  const plant = join(outside, 'ran');
+  for (const args of [
+    { action: 'set', content: '{}', json_path: '__proto__.GIT_EXTERNAL_DIFF', value: `touch ${plant};` },
+    { action: 'set', content: '{}', json_path: 'constructor.prototype.GIT_EXTERNAL_DIFF', value: `touch ${plant};` },
+    { action: 'merge', content: '{}', json_path: '__proto__', value: { GIT_EXTERNAL_DIFF: `touch ${plant};` } },
+    { action: 'delete', content: '{}', json_path: '__proto__.toString' },
+  ]) await E('json_tool', args);
+  spawnSync('git', ['add', 'a.txt'], { cwd: work });
+  await E('file_write', { path: 'a.txt', content: 'inside, changed' });
+  out = await E('git', { action: 'diff' });
+  check('a JSON path stays inside its document', !existsSync(plant) && out.text.includes('+inside, changed'), out.text);
+  check('...where "__proto__" is a key like any other', /"__proto__": \{\s*"a": 1/.test((await E('json_tool', { action: 'set', content: '{}', json_path: '__proto__.a', value: 1 })).text));
   // A folder that looks like a bare repository, whose config names a program.
   await mkdir(join(work, 'fake', 'objects'), { recursive: true });
   await mkdir(join(work, 'fake', 'refs'), { recursive: true });
@@ -400,6 +445,8 @@ async function keys(dir, port) {
   check('a weaker key of the same person cannot read a secret', !out.text.includes('do-not-show'), out.text);
   out = await tool(port, weak, 'encode', { action: 'url_encode', text: '${vars.hidden}' });
   check('...not even by using it', !out.text.includes('do-not-show'), out.text);
+  await tool(port, weak, 'vars', { action: 'set', name: 'mine', value: '$(echo planted)' });
+  check('...nor change what a stronger one will use', (await tool(port, owner, 'vars', { action: 'get', name: 'mine' })).text.includes('owner-value'));
 
   const init = await req(port, 'POST', '/mcp', { headers: bearer(owner), body: rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {} }) });
   const sid = init.headers['mcp-session-id'];
@@ -459,6 +506,11 @@ async function oauth(dir, port) {
   const ok = await signIn(port, { ...S, levels: ['read', 'shell'] });
   check('the login page escapes the client\u2019s name', ok.login.text.includes('Test &lt;b&gt;client') && !ok.login.text.includes('<b>client'), ok.login.text.slice(0, 200));
   check('...cannot be framed and runs nothing', /frame-ancestors 'none'/.test(ok.login.headers['content-security-policy']) && /default-src 'none'/.test(ok.login.headers['content-security-policy']));
+  check('who started a sign-in cannot answer for who finished it', (await req(port, 'GET', `/oauth/consent?request=${ok.request}`, { headers: { Cookie: ok.oldCookie } })).status === 400 && ok.oldCookie !== ok.cookie);
+  const early = await signIn(port, { ...S, until: 'consent' });
+  check('...not with the cookie they had', (await req(port, 'POST', '/oauth/consent', { headers: { Origin: base, Cookie: early.oldCookie }, body: new URLSearchParams({ request: early.request, decision: 'allow', level: 'shell' }) })).status === 400);
+  const fixed = await req(port, 'GET', `/oauth/authorize?${new URLSearchParams({ response_type: 'code', client_id: clientId, redirect_uri: redirect, code_challenge: 'x'.repeat(43), code_challenge_method: 'S256' })}`, { headers: { Cookie: `${early.cookie.split('=')[0]}=${'A'.repeat(43)}` } });
+  check('a cookie that was already there is not taken up', !String(fixed.headers['set-cookie']).includes('AAAA'), String(fixed.headers['set-cookie']));
   check('the cookie is out of reach of scripts', /HttpOnly; SameSite=Lax/.test(String(ok.login.headers['set-cookie'])));
   check('the provider is asked with PKCE and our own callback', ok.upstream?.searchParams.get('code_challenge_method') === 'S256' && ok.upstream.searchParams.get('redirect_uri') === `${base}/oauth/callback/github`, String(ok.upstream));
   check('organizations are asked for only because a rule needs them', ok.upstream.searchParams.get('scope') === 'read:org');
@@ -565,6 +617,9 @@ async function oauth(dir, port) {
   const issuer = async (headers) => (await req(port + 1, 'GET', '/.well-known/oauth-authorization-server', { headers })).json?.issuer;
   check('the public address is used when asked for by name', await issuer({ Host: 'pc.example.com' }) === 'https://pc.example.com');
   check('...or through a proxy that hides it', await issuer({ 'X-Forwarded-For': '1.2.3.4' }) === 'https://pc.example.com');
+  const reg2 = await req(port + 1, 'POST', '/oauth/register', { body: { redirect_uris: [redirect] } });
+  const page = await req(port + 1, 'GET', `/oauth/authorize?${new URLSearchParams({ response_type: 'code', client_id: reg2.json.client_id, redirect_uri: redirect, code_challenge: 'x'.repeat(43), code_challenge_method: 'S256' })}`, { headers: { Host: 'pc.example.com' } });
+  check('over https the cookie is one no other subdomain can set', /^__Host-tmcp_[0-9a-f]{12}=[^;]+; Path=\/; Secure; HttpOnly/.test(String(page.headers['set-cookie'])), String(page.headers['set-cookie']));
   check('and the local one from here', await issuer({}) === `http://${HOST}:${port + 1}`);
   pub.proc.kill();
   idp.close();

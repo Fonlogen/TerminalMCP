@@ -977,10 +977,11 @@ There are two ways in, and you can have both:
 `shell` and `desktop` both amount to the whole account: whoever can type on the
 desktop can open a terminal, and whoever has a shell can edit `auth.json`. The
 real boundary is below them. Without `shell`, tools that could not work are not
-even listed, paths are checked after following symlinks, the environment and
-secret variables are invisible, git runs without anything the repository could
-configure it to launch, and `.git` and this server's own config cannot be
-written. What an editor *can* still do is change files you will later run, such
+even listed, arguments have to fit the tool's schema exactly, paths are checked
+after following symlinks, the environment is invisible, git runs without
+anything a caller could make it launch, and `.git` and this server's own config
+cannot be written. Such a client also has variables of its own: it neither sees
+nor changes those of your stronger ones. What an editor *can* still do is change files you will later run, such
 as a build script: give `files` on folders where that is acceptable.
 
 **People, not names.** Setup records the numeric id of an account, because a
@@ -1334,6 +1335,7 @@ bin/terminalmcp.js        CLI: arguments, --doctor, --print-config, startup
 src/server.js             JSON-RPC 2.0, MCP methods, accounts
 src/view.js               the server as one account sees it: tools, state, audit log
 src/access.js             the four permissions, and which call needs which
+src/validate.js           arguments against a tool's schema, for callers without shell
 src/http.js               HTTP transport: Streamable HTTP + legacy HTTP+SSE
 src/auth/index.js         OAuth 2.1 server, access keys, who is calling
 src/auth/providers.js     signing in with GitHub or Ervisio
@@ -1423,7 +1425,7 @@ quietly disappear:
 ## Testing
 
 ```bash
-npm test                 # 1239 assertions
+npm test                 # 1254 assertions
 npm run test:smoke       # stdio protocol, exec, jobs, bulk, files, profiles (102)
 npm run test:guards      # guardrails: readOnly, allowedRoots, deny*         (14)
 npm run test:tools       # extended tools: search, git, fs, archive, bulk   (172)
@@ -1434,7 +1436,7 @@ npm run test:input       # the input tool: real clicks and keys, witnessed by xe
 npm run test:plugins     # loader + fivem, discord, telegram vs mocks       (183)
 npm run test:browser     # a real browser: 32 actions end to end, downloads  (130)
 npm run test:http        # HTTP transport: streamable, legacy SSE, tunnel     (85)
-npm run test:auth        # keys, the OAuth flow, permissions, isolation      (173)
+npm run test:auth        # keys, the OAuth flow, permissions, isolation      (188)
 ```
 
 The tests spawn the **real server** and speak MCP to it — over stdio for the

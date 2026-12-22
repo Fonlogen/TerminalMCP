@@ -205,33 +205,6 @@ export class VarStore {
     return out;
   }
 
-  /**
-   * The same store, minus its secrets, for a caller that may not run commands.
-   * Interpolation into a file name or an `encode` call would otherwise be a
-   * way to read them back.
-   */
-  withoutSecrets() {
-    const base = this;
-    const hidden = (name) => Boolean(base.map.get(name)?.secret);
-    const view = Object.create(base);
-    view.snapshot = () => {
-      base._sweep();
-      const out = {};
-      for (const [name, e] of base.map) if (!e.secret) out[name] = e.value;
-      return out;
-    };
-    view.get = (name) => (hidden(name) ? undefined : base.get(name));
-    view.entry = (name) => (hidden(name) ? null : base.entry(name));
-    view.has = (name) => !hidden(name) && base.has(name);
-    view.list = () => base.list().filter((v) => !v.secret);
-    view.delete = (name) => !hidden(name) && base.delete(name);
-    view.set = (name, value, opts) => {
-      if (hidden(name)) throw new Error(`"${name}" is already in use; pick another name.`);
-      return base.set(name, value, opts);
-    };
-    return view;
-  }
-
   append(name, text) {
     this._assertName(name);
     const current = this.get(name);

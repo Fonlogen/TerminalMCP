@@ -103,23 +103,34 @@ export class Server {
   workspace(user) {
     let ws = this.workspaces.get(user);
     if (!ws) {
-      const { cfg } = this;
-      ws = {
-        owner: user,
-        jobs: new JobManager(cfg),
-        vars: new VarStore({
-          // One file each: a shared one would put everybody's values in the
-          // hands of whoever starts first after a restart.
-          varsFile: cfg.varsFile && user !== LOCAL_USER ? `${cfg.varsFile}.${encodeURIComponent(user)}` : cfg.varsFile,
-          persistSecrets: cfg.persistSecrets,
-          maxVars: cfg.maxVars,
-          maxVarBytes: cfg.maxVarBytes,
-          maxTotalBytes: cfg.maxVarsTotalBytes,
-        }),
+      const { varsFile } = this.cfg;
+      // One file each: a shared one would put everybody's values in the hands
+      // of whoever starts first after a restart.
+      ws = this._space(user, varsFile && user !== LOCAL_USER ? `${varsFile}.${encodeURIComponent(user)}` : varsFile);
+      const corners = new Map();
+      ws.corner = (key) => {
+        // In memory only: there is no secret worth keeping in one.
+        if (!corners.has(key)) corners.set(key, this._space(`${user} ${key}`, null));
+        return corners.get(key);
       };
       this.workspaces.set(user, ws);
     }
     return ws;
+  }
+
+  _space(owner, varsFile) {
+    const { cfg } = this;
+    return {
+      owner,
+      jobs: new JobManager(cfg),
+      vars: new VarStore({
+        varsFile,
+        persistSecrets: cfg.persistSecrets,
+        maxVars: cfg.maxVars,
+        maxVarBytes: cfg.maxVarBytes,
+        maxTotalBytes: cfg.maxVarsTotalBytes,
+      }),
+    };
   }
 
   /** The toolset for a caller. No principal means the local user. */
@@ -144,11 +155,6 @@ export class Server {
     if (this.views.size >= MAX_VIEWS) this.views.delete(this.views.keys().next().value);
     this.views.set(key, view);
     return view;
-  }
-
-  /** Every job of every account. */
-  allJobs() {
-    return [...this.workspaces.values()].flatMap((ws) => ws.jobs.list());
   }
 
   /** Stop everything this server started. Returns the counts, for the log. */

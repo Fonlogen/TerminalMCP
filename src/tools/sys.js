@@ -3,6 +3,7 @@
 import os from 'node:os';
 import process from 'node:process';
 import { runArgv } from '../exec.js';
+import { mayDo } from '../approve.js';
 import { assertCommandAllowed } from '../guards.js';
 import { truncateMiddle } from '../format.js';
 
@@ -224,6 +225,9 @@ function networkInfo() {
   return rows.join('\n') || '(no interfaces)';
 }
 
+/** From how many on ending programs by name is worth a question. */
+const MANY = 8;
+
 export function createHandlers({ cfg }) {
   return {
     async sys_info(p) {
@@ -318,6 +322,11 @@ export function createHandlers({ cfg }) {
       const cap = p.max_bytes ?? cfg.maxOutputBytes;
 
       if (action === 'kill') {
+        // Below 1 it is not a process. 0 is the group this server is in, -1 is
+        // everything there is, and nobody means either; the others are groups.
+        const number = p.pid ? Number(p.pid) : null;
+        if (number !== null && (!Number.isInteger(number) || number === 0 || number === -1)) throw new Error(`${JSON.stringify(p.pid)} is not the number of a process.`);
+        if (number < 0) await mayDo(`kill ${number}`, 'system', 'ends a whole group of programs');
         assertCommandAllowed(cfg, `kill ${p.pid ?? p.name ?? ''}`);
         const signal = p.signal || 'SIGTERM';
 
@@ -377,6 +386,8 @@ export function createHandlers({ cfg }) {
         const matches = table.filter(
           (r) => (re.test(r.name) || re.test(r.command)) && r.pid !== process.pid,
         );
+        // A short pattern matches more than one thinks: "." is all of them.
+        if (matches.length > MANY) await mayDo(`kill /${p.name}/`, 'system', `ends ${matches.length} programs at once`);
         const killed = [];
         for (const row of matches) {
           try {

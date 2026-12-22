@@ -13,14 +13,15 @@
 import process from 'node:process';
 import { PolicyError } from './guards.js';
 import { compile, evaluate } from './expr.js';
+import { checkpoint, pause } from './running.js';
 import { whenToExpr } from './bulk.js';
-import { applyInterpolation } from './tools/interpolate.js';
+import { applyInterpolation, envFor, maskedContext } from './tools/interpolate.js';
 import { truncateMiddle, ms } from './format.js';
 
 export const SELF = 'tool_bulk';
 const CAPTURES = ['full', 'on_failure', 'none'];
 
-const sleep = (n) => (n > 0 ? new Promise((r) => setTimeout(r, Math.min(n, 600000))) : Promise.resolve());
+const sleep = (n) => pause(Math.min(n, 600000));
 
 /**
  * A step may be a bare tool name ("shell_info", "git_status") when the tool
@@ -108,7 +109,7 @@ export async function runToolBulk(cfg, params, { call, known, store = null }) {
     steps: results,
     step: byId,
     vars: liveVars(),
-    env: process.env,
+    env: envFor(cfg),
     platform: process.platform,
     failed_count: failedCount,
     ok_count: okCount,
@@ -118,6 +119,7 @@ export async function runToolBulk(cfg, params, { call, known, store = null }) {
 
   let executed = 0;
   for (let i = 0; i < specs.length; i++) {
+    checkpoint();
     const spec = specs[i];
     const id = spec.id || `s${i + 1}`;
     const tool = spec.tool;
@@ -150,11 +152,14 @@ export async function runToolBulk(cfg, params, { call, known, store = null }) {
     for (const u of expanded.unresolved) if (!unresolved.includes(u)) unresolved.push(u);
     // shell_exec already knows how to keep just its stdout; the rendered
     // report (exit line, stream headers) is not a value anyone wants stored.
+    // For the audit log: this step as written, secrets still in place of it.
+    const before = ctx();
+    const shown = () => applyInterpolation(tool, spec.args ?? {}, maskedContext(before, store)).args;
     const delegated = Boolean(spec.assign) && tool === 'shell_exec' && store && args.assign === undefined;
     if (delegated) args = { ...args, assign: spec.assign };
 
     const retry = spec.retry || {};
-    const maxAttempts = Math.max(1, num(retry.count, 0) + 1);
+    const maxAttempts = Math.max(1, Math.floor(num(retry.count, 0)) + 1);
     let attempt = 0;
     let text = '';
     let stepImages = [];
@@ -169,7 +174,7 @@ export async function runToolBulk(cfg, params, { call, known, store = null }) {
       error = null;
       refused = false;
       try {
-        const out = await call(tool, args);
+        const out = await call(tool, args, shown);
         const rich = out && typeof out === 'object' && !Array.isArray(out);
         text = rich ? String(out.text ?? '') : String(out ?? '');
         stepImages = rich && Array.isArray(out.images) ? out.images.filter((m) => m?.type === 'image' && m.data) : [];

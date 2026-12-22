@@ -6,9 +6,10 @@
 #   READ THIS BEFORE USING IT
 #
 #   The tunnel gives out a public https://<random>.trycloudflare.com URL and
-#   there is NO authentication. Anyone who has that URL has a full shell on
-#   this machine. The hostname is random, but random is not secret: it goes
-#   wherever you paste it, and a paste into the wrong window is enough.
+#   there is NO authentication until "node bin/terminalmcp.js setup" has been run:
+#   anyone who has that URL has a full shell on this machine. The hostname is
+#   random, but random is not secret: it goes wherever you paste it, and a paste
+#   into the wrong window is enough.
 #
 #   Stop the server when you are finished. The URL dies with it, and the next
 #   run gets a different one.

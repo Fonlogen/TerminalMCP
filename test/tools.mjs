@@ -27,7 +27,7 @@ class Client {
     this.buf = '';
     this.proc = spawn(process.execPath, [ENTRY, '--cwd', cwd, ...extraArgs], {
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env, TERMINALMCP_CONFIG: join(cwd, 'no-such-config.json') },
+      env: { ...process.env, TERMINALMCP_HOME: `${cwd}-home`, TERMINALMCP_CONFIG: join(cwd, 'no-such-config.json') },
     });
     this.proc.stdout.setEncoding('utf8');
     this.proc.stdout.on('data', (d) => this._onData(d));
@@ -651,6 +651,7 @@ async function main() {
     c.close();
     httpSrv.close();
     await rm(dir, { recursive: true, force: true }).catch(() => {});
+    await rm(`${dir}-home`, { recursive: true, force: true }).catch(() => {});
   }
 
   console.log(`\n${passed} passed, ${failures.length} failed`);

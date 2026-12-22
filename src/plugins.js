@@ -19,6 +19,7 @@
 // plugin is just a path in the config file; there is no API to learn beyond
 // what src/tools/*.js already does.
 
+import { checkpoint } from './running.js';
 import { existsSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -247,6 +248,8 @@ export function causeCode(err) {
 }
 
 export async function apiFetch(url, { method = 'GET', headers = {}, body = null, timeoutMs = 20000, redactor = null, label = null, binary = false } = {}) {
+  // Long messages go out in pieces, and waiting for a reply asks again and again.
+  checkpoint();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   const shown = label ?? `${method} ${url}`;

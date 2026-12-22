@@ -7,6 +7,7 @@ import { dirname, join } from 'node:path';
 import { mkdtemp, rm, writeFile, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import process from 'node:process';
+import { VarStore } from '../src/vars.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const ENTRY = join(ROOT, 'bin', 'terminalmcp.js');
@@ -25,7 +26,7 @@ class Client {
     this.buf = '';
     this.proc = spawn(process.execPath, [ENTRY, '--cwd', cwd, ...extraArgs], {
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env, TERMINALMCP_CONFIG: join(cwd, 'no-such-config.json'), TMCP_FROM_ENV: 'env-value' },
+      env: { ...process.env, TERMINALMCP_HOME: `${cwd}-home`, TERMINALMCP_CONFIG: join(cwd, 'no-such-config.json'), TMCP_FROM_ENV: 'env-value' },
     });
     this.proc.stdout.setEncoding('utf8');
     this.proc.stdout.on('data', (d) => this._onData(d));
@@ -309,6 +310,17 @@ async function main() {
       d.close();
     }
 
+    // Two processes with the same file: the one that has changed nothing must
+    // not put its old copy back when it ends.
+    {
+      const varsFile = join(dir, 'two.json');
+      const [quiet, busy] = [new VarStore({ varsFile }), new VarStore({ varsFile })];
+      busy.set('fresh', 1);
+      busy.flush();
+      quiet.flush();
+      check('a process that changed nothing writes nothing', new VarStore({ varsFile }).get('fresh') === 1);
+    }
+
     // ============================================================= caps
     {
       const e = await new Client(dir, ['--max-var-bytes', '40']).init();
@@ -321,6 +333,7 @@ async function main() {
   } finally {
     httpSrv.close();
     await rm(dir, { recursive: true, force: true }).catch(() => {});
+    await rm(`${dir}-home`, { recursive: true, force: true }).catch(() => {});
   }
 
   console.log(`\n${passed} passed, ${failures.length} failed`);

@@ -1,25 +1,38 @@
 // HTTP transport. Two shapes, both served at once:
 //
-//  1. Streamable HTTP (MCP 2025-03-26 / 2025-06-18) — the current transport.
+//  1. Streamable HTTP — the current transport, in two flavours.
 //     POST /mcp   send a JSON-RPC message, get the reply back
+//     Up to MCP 2025-11-25 there are sessions as well:
 //     GET  /mcp   open an SSE stream for server-initiated messages
 //     DELETE /mcp end the session
+//     From 2026-07-28 there are not: each POST stands alone, and repeats in
+//     its headers what it is about.
 //
 //  2. HTTP+SSE (MCP 2024-11-05) — the legacy transport, for older clients.
 //     GET  /sse       open the stream, first event names the POST endpoint
 //     POST /messages  send a message; the reply arrives on the SSE stream
 //
-// There is NO authentication, by design of this build. Bind to 127.0.0.1
-// unless you intend to expose the machine.
+// Authentication is optional and lives in src/auth: with it, every request
+// carries a token and runs as somebody; without it, whoever can reach the port
+// is the user, so bind to 127.0.0.1 unless you intend to expose the machine.
+//
+// Reaching the port is easier than it sounds: every web page the user opens
+// can send requests to 127.0.0.1. Browsers say which page is asking, in
+// Origin, and pages from elsewhere are refused whether or not there is
+// authentication.
 
 import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import process from 'node:process';
-import { SERVER_NAME, SERVER_VERSION, log } from './server.js';
-import { stopAllWatchers } from './tools/watch.js';
-import { killBrowserSync } from './tools/browser.js';
+import { hostname } from 'node:os';
+import { isIP } from 'node:net';
+import { drain, expectCall, hangUp } from './running.js';
+import { META, SERVER_NAME, SERVER_VERSION, STATELESS_PROTOCOLS, isStateless, log } from './server.js';
+import { isLoopbackName } from './auth/store.js';
 
 const SSE_KEEPALIVE_MS = 15000;
+/** Null, after a while. */
+const slow = (ms) => new Promise((r) => { setTimeout(r, ms, null).unref(); });
 const SESSION_IDLE_MS = 30 * 60 * 1000;
 
 export const HTTP_DEFAULTS = {
@@ -40,11 +53,19 @@ export const HTTP_DEFAULTS = {
   // nothing. Turn it on behind a proxy that cuts idle responses, so keepalive
   // comments can flow while a long command runs.
   sseReplies: false,
+  slowReplyMs: 20000,
+  allowedOrigins: [],
 };
 
+/** Stands for a stream that is closed. */
+const NOBODY = { destroyed: true, once() {}, off() {} };
+
 class Session {
-  constructor(id) {
+  constructor(id, user = null) {
     this.id = id;
+    // The account it belongs to. An id is not a credential: knowing somebody
+    // else's must not get their replies.
+    this.user = user;
     this.createdAt = Date.now();
     this.lastSeen = Date.now();
     // Per-connection protocol state, read and written by Server.handle().
@@ -54,6 +75,10 @@ class Session {
     // Open SSE streams: GET /mcp streams, plus the legacy GET /sse stream.
     this.streams = new Set();
     this.legacyStream = null;
+    // Calls in progress, by the number the client gave them, so that it can
+    // take them back. Not for clients without a session: those share one, and
+    // their numbers are the same.
+    this.calls = id === 'implicit' ? null : new Map();
   }
 
   touch() {
@@ -94,15 +119,45 @@ function endQuietly(res) {
   }
 }
 
+/**
+ * May a page from this origin call the server? Pages on this machine may, and
+ * those the owner listed. "null" (a sandboxed frame, a local file) may not:
+ * any site can produce it.
+ */
+export function originAllowed(origin, allowed = []) {
+  if (allowed.includes('*')) return true;
+  let url;
+  try {
+    url = new URL(origin);
+  } catch {
+    return false;
+  }
+  if (/^https?:$/.test(url.protocol) && isLoopbackName(url.hostname)) return true;
+  return allowed.some((a) => a.toLowerCase().replace(/\/+$/, '') === String(origin).toLowerCase());
+}
+
+/**
+ * Whether Host names this machine rather than some domain. A domain that was
+ * pointed here (DNS rebinding) reads as same-origin to the browser, so a GET
+ * carries no Origin to judge by.
+ */
+function hostIsOurs(header) {
+  const name = String(header ?? '').replace(/:\d+$/, '').replace(/^\[|\]$/g, '').toLowerCase();
+  const self = hostname().toLowerCase();
+  return !name || isLoopbackName(name) || isIP(name) !== 0 || name === self || name === `${self}.local`;
+}
+
 function corsHeaders(opts, req) {
-  if (!opts.cors) return {};
+  // No Origin, no browser, nothing to say.
+  if (!opts.cors || !req.headers.origin) return {};
   return {
-    'Access-Control-Allow-Origin': req.headers.origin || '*',
+    'Access-Control-Allow-Origin': req.headers.origin,
+    Vary: 'Origin',
     'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
     'Access-Control-Allow-Headers':
-      'Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID, Authorization',
+      'Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version, Mcp-Method, Mcp-Name, Last-Event-ID, Authorization',
     // Without this the browser hides the session id from the client.
-    'Access-Control-Expose-Headers': 'Mcp-Session-Id, MCP-Protocol-Version',
+    'Access-Control-Expose-Headers': 'Mcp-Session-Id, MCP-Protocol-Version, WWW-Authenticate',
     'Access-Control-Max-Age': '86400',
   };
 }
@@ -153,6 +208,39 @@ function readBody(req, maxBytes) {
   });
 }
 
+/** The tool name a header carries, which may be wrapped in Base64. */
+function headerValue(raw) {
+  const m = /^=\?base64\?([A-Za-z0-9+/]*={0,2})\?=$/.exec(raw ?? '');
+  return m ? Buffer.from(m[1], 'base64').toString('utf8') : raw;
+}
+
+/**
+ * What is wrong with the headers of a stateless request, or null. They repeat
+ * the body for whatever sits in between; if the two disagreed, a proxy would
+ * be judging one request and the server running another.
+ */
+function headerProblem(req, msg) {
+  const expected = {
+    'MCP-Protocol-Version': msg.params?._meta?.[META.version],
+    'Mcp-Method': msg.method,
+    ...(msg.method === 'tools/call' ? { 'Mcp-Name': msg.params?.name } : {}),
+  };
+  for (const [name, want] of Object.entries(expected)) {
+    const raw = req.headers[name.toLowerCase()];
+    if (raw === undefined) return `the ${name} header is missing`;
+    const got = name === 'Mcp-Name' ? headerValue(raw) : raw;
+    if (got !== want) return `${name} is ${JSON.stringify(got)}, but the body says ${JSON.stringify(want ?? null)}`;
+  }
+  return null;
+}
+
+/** The HTTP status that goes with a stateless reply. */
+function statusOf(reply) {
+  const code = reply.error?.code;
+  if (code === -32601) return 404;
+  return [-32020, -32021, -32022, -32602].includes(code) ? 400 : 200;
+}
+
 /** True when the message is a request (expects a reply) rather than a notification. */
 function isRequest(msg) {
   return msg && typeof msg === 'object' && msg.id !== undefined && msg.id !== null;
@@ -164,11 +252,26 @@ function isInitialize(messages) {
 
 export function serveHttp(server, options = {}) {
   const opts = { ...HTTP_DEFAULTS, ...options };
+  opts.allowedOrigins = [opts.allowedOrigins ?? []].flat();
+  // Asked again for every request: it can be turned on while the server runs.
+  const gate = opts.gate ?? (() => null);
   const sessions = new Map();
+  const refusedOrigins = new Set();
 
   // A session-less fallback so lenient clients that never send the header
   // still get consistent protocol state instead of a fresh one per request.
-  const implicitSession = new Session('implicit');
+  // One per account, like everything else.
+  const implicitSessions = new Map();
+  function implicitFor(user) {
+    if (!implicitSessions.has(user)) implicitSessions.set(user, new Session('implicit', user));
+    return implicitSessions.get(user);
+  }
+
+  /** The session with this id, if it exists and belongs to the caller. */
+  function sessionOf(id, user) {
+    const s = id ? sessions.get(id) : undefined;
+    return s && s.user === user ? s : undefined;
+  }
 
   const gc = setInterval(() => {
     const cutoff = Date.now() - SESSION_IDLE_MS;
@@ -181,19 +284,19 @@ export function serveHttp(server, options = {}) {
   }, 60000);
   gc.unref();
 
-  function resolveSession(req, res, messages) {
+  function resolveSession(req, res, messages, user) {
     const given = req.headers['mcp-session-id'];
 
     if (Array.isArray(messages) && isInitialize(messages)) {
       // A fresh initialize always starts a new session.
-      const s = new Session(randomUUID());
+      const s = new Session(randomUUID(), user);
       sessions.set(s.id, s);
       log(`session ${s.id} opened (${sessions.size} active)`);
       return { session: s, isNew: true };
     }
 
     if (given) {
-      const s = sessions.get(given);
+      const s = sessionOf(given, user);
       if (s) {
         s.touch();
         return { session: s, isNew: false };
@@ -205,25 +308,54 @@ export function serveHttp(server, options = {}) {
         return null;
       }
     }
-    return { session: implicitSession, isNew: false };
+    return { session: implicitFor(user), isNew: false };
   }
 
-  /** Run a batch of messages and collect the replies that are actually owed. */
-  async function dispatch(messages, session) {
+  // Zero switches it off; what is not a time is not one.
+  const slowMs = Number.isFinite(opts.slowReplyMs) && opts.slowReplyMs >= 0 ? Math.min(opts.slowReplyMs, 2 ** 31 - 1) : 20000;
+
+  /**
+   * Run a batch of messages and collect the replies that are actually owed.
+   * `res` is where they go. When that is closed first, nobody is waiting for
+   * them any more.
+   */
+  async function dispatch(messages, session, principal, res) {
     const replies = [];
+    let current = null;
+    const closed = () => { if (!res.writableFinished && current) hangUp(current); };
+    res?.setMaxListeners?.(0);
+    res?.once('close', closed);
     for (const msg of messages) {
-      const reply = await server.handle(msg, session).catch((err) => {
+      const reply = await expectCall((call) => { current = call; if (res?.destroyed) hangUp(call); }, () => server.handle(msg, session, principal)).catch((err) => {
         log(`handler crash: ${err.stack || err.message}`);
         return rpcError(msg?.id ?? null, -32603, err.message);
       });
+      current = null;
       if (reply) replies.push(reply);
     }
+    res?.off('close', closed);
     return replies;
   }
 
   const httpServer = createServer(async (req, res) => {
     const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
     const path = url.pathname.replace(/\/+$/, '') || '/';
+    const { origin } = req.headers;
+    const auth = gate();
+
+    // Public documents, the same for everyone: any page may read them.
+    const isMetadata = auth && path.startsWith('/.well-known/oauth-');
+    if (origin !== undefined && !isMetadata && !originAllowed(origin, [...opts.allowedOrigins, ...(auth?.ownOrigins() ?? [])])) {
+      if (!refusedOrigins.has(origin) && refusedOrigins.size < 50) {
+        refusedOrigins.add(origin);
+        log(`refused a request from the web page ${JSON.stringify(origin)}. If that is your client: --allowed-origin ${JSON.stringify(origin)}`);
+      }
+      sendJson(res, 403, rpcError(null, -32600, `Requests from the web page ${origin} are not allowed (see allowedOrigins).`), {
+        // The body was not read, so the connection is not reusable.
+        Connection: 'close',
+      });
+      return;
+    }
     const cors = corsHeaders(opts, req);
 
     try {
@@ -233,7 +365,17 @@ export function serveHttp(server, options = {}) {
         return;
       }
 
+      if (opts.machines && await opts.machines.handle(req, res, path)) return;
+
       // ------------------------------------------------------- info / health
+      if (req.method === 'GET' && (path === '/' || path === '/health') && (auth || !hostIsOurs(req.headers.host))) {
+        // Enough to know it is up. The rest describes the machine.
+        sendJson(res, 200, {
+          name: SERVER_NAME, version: SERVER_VERSION, status: 'ok', authentication: auth ? 'required' : 'none',
+        }, cors);
+        return;
+      }
+
       if (req.method === 'GET' && (path === '/' || path === '/health')) {
         const live = server.jobs.list();
         const body = {
@@ -260,9 +402,37 @@ export function serveHttp(server, options = {}) {
         return;
       }
 
+      // ----------------------------------------------------- authentication
+      let principal = null;
+      /** Who this is, answering with a 401 when it is nobody. */
+      const admit = () => {
+        const door = gate();
+        if (!door) { principal = null; return true; }
+        const who = door.authenticate(req);
+        if (who.principal) { principal = who.principal; return true; }
+        sendJson(
+          res,
+          401,
+          rpcError(null, -32001, who.problem === 'missing' ? 'Authentication required.' : 'The token is not valid here: unknown, expired or revoked.'),
+          { ...cors, 'WWW-Authenticate': door.challenge(req, who.problem, path), Connection: 'close' },
+        );
+        return false;
+      };
+      if (auth) {
+        // For browser-based clients; the pages a person sees are not for them.
+        if (/^\/oauth\/(token|register|revoke)$/.test(path)) for (const [k, v] of Object.entries(cors)) res.setHeader(k, v);
+        if (await auth.handle(req, res, url)) return;
+
+        if ([opts.path, opts.ssePath, opts.messagePath].includes(path) && !admit()) return;
+      }
+      let user = principal?.user ?? null;
+
       // -------------------------------------------- Streamable HTTP: POST
       if (req.method === 'POST' && path === opts.path) {
         const raw = await readBody(req, opts.maxBodyBytes);
+        // A body can take minutes to arrive, and the answer may have changed.
+        if (!admit()) return;
+        user = principal?.user ?? null;
         let parsed;
         try {
           parsed = JSON.parse(raw);
@@ -271,7 +441,29 @@ export function serveHttp(server, options = {}) {
           return;
         }
         const messages = Array.isArray(parsed) ? parsed : [parsed];
-        const resolved = resolveSession(req, res, messages);
+
+        // Without a handshake: no session, no batches, and the headers count.
+        const stateless = STATELESS_PROTOCOLS.includes(req.headers['mcp-protocol-version']) || messages.some(isStateless);
+        if (stateless) {
+          const msg = messages[0];
+          let refusal = null;
+          if (Array.isArray(parsed) || !isRequest(msg) || typeof msg.method !== 'string') {
+            refusal = rpcError(null, -32600, 'Send one JSON-RPC request per POST.');
+          } else if (typeof msg.params?._meta?.[META.version] !== 'string') {
+            refusal = rpcError(msg.id, -32602, `params._meta needs "${META.version}"`);
+          } else {
+            const problem = headerProblem(req, msg);
+            if (problem) refusal = rpcError(msg.id, -32020, `Header mismatch: ${problem}`);
+          }
+          if (refusal) {
+            sendJson(res, 400, refusal, cors);
+            return;
+          }
+        }
+
+        const resolved = stateless
+          ? { session: implicitFor(user), isNew: false }
+          : resolveSession(req, res, messages, user);
         if (!resolved) return; // already answered with 404
         const { session, isNew } = resolved;
 
@@ -279,7 +471,9 @@ export function serveHttp(server, options = {}) {
         const expectsReply = messages.some(isRequest);
 
         if (!expectsReply) {
-          // Nothing but notifications / responses: acknowledge and stop.
+          // Nothing but notifications / responses: acknowledge and stop. One of
+          // them may be that a call is not wanted any more.
+          for (const msg of messages) if (typeof msg?.method === 'string') server.handle(msg, session, principal).catch((err) => log(`handler crash: ${err.stack || err.message}`));
           res.writeHead(202, { ...cors, ...(isNew ? sessionHeader : {}) });
           res.end();
           return;
@@ -295,10 +489,15 @@ export function serveHttp(server, options = {}) {
           accept === '' || accept.includes('application/json') || accept.includes('*/*');
         const useSse = acceptsSse && (!acceptsJson || opts.sseReplies);
 
-        if (!useSse) {
-          const replies = await dispatch(messages, session);
+        const working = dispatch(messages, session, principal, res);
+        // One that takes long, because of what it does or because the owner is
+        // being asked, becomes a stream after all: a tunnel gives up on a
+        // connection on which nothing has come for a minute and a half.
+        const quick = useSse ? null : await (acceptsSse && slowMs ? Promise.race([working, slow(slowMs)]) : working);
+        if (quick) {
+          const replies = quick;
           const body = Array.isArray(parsed) ? replies : replies[0];
-          sendJson(res, 200, body, { ...cors, ...sessionHeader });
+          sendJson(res, stateless ? statusOf(body) : 200, body, { ...cors, ...sessionHeader });
           return;
         }
 
@@ -318,13 +517,12 @@ export function serveHttp(server, options = {}) {
           if (!res.writableEnded) res.write(': keepalive\n\n');
         }, SSE_KEEPALIVE_MS);
         let closed = false;
-        req.on('close', () => {
+        res.on('close', () => {
           closed = true;
           clearInterval(keepalive);
         });
 
-        const replies = await dispatch(messages, session);
-        clearInterval(keepalive);
+        const replies = await working.finally(() => clearInterval(keepalive));
         if (!closed) {
           for (const reply of replies) writeSse(res, 'message', reply);
           endQuietly(res);
@@ -340,7 +538,7 @@ export function serveHttp(server, options = {}) {
           return;
         }
         const given = req.headers['mcp-session-id'];
-        const session = (given && sessions.get(given)) || implicitSession;
+        const session = sessionOf(given, user) ?? implicitFor(user);
         session.touch();
 
         res.writeHead(200, {
@@ -366,7 +564,7 @@ export function serveHttp(server, options = {}) {
       // ------------------------------------------ Streamable HTTP: DELETE
       if (req.method === 'DELETE' && path === opts.path) {
         const given = req.headers['mcp-session-id'];
-        const session = given && sessions.get(given);
+        const session = sessionOf(given, user);
         if (session) {
           session.closeStreams();
           sessions.delete(given);
@@ -379,7 +577,7 @@ export function serveHttp(server, options = {}) {
 
       // --------------------------------------------- legacy: GET /sse
       if (req.method === 'GET' && path === opts.ssePath) {
-        const session = new Session(randomUUID());
+        const session = new Session(randomUUID(), user);
         sessions.set(session.id, session);
         log(`legacy SSE session ${session.id} opened`);
 
@@ -409,14 +607,20 @@ export function serveHttp(server, options = {}) {
       // ----------------------------------------- legacy: POST /messages
       if (req.method === 'POST' && path === opts.messagePath) {
         const sid = url.searchParams.get('sessionId') || req.headers['mcp-session-id'];
-        const session = sid && sessions.get(sid);
+        const session = sessionOf(sid, user);
         if (!session) {
           sendJson(res, 404, rpcError(null, -32001, 'Unknown sessionId; reconnect to the SSE endpoint.'), cors);
           return;
         }
-        session.touch();
-
         const raw = await readBody(req, opts.maxBodyBytes);
+        // A body can take minutes to arrive, and the answer may have changed.
+        if (!admit()) return;
+        user = principal?.user ?? null;
+        if (session.user !== user) {
+          sendJson(res, 404, rpcError(null, -32001, 'Unknown sessionId; reconnect to the SSE endpoint.'), cors);
+          return;
+        }
+        session.touch();
         let parsed;
         try {
           parsed = JSON.parse(raw);
@@ -431,7 +635,8 @@ export function serveHttp(server, options = {}) {
         res.writeHead(202, { ...cors, 'Content-Type': 'text/plain' });
         res.end('Accepted');
 
-        dispatch(messages, session)
+        // When its stream closes, there is no way back to this client.
+        dispatch(messages, session, principal, session.legacyStream ?? NOBODY)
           .then((replies) => {
             for (const reply of replies) {
               if (!session.send(reply)) {
@@ -470,7 +675,9 @@ export function serveHttp(server, options = {}) {
   });
 
   // Long shell commands must not be cut off by a server-side socket timeout.
-  httpServer.requestTimeout = 0;
+  // This one is about the request arriving, which has nothing to do with how
+  // long the command takes: without it, a sender that stops halfway is kept.
+  httpServer.requestTimeout = 300000;
   httpServer.headersTimeout = 60000;
   httpServer.keepAliveTimeout = 72000;
   httpServer.timeout = 0;
@@ -479,15 +686,14 @@ export function serveHttp(server, options = {}) {
     log(`${why}: shutting down HTTP transport`);
     clearInterval(gc);
     for (const s of sessions.values()) s.closeStreams();
-    implicitSession.closeStreams();
-    const n = server.jobs.killAll('SIGTERM');
-    const w = stopAllWatchers();
-    // A browser we launched must not outlive the server that launched it.
-    const b = killBrowserSync();
-    if (n || w) log(`terminated ${n} job(s), closed ${w} watcher(s)`);
-    httpServer.close(() => process.exit(0));
-    // Do not let a lingering keep-alive socket hold the process open.
-    setTimeout(() => process.exit(0), 2000).unref();
+    for (const s of implicitSessions.values()) s.closeStreams();
+    const { jobs, watchers } = server.stopEverything();
+    if (jobs || watchers) log(`terminated ${jobs} job(s), closed ${watchers} watcher(s)`);
+    Promise.all([drain(), server.approvals.settled(1500)]).then(() => {
+      httpServer.close(() => process.exit(0));
+      // Do not let a lingering keep-alive socket hold the process open.
+      setTimeout(() => process.exit(0), 1000).unref();
+    });
   };
 
   process.on('SIGINT', () => shutdown('SIGINT'));
@@ -495,15 +701,26 @@ export function serveHttp(server, options = {}) {
   process.on('uncaughtException', (err) => log(`uncaught: ${err.stack || err.message}`));
   process.on('unhandledRejection', (err) => log(`unhandled rejection: ${err?.stack || err}`));
 
+  httpServer.on('error', (err) => {
+    log(
+      err.code === 'EADDRINUSE'
+        ? `port ${opts.port} on ${opts.host} is taken. Is TerminalMCP already running? Otherwise choose another with --port.`
+        : `cannot listen on ${opts.host}:${opts.port}: ${err.message}`,
+    );
+    process.exit(1);
+  });
   httpServer.listen(opts.port, opts.host, () => {
     const shown = opts.host === '0.0.0.0' || opts.host === '::' ? 'localhost' : opts.host;
     log(`HTTP transport listening on http://${opts.host}:${opts.port}`);
     log(`  streamable http: http://${shown}:${opts.port}${opts.path}`);
     log(`  legacy sse:      http://${shown}:${opts.port}${opts.ssePath}`);
     log(`  health:          http://${shown}:${opts.port}/health`);
-    if (opts.host !== '127.0.0.1' && opts.host !== 'localhost' && opts.host !== '::1') {
+    if (gate()) {
+      log('  authentication:  required');
+    } else if (opts.host !== '127.0.0.1' && opts.host !== 'localhost' && opts.host !== '::1') {
       log('  NOTE: reachable off-machine and there is NO authentication — anyone');
       log('        who can reach this port has a full shell on this machine.');
+      log('        Run "terminalmcp setup" to require a login or a key.');
     }
   });
 

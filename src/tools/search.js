@@ -3,12 +3,14 @@
 // These matter most for token cost: reading whole files to locate one symbol
 // is the single most expensive habit an agent has.
 
-import { readFile, writeFile, stat } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import { resolveSafePath } from '../guards.js';
 import { compileGlobList } from '../glob.js';
 import { walk, looksBinaryPath, looksBinaryBuffer, DEFAULT_SKIP_DIRS } from '../walk.js';
 import { truncateMiddle } from '../format.js';
 import { unifiedDiff } from '../diff.js';
+import { save } from '../undo.js';
+import { limiter, patienceOf, tester } from '../regex.js';
 
 const P = {
   path: { type: 'string', description: 'File or directory to search. Default: server cwd.' },
@@ -147,6 +149,8 @@ export function createHandlers({ cfg }) {
       if (!st) throw new Error(`Path not found: ${root}`);
 
       const re = buildPattern(p);
+      const within = limiter(re, patienceOf(cfg));
+      const limited = (text, work) => within(text.length, work);
       const include = compileGlobList(p.glob);
       const exclude = compileGlobList(p.exclude);
       const hasExclude = Boolean(p.exclude && p.exclude.length);
@@ -164,6 +168,7 @@ export function createHandlers({ cfg }) {
       let skippedBig = 0;
       let capped = false;
       let filesChanged = 0;
+      const refused = [];
 
       for await (const entry of candidates(cfg, p, root, st.isDirectory())) {
         if (perFile.length >= maxFiles || totalMatches >= maxResults) { capped = true; break; }
@@ -179,14 +184,14 @@ export function createHandlers({ cfg }) {
 
         const text = buf.toString('utf8');
         re.lastIndex = 0;
-        if (!re.test(text)) continue;
+        if (!limited(text, () => re.test(text))) continue;
 
         if (doReplace) {
           re.lastIndex = 0;
-          const updated = text.replace(re, p.replace);
+          const updated = limited(text, () => text.replace(re, p.replace));
           if (updated === text) continue;
           re.lastIndex = 0;
-          const count = (text.match(re) || []).length;
+          const count = limited(text, () => (text.match(re) || []).length);
           totalMatches += count;
           if (p.dry_run) {
             perFile.push({
@@ -195,7 +200,15 @@ export function createHandlers({ cfg }) {
               diff: unifiedDiff(text, updated, { aName: entry.relPath, bName: `${entry.relPath} (after)`, context: 1 }),
             });
           } else {
-            await writeFile(entry.absPath, updated, 'utf8');
+            // Per file, not just for the folder: denyPaths names files.
+            try {
+              resolveSafePath(cfg, entry.absPath, { forWrite: true });
+            } catch {
+              refused.push(entry.relPath);
+              totalMatches -= count;
+              continue;
+            }
+            await save(cfg, entry.absPath, updated);
             filesChanged++;
             perFile.push({ relPath: entry.relPath, count });
           }
@@ -204,16 +217,18 @@ export function createHandlers({ cfg }) {
 
         const lines = text.split('\n');
         const hits = [];
-        for (let i = 0; i < lines.length; i++) {
-          re.lastIndex = 0;
-          if (!re.test(lines[i])) continue;
-          hits.push(i);
-          if (totalMatches + hits.length >= maxResults) { capped = true; break; }
-        }
+        limited(text, () => {
+          for (let i = 0; i < lines.length; i++) {
+            re.lastIndex = 0;
+            if (!re.test(lines[i])) continue;
+            hits.push(i);
+            if (totalMatches + hits.length >= maxResults) { capped = true; break; }
+          }
+        });
         // A multiline pattern can match across lines and hit nothing per-line.
         if (!hits.length) {
           re.lastIndex = 0;
-          const m = re.exec(text);
+          const m = limited(text, () => re.exec(text));
           if (m) hits.push(text.slice(0, m.index).split('\n').length - 1);
         }
         if (!hits.length) continue;
@@ -232,6 +247,9 @@ export function createHandlers({ cfg }) {
           `${totalMatches} match(es) in ${perFile.length} file(s)` +
           (p.dry_run ? '' : `, ${filesChanged} rewritten`),
         );
+        if (refused.length) {
+          head.push(`left alone by policy (${refused.length}): ${refused.slice(0, 10).join(', ')}${refused.length > 10 ? ', ...' : ''}`);
+        }
         const body = perFile
           .map((f) => (f.diff ? `${f.relPath} (${f.count})\n${f.diff}` : `${f.relPath} — ${f.count} replaced`))
           .join('\n\n');
@@ -288,7 +306,7 @@ export function createHandlers({ cfg }) {
       const include = compileGlobList(p.glob);
       const exclude = compileGlobList(p.exclude);
       const hasExclude = Boolean(p.exclude && p.exclude.length);
-      const nameRe = p.name ? new RegExp(p.name, 'i') : null;
+      const named = p.name ? tester(new RegExp(p.name, 'i'), patienceOf(cfg)) : null;
       const type = p.type || 'file';
       const limit = p.limit ?? 300;
       const now = Date.now();
@@ -309,7 +327,7 @@ export function createHandlers({ cfg }) {
         if (type === 'file' && e.isDir) continue;
         if (!include(e.relPath)) continue;
         if (hasExclude && exclude(e.relPath)) continue;
-        if (nameRe && !nameRe.test(e.relPath.split('/').pop())) continue;
+        if (named && !named(e.relPath.split('/').pop())) continue;
         if (!e.isDir) {
           if (p.min_size !== undefined && e.size < p.min_size) continue;
           if (p.max_size !== undefined && e.size > p.max_size) continue;

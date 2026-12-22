@@ -12,7 +12,7 @@ fraction of the tokens a naive tool server burns.
 
 [![Node](https://img.shields.io/badge/node-%E2%89%A5%2018-5FA04E?logo=node.js&logoColor=white)](https://nodejs.org)
 [![Dependencies](https://img.shields.io/badge/dependencies-0-success)](package.json)
-[![Tests](https://img.shields.io/badge/tests-828%20assertions-success)](test)
+[![Tests](https://img.shields.io/badge/tests-1951%20assertions-success)](test)
 [![MCP](https://img.shields.io/badge/MCP-stdio%20%2B%20HTTP-635BFF)](https://modelcontextprotocol.io)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-informational)](#compatibility)
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
@@ -57,7 +57,7 @@ constraint the whole design answers:
 | Find the button on a web page | read the page's HTML | **`browser snapshot`** lists what you can click |
 | Tools you don't need this session | pay for them anyway | **`--tools` profiles** |
 
-Everything else — 28 tools, two transports, cross-platform shells — exists so
+Everything else — 32 tools, two transports, cross-platform shells — exists so
 the agent never has to fall back to an expensive pattern to get something done.
 
 ---
@@ -284,7 +284,7 @@ One call, many commands, with real control flow. Each step supports:
 | `delay_before_ms` / `delay_after_ms` | Wait for a service to come up |
 | `assign` | Capture the output into a variable, for later steps *and* later calls |
 | `capture` | How much output to return: `full`, `head`, `tail`, `on_failure`, `none` |
-| `cwd`, `shell`, `env`, `timeout_ms`, `stdin` | Per-step overrides |
+| `cwd`, `shell`, `env`, `timeout_ms`, `stdin`, `session` | Per-step overrides |
 
 Conditions are a real (if small) expression language, evaluated by a dedicated
 parser — no `eval`, no access to arbitrary functions:
@@ -442,7 +442,7 @@ saved .terminalmcp/shots/2026-04-11_18-22-03.png (184320 bytes, 1280x800)
 
 ## Tool reference
 
-28 tools in 13 groups. Most use an `action` parameter rather than one tool per
+32 tools in 15 groups. Most use an `action` parameter rather than one tool per
 verb — `git` alone would otherwise be twenty tools, and `browser` thirty.
 
 ### `core` — always on
@@ -460,11 +460,92 @@ verb — `git` alone would otherwise be twenty tools, and `browser` thirty.
 | `fs_list` | Directory listing with depth and glob filter. |
 | `shell_info` | Platform, shells, config, guardrails, active profile. |
 
+#### Shell sessions: `cd` and variables that stay
+
+Every command gets a fresh shell, which is what one wants for most. Where one
+builds on the other — a virtual environment, an `nvm use`, a folder five levels
+down — a session keeps the state:
+
+```
+shell_exec { command: "cd app && source .venv/bin/activate", session: "new" }
+  -> exit=0 14ms session=k3f9xw cwd=/home/me/app
+shell_exec { command: "pytest -x", session: "k3f9xw" }
+```
+
+It keeps the folder, variables (exported or not), functions, aliases and options,
+in bash, zsh, ksh, fish and PowerShell; a plain `sh` cannot print its functions,
+and `cmd` has only the environment. `shell_bulk` takes `session` for a whole run
+or a step, and a background job can start from one.
+
+- **There is no process behind it.** Every command is one of its own that is given
+  the state and hands it back. So a time limit, the stop button or a crash end a
+  command and not the session, `stdin` works, and nothing has to be closed. A
+  command that is stopped leaves the session as it was before.
+- `cwd` and `env` of a call stay in the session, like a `cd` and an `export`. What
+  does not stay: traps, `set --`, `ulimit`.
+- **Names are given, not chosen.** `"new"` returns one. A name that is not known is
+  an error: after a restart, a command must not run in the wrong folder with none
+  of its variables.
+- One command at a time; a second one waits. Two bulk runs in one session take
+  turns, step by step, as two people would at one keyboard. What is running in
+  the background goes on, but `jobs` and `fg` do not know about it.
+- They are kept in memory only, and one account does not see those of another. They
+  end with the server, after a day without use, or when there are more than 20 (8
+  for an account of a hub): then the one unused the longest goes. `shell_info` and
+  the panel list them. (On Windows the state passes through a file in a private
+  folder, deleted at once.)
+- With [approvals](#asking-you-first), you are shown the folder and what the session
+  has changed that matters to the command: variables, functions, options. **A yes
+  is for the session as it is**; any change to it is another question. The steps of
+  a bulk run in a session are asked about together, before the first. A function
+  that can delete something is asked about whenever it is called, whatever it is
+  told to do this time. What you
+  always `allow` counts as long as nothing in the session gives these words
+  another meaning.
+
 ### `vars` — always on
 
 | Tool | Purpose |
 | --- | --- |
 | `vars` | `set`, `get`, `list`, `delete`, `clear`, `append`, `incr`, `load`, `save`. |
+
+### `undo` — always on
+
+| Tool | Purpose |
+| --- | --- |
+| `undo` | `list` recent changes to files, `diff` one, `revert` the last, one by `id`, or everything `since` one. |
+
+Before `file_write`, `file_edit`, `fs_op`, `json_tool`, `archive`, `diff apply`
+or a replacement with `search_text` changes, moves or deletes something, a copy
+is kept. So "undo that" is something the model can do, and so can you, in the
+panel under *Changes* or with:
+
+```bash
+node bin/terminalmcp.js undo                 # what was changed lately
+node bin/terminalmcp.js undo mxyqcf8j        # take one back
+node bin/terminalmcp.js undo --since mxyqcf8j
+```
+
+- **One call is one change**, however many files it touched: a `tool_bulk`, or a
+  replacement across a project, goes back as a whole.
+- **It does not overwrite blindly.** If a file was changed again since, it says
+  which and by what, and touches nothing. `force` does it all the same, and keeps
+  what it replaces; what is too large to be kept is not replaced.
+- **An undo can be undone.**
+- **"The last one" is the client's own.** With several clients at work, the
+  others' changes are in the list and can be undone by their id.
+- **Not covered: what a command does.** `rm` in a shell, `git checkout`, an
+  installer. The file tools cannot know about those.
+- Everybody sees and undoes only their own changes; the owner of the machine, in
+  the panel and on the command line, everybody's. A link that was put in the
+  place of a folder since is not followed.
+
+The copies are in `~/.terminalmcp/undo`, for 7 days and up to 500 MB, the oldest
+going first — and when several people share a machine, those of whoever takes
+the most room. **That includes deleted files**: to be rid of one at once, delete it
+with a command, or run `undo clear`. A file too large to keep (100 MB for one
+call) is changed all the same, and the answer says that it cannot be undone.
+`--no-undo` switches it off.
 
 ### `search`
 
@@ -927,10 +1008,13 @@ over stdin/stdout.
 
 ### HTTP (remote)
 
-The same server can run as a network service. **There is no authentication** —
-see [Security](#security) before exposing it.
+The same server can run as a network service. Run `setup` first to require a
+login or a key — see [Authentication](#authentication). **Without it there is no
+authentication at all.**
 
 ```bash
+node bin/terminalmcp.js setup    # who may use it, and how
+
 ./start-http.sh                  # 0.0.0.0:8787, reachable from other machines
 start-http.cmd                   # same, on Windows
 PORT=9000 ./start-http.sh
@@ -941,6 +1025,251 @@ node bin/terminalmcp.js --http --host 0.0.0.0 --port 8787
 ./start-http-tunnel.sh           # + a public URL through Cloudflare, all tools
 start-http-tunnel.cmd            # same, on Windows
 ```
+
+### Authentication
+
+```bash
+node bin/terminalmcp.js setup
+```
+
+It asks who may use this machine over HTTP, how they prove it, and what they may
+do — then writes the answers to `~/.terminalmcp/auth.json`. From that moment
+every HTTP request needs a login or a key. **Until you run it, nothing changes
+and nothing is asked: HTTP is open to whoever reaches the port.** stdio is never
+affected: a client that starts the process already runs as you.
+
+There are two ways in, and you can have both:
+
+- **Sign in with GitHub or Ervisio** (OAuth 2.1). Add the server to the client
+  by its URL alone; the browser opens, you sign in, and you tick what that
+  client may do.
+- **An access key**, for scripts and clients that cannot open a browser:
+  `node bin/terminalmcp.js key create --name laptop`, sent as
+  `Authorization: Bearer <key>`. Claude takes it as a request header in the
+  settings of a custom connector.
+
+| Permission | What it allows |
+| --- | --- |
+| `read` | Look at files in the granted folders, and git history there |
+| `files` | Change files in those folders |
+| `shell` | Run any command. Contains the two above, for the whole disk |
+| `desktop` | Screen, mouse, keyboard and browser |
+
+`shell` and `desktop` both amount to the whole account: whoever can type on the
+desktop can open a terminal, and whoever has a shell can edit `auth.json`. The
+real boundary is below them. Without `shell`, tools that could not work are not
+even listed, arguments have to fit the tool's schema exactly, paths are checked
+after following symlinks, the environment is invisible, git runs without
+anything a caller could make it launch, and `.git` and this server's own config
+cannot be written. Such a client also has variables of its own: it neither sees
+nor changes those of your stronger ones. What an editor *can* still do is change files you will later run, such
+as a build script: give `files` on folders where that is acceptable.
+
+**People, not names.** Setup records the numeric id of an account, because a
+user name can be given up and taken by somebody else. When the service does not
+reveal the id (Ervisio does not, to strangers), the first sign-in with that name
+settles it. You can also let in every member of an organization; membership is
+checked when they sign in.
+
+**Registering the application.** Each installation uses its own OAuth app:
+GitHub requires a client secret, which cannot ship in a public repository. Setup
+prints the link and the values to paste. GitHub and Ervisio are only asked who
+you are; their token is handed back immediately and never stored, so signing in
+does not give this machine access to anybody's repositories.
+
+**A fixed address.** A provider only sends people back to an address it knows,
+so signing in from outside needs one that does not change: your own reverse
+proxy or VPN name, or a named Cloudflare tunnel (setup takes its token, and the
+tunnel then opens by itself with `--http`). A quick tunnel has a new address at
+every start, so only access keys work through it. Logging in on the machine
+itself always works, on `127.0.0.1`.
+
+```bash
+node bin/terminalmcp.js key list              # settings, keys and logins, with last use
+node bin/terminalmcp.js key revoke 1a2b3c4d   # one of them, with effect at once
+node bin/terminalmcp.js setup --disable       # back to no authentication
+node bin/terminalmcp.js setup --yes --person me --github octocat \
+  --github-client-id Ov23... --github-client-secret env:GH_SECRET \
+  --public-url https://pc1.example.com        # the same, without questions
+```
+
+A login lasts 30 days unless setup says otherwise, on access tokens of one hour.
+Keys and tokens are stored as hashes. Settings are read from the home folder
+only, never from the working directory, so a cloned repository cannot turn
+authentication off; and if they are damaged, nobody gets in.
+
+### The panel
+
+```bash
+node bin/terminalmcp.js panel
+```
+
+It opens a page on this machine that shows who is connected, what is running and
+a live log of every call. From there you can stop one command, revoke a client,
+make a key, take back what was changed in files, change the settings — and
+**stop everything**, with one button.
+
+The stop button (also `block` and `unblock` on the command line) ends what is
+running and refuses whatever comes next, for every client and every TerminalMCP
+on this machine, including the ones a desktop app started over stdio. It holds
+until you release it, restarts included. Something a command left in the
+background (`server &`) ends as well; only a program that has moved to a session
+of its own (`setsid`, or a system service it started) is beyond its reach. On
+Windows that also goes for what outlives the command that started it.
+
+The panel can hand out a shell, so it is kept apart from the server: a port of
+its own (8788), always on `127.0.0.1` and never behind the tunnel. The link the
+command prints works once, for two minutes, for that one server; without it, the
+page shows nothing.
+`setup --web` opens it on the settings, whether or not a server is running.
+Authentication turned on there applies at once, without a restart. `--no-panel`
+leaves it out.
+
+### Asking you first
+
+```bash
+node bin/terminalmcp.js approvals panel        # in the panel
+node bin/terminalmcp.js approvals telegram     # on Telegram, wherever you are
+node bin/terminalmcp.js approvals panel telegram   # in both; the first answer counts
+node bin/terminalmcp.js approvals off
+```
+
+Before something dangerous is done, the client has to wait for your yes. You see
+the command as it will run, with the variables filled in, the folder, the shell
+and environment it was given, who wants it and why it is asked about, and answer
+**allow once**, **refuse**, or **allow this kind for an hour**. The hour is for that
+client only; without a login, where a client is called what it calls itself, for
+that one session. It is off until you choose it: here, in the panel under *Approvals*, or at
+the end of `setup`.
+
+| Kind | For example |
+| --- | --- |
+| `delete` | `rm`, `find -delete`, `Remove-Item`, `rsync --delete`. Not what a build makes again (`node_modules`, `dist`, …), nor temporary files. |
+| `admin` | `sudo`, `su`, `runas` |
+| `git` | `push --force`, `reset --hard`, `clean -f`, `branch -D`, `checkout .` |
+| `data` | `DROP TABLE`, `migrate:fresh`, `docker compose down -v` |
+| `system` | shutting down, stopping services, disks, users, the firewall |
+| `outward` | `npm publish`, `terraform apply`, `kubectl delete`, deploys |
+| `remote` | <code>curl … &#124; sh</code>, an encoded command, a program whose name is only known when it runs |
+| `self` | TerminalMCP's own settings, keys and approvals. Always asked about. |
+
+- **It holds for every client**, also for one that starts the server itself over
+  stdio, and it is looked at where a command starts: in a `shell_bulk`, in the
+  background, in the `git` and `pkg` tools, in what is typed into a running shell.
+- **A plan is asked about once.** What can be seen in a `shell_bulk` or
+  `tool_bulk` before it starts is one question, before the first step. What only
+  shows later is asked about then.
+- **No answer is no.** After 50 seconds the client is told that nothing was run,
+  and to come back. Your yes still counts if it comes within 10 minutes: the very
+  same call then goes through, once. A yes is for what you were shown. Another
+  folder, shell or variable is another question, and so is one more try than it said.
+  In a [shell session](#shell-sessions-cd-and-variables-that-stay) it is for the
+  session as it is at that moment.
+- **Deleting with `fs_op` is not asked about**, because it can be undone. When it
+  cannot — undo is off, the folder is too large, the disk is full — it is.
+- `--kinds delete,git` asks about those only. `ask` and `allow` in
+  `~/.terminalmcp/approvals.json`, or in the panel, are patterns of your own.
+  What matches `ask` is not let through for an hour, and `allow` does not reach
+  as far as TerminalMCP's own files.
+- The stop button takes back every question and every permission.
+- If the settings are damaged, what is dangerous does not run.
+- Without a browser: `approvals` lists what is waiting, `approvals allow <id>`
+  or `refuse <id>` answers it. `approvals test` tries the whole way.
+
+**Telegram** needs a bot, which @BotFather makes in a minute; the command and the
+panel say how to connect it. Only the account that sent the code can answer. Give
+it a bot of its own: two programs cannot read the messages of the same bot, so
+not the one of the `telegram` plugin. The commands you are asked about go through
+Telegram's servers, without the values of secret variables and of what looks like
+a secret in the environment. What is too long for a few messages can only be
+refused there, not allowed unseen. Nothing has to be reachable from outside for it.
+
+With a hub (`hub approvals`), its owner is asked about what is dangerous on any of
+its machines. It is found on the machine, where it is known what will really run,
+and decided at the hub. A machine asks its own owner as well if it is told to, at
+the same time; then both have to agree.
+
+**What this is not.** It reads commands and recognises what is usually dangerous.
+That stops mistakes, haste and most of what a web page may talk a model into: some
+700 ways of writing such commands are in `test/commands.mjs`, next to 270 ordinary
+ones that nobody is to be asked about. A tool it does not know it cannot judge. It
+does not stop a client that has `shell` or `desktop` and sets out to deceive: that
+can write a script first and run it, or act under another name, on the account
+that keeps the approvals as well. Whoever must not be able to do something needs
+fewer permissions, or an account of their own.
+
+### Start with the computer
+
+```bash
+node bin/terminalmcp.js service install            # server options may follow
+node bin/terminalmcp.js service status             # logs, stop, start, restart, uninstall
+```
+
+It runs as you, from your login: a systemd user unit on Linux, a LaunchAgent on
+macOS, a Run entry in the registry on Windows. Not as a system service, because
+those have no desktop for `screen` and `input` to work with. If the server ends
+it is started again. The working folder, the `PATH` and any `TERMINALMCP_…`
+variables are those of the terminal you installed it from. It will not install a
+server that is on the network without a login. The log is in
+`~/.terminalmcp/server.log`.
+
+### Hub: several machines, one address
+
+With more than one computer, a connector for each gets old. A hub is one address
+for all of them: the client has a single connector, and every tool gets one more
+parameter, `machine`.
+
+```
+Claude ──▶ hub (https://hub.example.com) ◀── desk      each connects outwards:
+                                          ◀── laptop    no port, no tunnel, no
+                                          ◀── server    fixed address of its own
+```
+
+On a computer the others can reach — a small server will do, it runs no commands
+itself:
+
+```bash
+node bin/terminalmcp.js hub setup        # who may use it, and its https address
+node bin/terminalmcp.js hub              # or: hub service install
+node bin/terminalmcp.js hub invite       # prints what to run on a machine
+```
+
+On each machine, with the command `invite` printed (or the panel, `hub panel`):
+
+```bash
+node bin/terminalmcp.js join https://hub.example.com k3v9x-…
+node bin/terminalmcp.js agent            # or: service install --agent
+```
+
+A server started with `--http` stays connected to the hub as well.
+
+- **It never guesses.** `machines` lists what there is and what is online. With
+  more than one machine, a call that does not say which is an error, not a
+  command on the wrong computer. A bulk run happens on one machine as a whole.
+- **The machine has the last word.** `join --levels read --folder /srv/docs`
+  limits what the hub can do there, and that is applied on the machine, whatever
+  the hub says. Without it, the hub is as good as an account on that computer —
+  so choose where it runs accordingly. What passes through it is readable there.
+- **People and keys can be tied to machines**, in the panel, with
+  `hub setup --yes --person kid --machines laptop` or `hub key create --machines
+  laptop`; and whoever signs in ticks the machines a client gets. Organizations
+  too (`--org-machines`): somebody in two of them gets what each gives, where it
+  gives it, not the sum of both everywhere.
+- **Two stop buttons.** The one of the hub ends everything it has started, on
+  every machine: calls, background jobs, `server &`. A machine that is away
+  hears of it when it is back. The one of a machine is for that machine.
+- **Leaving does not need the hub.** `leave` takes effect on the machine at once,
+  and ends what was running for it, whether the hub agrees or not.
+- **A dropped connection** does not lose a call if it is back within half a
+  minute. After that the answer is that nobody knows whether it finished.
+- Rules about commands and files (`--read-only`, `--allowed-root`,
+  `denyCommands`) belong on the machines, for example `agent --read-only`. A hub
+  runs nothing, so it refuses to start with them rather than ignore them.
+
+The hub always asks for a login, and keeps its settings, keys and panel apart
+from those of a server on the same computer (`~/.terminalmcp/hub`). Everything
+that works on a server works on it with `hub` in front: `hub key`, `hub block`,
+`hub approvals`, `hub service`. A machine leaves with `leave`, or is taken out with `hub remove`.
 
 #### A public URL, without touching the router
 
@@ -973,12 +1302,11 @@ specific one.
 
 Three things worth knowing before using it:
 
-- **The URL is public and there is no authentication.** It is random, but random
-  is not secret: it travels wherever you paste it, and one paste into the wrong
-  window is enough. A quick tunnel is for a session, not for leaving up.
-- **The hostname changes every run.** Quick tunnels are ephemeral by design; a
-  stable hostname needs a named tunnel and a Cloudflare account, which is a
-  different feature and not this one.
+- **The URL is public.** It is random, but random is not secret: it travels
+  wherever you paste it, and one paste into the wrong window is enough. Unless you
+  have run `setup`, that means a shell for whoever has it.
+- **The hostname changes every run.** For one that stays, create a named tunnel
+  in a Cloudflare account and give its token to `setup`.
 - **`--tunnel` binds `127.0.0.1`** unless `--host` says otherwise. cloudflared
   reaches the server locally, so the port does not need to be open on the local
   network as well — one fewer way in, for free.
@@ -993,7 +1321,7 @@ against the same port:
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `POST` | `/mcp` | **Streamable HTTP** (MCP 2025-03-26 / 2025-06-18) |
+| `POST` | `/mcp` | **Streamable HTTP** (MCP 2025-03-26 to 2026-07-28) |
 | `GET` | `/mcp` | SSE stream for server-initiated messages |
 | `DELETE` | `/mcp` | End the session |
 | `GET` | `/sse` | **Legacy HTTP+SSE** (MCP 2024-11-05) handshake |
@@ -1006,17 +1334,29 @@ curl http://<ip>:8787/health
 node bin/terminalmcp.js --print-config --http --host 0.0.0.0
 ```
 
-**Sessions.** `initialize` issues an `Mcp-Session-Id`, returned as a header and
+**Protocol versions.** From 2026-07-28 MCP has no handshake and no sessions:
+each request says which version it speaks and stands alone. Older clients open
+with `initialize`. Both are served on the same endpoint, and over stdio, at the
+same time.
+
+**Sessions**, for the older ones. `initialize` issues an `Mcp-Session-Id`, returned as a header and
 echoed back by the client. Each session keeps its own negotiated protocol
 version, so clients on different MCP revisions can talk to one server
 simultaneously. Idle sessions expire after 30 minutes. By default an unknown
-session id is still served rather than 404'd — nothing here is authenticated,
-so strictness would only break clients that forget the header; `--strict-sessions`
+session id is still served rather than 404'd — the id is not a credential, so
+strictness would only break clients that forget the header; `--strict-sessions`
 turns that on.
 
-**Shared state, deliberately.** Jobs and variables are shared across sessions,
-because this server drives *one machine*: a job started by one client stays
-readable from another, and from the same client after a reconnect.
+**Shared state, by person.** Jobs, variables, watchers and the browser belong to
+an account, not to a session: a job started by one of your clients stays readable
+from another, and from the same client after a reconnect. With authentication on,
+other people have their own and cannot see yours. The desktop is the exception:
+there is only one.
+
+**Web pages.** Every page open in a browser can send requests to `127.0.0.1`, so
+one that comes from another site is refused, with or without authentication.
+Pages served by this machine are fine; `--allowed-origin https://app.example.com`
+adds others.
 
 **Long commands.** HTTP-level timeouts are disabled, so a ten-minute command
 isn't cut off. Behind a reverse proxy that closes idle responses, add
@@ -1102,6 +1442,8 @@ multi-line scripts and quoting behave the way you expect.
 | `screenshots.dir` | `null` | Where captures are saved. `null` = `<cwd>/.terminalmcp/shots`. |
 | `screenshots.maxWidth` | `1200` | Scale images to this width before returning them. The real token dial. |
 | `screenshots.maxImageBytes` | `5242880` | Refuse to return an image larger than this. |
+| `undo.enabled` | `true` | Keep copies of what the file tools change — see [`undo`](#undo--always-on). |
+| `undo.days` / `undo.maxBytes` / `undo.maxChangeBytes` | `7` / `500MB` / `100MB` | How long, how much in all, how much for one call. |
 
 ### Command-line options
 
@@ -1111,17 +1453,19 @@ node bin/terminalmcp.js --help
 
 `--cwd`, `--shell`, `--config`, `--timeout-ms`, `--max-output-bytes`,
 `--login`, `--tools`, `--vars-file`, `--persist-secrets`, `--max-vars`,
-`--max-var-bytes`, `--read-only`, `--allowed-root`, `--log-file`.
+`--max-var-bytes`, `--read-only`, `--allowed-root`, `--log-file`, `--no-undo`.
 
 Browser and screen: `--browser-path`, `--no-headless`, `--shots-dir`,
 `--max-image-width`.
 
 Plugins: `--plugin <name|path>`, repeatable.
 
-HTTP: `--http`, `--host`, `--port`, `--path`, `--no-cors`, `--strict-sessions`,
-`--sse-replies`, `--max-body-bytes`.
+HTTP: `--http`, `--host`, `--port`, `--path`, `--no-cors`, `--allowed-origin`,
+`--strict-sessions`, `--sse-replies`, `--max-body-bytes`, `--tunnel`,
+`--no-tunnel`, `--no-auth`, `--panel-port`, `--no-panel`.
 
-Commands: `--doctor`, `--print-config`, `--list-tools`, `--help`, `--version`.
+Commands: `setup`, `key create|list|revoke`, `panel`, `block`, `unblock`, `approvals`, `undo`, `service`,
+`hub …`, `join`, `agent`, `leave`, `--doctor`, `--print-config`, `--list-tools`, `--help`, `--version`.
 
 ### Environment variables
 
@@ -1130,9 +1474,9 @@ Commands: `--doctor`, `--print-config`, `--list-tools`, `--help`, `--version`.
 `TERMINALMCP_READ_ONLY`, `TERMINALMCP_LOG_FILE`, `TERMINALMCP_ALLOWED_ROOTS`,
 `TERMINALMCP_CONFIG`, `TERMINALMCP_TOOLS`, `TERMINALMCP_VARS_FILE`,
 `TERMINALMCP_BROWSER_PATH`, `TERMINALMCP_BROWSER_HEADLESS`,
-`TERMINALMCP_SHOTS_DIR`, `TERMINALMCP_PLUGINS`, `TERMINALMCP_HTTP`,
+`TERMINALMCP_SHOTS_DIR`, `TERMINALMCP_UNDO`, `TERMINALMCP_PLUGINS`, `TERMINALMCP_HTTP`,
 `TERMINALMCP_HTTP_HOST`, `TERMINALMCP_HTTP_PORT`, `TERMINALMCP_HTTP_PATH`,
-`TERMINALMCP_HTTP_CORS`.
+`TERMINALMCP_HTTP_CORS`, `TERMINALMCP_HTTP_ALLOWED_ORIGINS`, `TERMINALMCP_HOME`.
 
 Plugins also read their own conventional variables when the config says so:
 `TELEGRAM_BOT_TOKEN`, `DISCORD_BOT_TOKEN`, `DISCORD_WEBHOOK_URL`,
@@ -1155,19 +1499,19 @@ The library default binds `127.0.0.1`, because opening up should be a
 deliberate act. `start-http.sh` / `start-http.cmd` bind `0.0.0.0` — they exist
 for remote use — and the server says so loudly at startup.
 
-**There is no authentication, so the port is the credential.** Two cheap
-measures that change a lot:
+**Run `setup` before exposing it** ([Authentication](#authentication)). Without
+it there is no authentication, so the port is the credential. Whether or not you
+do, two cheap measures change a lot:
 
 - Keep it off the public internet. A LAN, a VPN (Tailscale, WireGuard) or an
   SSH tunnel is enough: `ssh -L 8787:127.0.0.1:8787 user@host`, then point the
   client at `http://127.0.0.1:8787/mcp` while the server stays bound to
   localhost.
 - `--tunnel` is the deliberate exception: it puts the server on the public
-  internet behind a random hostname, which is convenience bought with exposure.
-  Use it for a session you are watching, not as a deployment, and stop the
-  server when you are done — the URL dies with it.
-- On an untrusted network, put a reverse proxy (Caddy, nginx) in front with TLS
-  and Basic Auth. The server neither knows nor cares.
+  internet. Without `setup`, use it for a session you are watching, not as a
+  deployment, and stop the server when you are done — the URL dies with it.
+- Keys and tokens cross the network in the clear on plain `http://`. Beyond this
+  machine, put TLS in front: a tunnel, a VPN, or a reverse proxy (Caddy, nginx).
 
 ### The browser and the screen deserve their own thought
 
@@ -1221,7 +1565,7 @@ them on to narrow capability rather than network:
 
 | Field | Effect |
 | --- | --- |
-| `allowedRoots` | File tools cannot leave these directories — symlink escapes included. |
+| `allowedRoots` | File tools cannot leave these directories — symlink escapes included, for files that do not exist yet as well. |
 | `denyCommands` | Regexes; a matching command is refused. |
 | `denyPaths` | Regexes; a matching write is refused. |
 | `readOnly` | Blocks all writes and all command execution. |
@@ -1232,12 +1576,14 @@ operator decision rather than an error to route around. Guardrails apply
 uniformly: a `git` write and a `pkg` install pass through the same gates as
 `shell_exec`, not around them.
 
+These refuse outright. To be asked instead, see [Asking you first](#asking-you-first).
+
 ### Handling of secrets
 
 A variable marked `secret: true` is usable via `${vars.…}` but never returned:
 listings show `(secret)`, `get` masks it unless `reveal: true`, the audit log
-records `<secret>`, and it is not written to the store file unless
-`persistSecrets` is explicitly enabled.
+records `<secret>` — also where it was expanded into a command — and it is not
+written to the store file unless `persistSecrets` is explicitly enabled.
 
 ---
 
@@ -1245,10 +1591,36 @@ records `<secret>`, and it is not written to the store file unless
 
 ```
 bin/terminalmcp.js        CLI: arguments, --doctor, --print-config, startup
-src/server.js             JSON-RPC 2.0, MCP methods, sessions, audit log
+src/server.js             JSON-RPC 2.0, MCP methods, accounts
+src/view.js               the server as one account sees it: tools, state, audit log
+src/access.js             the four permissions, and which call needs which
+src/validate.js           arguments against a tool's schema, for callers without shell
 src/http.js               HTTP transport: Streamable HTTP + legacy HTTP+SSE
+src/auth/index.js         OAuth 2.1 server, access keys, who is calling
+src/auth/providers.js     signing in with GitHub or Ervisio
+src/auth/clients.js       which client is asking: metadata documents, registration
+src/auth/store.js         ~/.terminalmcp: settings, hashes, locking
+src/auth/pages.js         the login and consent pages
+src/auth/gate.js          whether to ask, decided again for every request
+src/setup.js              `terminalmcp setup` and `terminalmcp key`
+src/monitor.js            calls in progress, recent events, stopping one
+src/running.js            every process that was started, and the checkpoint before each
+src/block.js              the owner's stop button
+src/danger.js             taking a command apart, and what in it is dangerous
+src/approvals.js          asking the owner: questions, answers, permissions for an hour
+src/approvals-telegram.js the owner's bot: connecting it, and what it writes
+src/approve.js            where every command passes on its way out
+src/approvals-setup.js    `terminalmcp approvals`, and the question in setup
+src/panel/                the panel: its own listener, and the page
+src/service.js            starting at login, and the supervisor that keeps it up
+src/undo.js               copies of what the file tools change, and putting them back
+src/regex.js              a time limit for patterns that come from a caller
+src/hub/server.js         the hub: machines, routing, who may use which
+src/hub/agent.js          a machine's side: joining, staying connected, answering
 src/exec.js               spawning, timeouts, process-tree kills, buffering
 src/jobs.js               background job registry
+src/sessions.js           shell sessions: which there are, and one command at a time
+src/shellstate*.js        what a session consists of, for each kind of shell
 src/bulk.js               sequential runner: conditions, retries, variables
 src/expr.js               the mini-language for `when` and `${...}`
 src/vars.js               variable store: TTL, caps, secrets, atomic persistence
@@ -1263,7 +1635,7 @@ src/browser.js            page operations: snapshot, input, capture, network
 src/image.js              PNG decode / resize / encode, and image token maths
 src/screen.js             desktop capture per platform, display and window lists
 src/input.js              mouse and keyboard per platform, key tables, chords
-src/tunnel.js             Cloudflare quick tunnels: find cloudflared, parse its URL
+src/tunnel.js             Cloudflare tunnels, quick and named
 src/shells.js             shell detection and per-platform invocation
 src/config.js             configuration loading and precedence
 src/guards.js             optional guardrails
@@ -1278,7 +1650,7 @@ src/tools/*.js            one module per tool group
 skills/terminalmcp/       the skill that teaches a model to use it well
 ```
 
-Roughly 18,000 lines of source, 4,800 lines of tests, zero dependencies.
+Roughly 32,000 lines of source, 11,000 lines of tests, zero dependencies.
 
 ### Implementation notes
 
@@ -1329,17 +1701,23 @@ quietly disappear:
 ## Testing
 
 ```bash
-npm test                 # 1052 assertions
-npm run test:smoke       # stdio protocol, exec, jobs, bulk, files, profiles (101)
+npm test                 # 1951 assertions
+npm run test:smoke       # stdio protocol, exec, jobs, bulk, files, profiles (102)
 npm run test:guards      # guardrails: readOnly, allowedRoots, deny*         (14)
 npm run test:tools       # extended tools: search, git, fs, archive, bulk   (172)
-npm run test:vars        # variables, interpolation, secrets, persistence    (67)
+npm run test:vars        # variables, interpolation, secrets, persistence    (68)
 npm run test:image       # PNG codec, resizing, capture back-end selection   (68)
 npm run test:screen      # the screen tool: real captures on a virtual X display (99)
 npm run test:input       # the input tool: real clicks and keys, witnessed by xev (146)
 npm run test:plugins     # loader + fivem, discord, telegram vs mocks       (183)
 npm run test:browser     # a real browser: 32 actions end to end, downloads  (130)
-npm run test:http        # HTTP transport: streamable, legacy SSE, tunnel     (72)
+npm run test:http        # HTTP transport: streamable, legacy SSE, tunnel     (85)
+npm run test:auth        # keys, the OAuth flow, permissions, isolation      (192)
+npm run test:panel       # the panel, the stop button, the service           (93)
+npm run test:hub         # several machines, a bad line, a hub gone bad       (121)
+npm run test:undo        # every file tool there and back, random runs of them (134)
+npm run test:approvals   # 970 commands, the questions, Telegram, a hub       (248)
+npm run test:sessions    # what stays from one command to the next, per shell  (96 with all of them installed)
 ```
 
 The tests spawn the **real server** and speak MCP to it — over stdio for the
@@ -1419,7 +1797,7 @@ signposted rather than discovered.
 | **Linux** | Supported and tested |
 | **macOS** | Supported; shares the POSIX code paths with Linux |
 | **Windows** | Supported and tested — Git Bash, `cmd`, PowerShell 5, `pwsh` 7, WSL, `taskkill` process trees, CIM process listing, PowerShell disk queries |
-| **MCP protocol** | 2024-11-05, 2025-03-26, 2025-06-18 (negotiated per session) |
+| **MCP protocol** | 2024-11-05 to 2025-11-25 (negotiated per session) and 2026-07-28 (per request) |
 | **Browser control** | Chrome, Chromium, Edge, Brave, Vivaldi — anything Chromium-family, on all three platforms. Not Firefox: it dropped most of its CDP surface in favour of WebDriver BiDi, which is a different protocol. |
 | **Desktop capture** | Windows: PowerShell + System.Drawing, nothing to install — but it must run in the interactive desktop session, and `screen { action: "probe" }` says whether it does. macOS: `screencapture`, built in. Linux: whichever of `grim` (Wayland), `maim`, `import`, `scrot`, `spectacle`, `gnome-screenshot` is present — `--doctor` says which it found and what to install if none. |
 | **Mouse and keyboard** | Windows: `SendInput` through PowerShell, nothing to install. X11: `xdotool`. macOS: `CGEventPost` through `osascript -l JavaScript`, also nothing to install (`cliclick` is used when present). Wayland: `ydotool` and `wtype`, because the compositor allows nothing else. `input { action: "probe" }` says what is available and tests it. |
@@ -1439,9 +1817,9 @@ the useful thing to paste.
 
 ## Things worth knowing
 
-- **Every command runs in a fresh shell.** `cd`, `export` and `source` do not
-  carry across calls or bulk steps. Use `cwd`, `env`, or chain inside one
-  command string (`cd x && make`).
+- **Every command runs in a fresh shell** unless you give it a `session`. `cd`,
+  `export` and `source` do not carry across calls or bulk steps otherwise. Use
+  `cwd`, `env`, or chain inside one command string (`cd x && make`).
 - Output is middle-truncated at `maxOutputBytes`. Raise it if you genuinely
   need the middle of a long log, or read the log file with
   `file_read { tail_lines: n }` instead.
@@ -1470,12 +1848,10 @@ the useful thing to paste.
 ## Roadmap
 
 - Parallel step groups in `shell_bulk`
-- Persistent shell sessions (keeping `cd` / `export` state)
 - Mouse and keyboard control of the desktop, not just capture of it
 - Firefox via WebDriver BiDi, alongside CDP
 - The Discord gateway, for push delivery instead of polled `wait`
 - A SQL client
-- An optional token for the HTTP transport
 
 Contributions and issues are welcome. The test suite is the contract: if you
 add a tool, add assertions that drive it through the real server.

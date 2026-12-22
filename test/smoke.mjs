@@ -32,7 +32,7 @@ class Client {
     this.buf = '';
     this.proc = spawn(process.execPath, [ENTRY, '--cwd', cwd, ...extraArgs], {
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env, TERMINALMCP_CONFIG: join(cwd, 'no-such-config.json') },
+      env: { ...process.env, TERMINALMCP_HOME: `${cwd}-home`, TERMINALMCP_CONFIG: join(cwd, 'no-such-config.json') },
     });
     this.proc.stdout.setEncoding('utf8');
     this.proc.stdout.on('data', (d) => this._onData(d));
@@ -95,6 +95,8 @@ async function main() {
     });
     check('initialize returns serverInfo', init.result?.serverInfo?.name === 'terminalmcp', JSON.stringify(init).slice(0, 200));
     check('initialize echoes protocol version', init.result?.protocolVersion === '2025-06-18');
+    const probe = await c.send('server/discover', { _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientCapabilities': {} } });
+    check('a client that probes finds the newest version', probe.result?.supportedVersions?.[0] === '2026-07-28', JSON.stringify(probe).slice(0, 200));
     check('initialize advertises tools capability', Boolean(init.result?.capabilities?.tools));
     c.notify('notifications/initialized', {});
 
@@ -104,7 +106,7 @@ async function main() {
     const list = await c.send('tools/list', {});
     const names = (list.result?.tools ?? []).map((t) => t.name);
     // The default profile is "all"; the core-only profile is checked below.
-    check('tools/list exposes the full profile', names.length === 31, `${names.length}: ${names.join(',')}`);
+    check('tools/list exposes the full profile', names.length === 32, `${names.length}: ${names.join(',')}`);
     check('core tools are present', ['shell_exec', 'shell_bulk', 'file_edit'].every((n) => names.includes(n)), names.join(','));
     check('extended groups are present', ['search_text', 'git', 'fs_op', 'archive', 'sys_info', 'proc', 'http_request', 'net', 'pkg', 'project_info', 'code', 'json_tool', 'diff', 'encode', 'watch', 'vars'].every((n) => names.includes(n)), names.join(','));
     check('every tool has an inputSchema', (list.result?.tools ?? []).every((t) => t.inputSchema?.type === 'object'));
@@ -436,12 +438,12 @@ async function main() {
       const coreList = await core.send('tools/list', {});
       const coreNames = (coreList.result?.tools ?? []).map((t) => t.name);
       // core + vars: the vars group is always on, since ${vars.…} expansion always is.
-      check('--tools core exposes the core group plus vars', coreNames.length === 11 && coreNames.includes('vars'), coreNames.join(','));
+      check('--tools core exposes the core group plus vars', coreNames.length === 12 && coreNames.includes('vars'), coreNames.join(','));
       check('--tools core drops the extra groups', !coreNames.includes('git') && !coreNames.includes('search_text'), coreNames.join(','));
       const gone = await core.call('git', { action: 'status' });
       check('a tool outside the profile is rejected', gone.isError, gone.text.slice(0, 120));
       const info = await core.call('shell_info', {});
-      check('shell_info reports the active profile', /tools: 11 in groups \[core vars\]/.test(info.text), info.text.slice(0, 300));
+      check('shell_info reports the active profile', /tools: 12 in groups \[core vars undo\]/.test(info.text), info.text.slice(0, 300));
       core.close();
 
       const dev = new Client(dir, ['--tools', 'dev']);
@@ -458,7 +460,7 @@ async function main() {
         protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'profile-test', version: '1' },
       });
       const trimmedNames = ((await trimmed.send('tools/list', {})).result?.tools ?? []).map((t) => t.name);
-      check('removals in a profile work', trimmedNames.length === 29 && !trimmedNames.includes('watch') && !trimmedNames.includes('archive'), trimmedNames.join(','));
+      check('removals in a profile work', trimmedNames.length === 30 && !trimmedNames.includes('watch') && !trimmedNames.includes('archive'), trimmedNames.join(','));
       trimmed.close();
 
       // Some MCP clients cap how much tool schema they accept and drop the
@@ -504,6 +506,7 @@ async function main() {
   } finally {
     c.close();
     await rm(dir, { recursive: true, force: true }).catch(() => {});
+    await rm(`${dir}-home`, { recursive: true, force: true }).catch(() => {});
   }
 
   console.log(`\n${passed} passed, ${failures.length} failed`);

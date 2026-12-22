@@ -12,6 +12,8 @@
 
 import { PolicyError } from './guards.js';
 import { evaluate, interpolate } from './expr.js';
+import { checkpoint, pause } from './running.js';
+import { envFor } from './tools/interpolate.js';
 import { whenToExpr } from './bulk.js';
 import { parseChords } from './input.js';
 import { ms } from './format.js';
@@ -24,7 +26,7 @@ const NUMERIC = ['x', 'y', 'dx', 'dy', 'to_x', 'to_y', 'width', 'height', 'count
 // Fields that belong to the runner, not to the action.
 const RUNNER_KEYS = new Set(['id', 'when', 'delay_before_ms', 'delay_ms', 'delay_after_ms', 'on_failure', 'retry']);
 
-const sleep = (n) => (n > 0 ? new Promise((r) => setTimeout(r, Math.min(n, 600000))) : Promise.resolve());
+const sleep = (n) => pause(Math.min(n, 600000));
 
 /**
  * Shorthand for the common steps, so a sequence can be written as strings:
@@ -175,7 +177,7 @@ export async function runInputBulk(cfg, params, { exec, store = null }) {
     steps: results,
     step: byId,
     vars,
-    env: process.env,
+    env: envFor(cfg),
     platform: process.platform,
     failed_count: failedCount,
     ok_count: okCount,
@@ -196,6 +198,7 @@ export async function runInputBulk(cfg, params, { exec, store = null }) {
 
   let executed = 0;
   for (let i = 0; i < specs.length; i++) {
+    checkpoint();
     const spec = specs[i];
     const id = spec.id || `s${i + 1}`;
 

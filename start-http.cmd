@@ -1,8 +1,9 @@
 @echo off
 rem Start TerminalMCP as a remote HTTP server on Windows.
 rem
-rem This script binds 0.0.0.0 on purpose: it exists for remote access. There is
-rem NO authentication - anyone who can reach the port gets a shell on this box.
+rem This script binds 0.0.0.0 on purpose: it exists for remote access. Until
+rem "node bin\terminalmcp.js setup" has been run there is NO authentication, and
+rem anyone who can reach the port gets a shell on this box.
 rem For a local-only server use  start.cmd --http  instead (binds 127.0.0.1).
 rem
 rem Override with env vars or extra arguments:

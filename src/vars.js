@@ -5,12 +5,13 @@
 // output in `vars.sha`, and reference `${vars.sha}` in later calls — the value
 // itself stays on the server.
 //
-// Lives in memory for the process, shared by every session (like the job
-// registry, and for the same reason: this server drives one machine).
-// Optionally mirrored to a file so it survives a restart.
+// Lives in memory for the process, one store per account (like the job
+// registry): every client of the same person sees the same values, and nobody
+// else's. Optionally mirrored to a file so it survives a restart.
 
 import { readFileSync, writeFileSync, renameSync, mkdirSync, existsSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { checkpoint } from './running.js';
 
 const NAME_RE = /^[A-Za-z_][A-Za-z0-9_.-]{0,127}$/;
 
@@ -19,6 +20,9 @@ export const VAR_DEFAULTS = {
   maxVarBytes: 1024 * 1024,
   maxTotalBytes: 8 * 1024 * 1024,
   varsFile: null,
+  // With `others`, a function that says what other stores hold: a limit for all
+  // of them together.
+  maxSharedBytes: Infinity,
   // Secrets stay in memory only unless this is turned on: a file on disk is a
   // different exposure than a value in a running process.
   persistSecrets: false,
@@ -93,6 +97,8 @@ export class VarStore {
   // ------------------------------------------------------------------- API
 
   set(name, value, { secret = false, ttlMs = null } = {}) {
+    // Not the leavings of a command that was stopped halfway.
+    checkpoint();
     this._assertName(name);
     this._sweep();
 
@@ -114,6 +120,10 @@ export class VarStore {
         `Storing "${name}" would put the variable store at ${projected} bytes, over the ` +
         `${this.opts.maxTotalBytes} byte limit. Delete something first (vars action="list" shows sizes).`,
       );
+    }
+    const others = this.opts.others?.() ?? 0;
+    if (others + projected > this.opts.maxSharedBytes) {
+      throw new Error(`Storing "${name}" would go over what everybody who comes in this way may keep here together. Delete something, or write it to a file.`);
     }
     if (!existing && this.map.size >= this.opts.maxVars) {
       throw new Error(`Variable limit reached (${this.opts.maxVars}). Delete some first.`);
@@ -181,11 +191,27 @@ export class VarStore {
   /**
    * Plain object for ${...} interpolation. Includes secret values — that is
    * the whole point of marking something secret: usable without being shown.
+   * `mask` replaces them, for text that is going to be written down.
    */
-  snapshot() {
+  snapshot({ mask = false } = {}) {
     this._sweep();
     const out = {};
-    for (const [name, e] of this.map) out[name] = e.value;
+    for (const [name, e] of this.map) out[name] = mask && e.secret ? '<secret>' : e.value;
+    return out;
+  }
+
+  /**
+   * Take secret values back out of text that quotes an expanded command: the
+   * `$ curl -H "Bearer …"` line of a report, an error message, the audit log.
+   * Very short values are left alone, or "1" being secret would eat the text.
+   */
+  scrub(text) {
+    let out = String(text ?? '');
+    for (const e of this.map.values()) {
+      if (!e.secret) continue;
+      const value = typeof e.value === 'string' ? e.value : JSON.stringify(e.value);
+      if (value && value.length >= 4 && out.includes(value)) out = out.split(value).join('<secret>');
+    }
     return out;
   }
 
@@ -278,11 +304,11 @@ export class VarStore {
     }
   }
 
+  /** Only what is not written yet: the file may have a newer version, by another process. */
   flush() {
-    if (this._saveTimer) {
-      clearTimeout(this._saveTimer);
-      this._saveTimer = null;
-    }
+    if (!this._saveTimer) return false;
+    clearTimeout(this._saveTimer);
+    this._saveTimer = null;
     return this.saveNow();
   }
 }

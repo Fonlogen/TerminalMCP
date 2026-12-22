@@ -2,6 +2,8 @@
 // Paths are compared in POSIX form ("/" separators) so one pattern works on
 // every platform.
 
+import { tester } from './regex.js';
+
 export function toPosix(p) {
   return String(p).replace(/\\/g, '/');
 }
@@ -97,13 +99,13 @@ export function compileGlob(glob) {
   const g = toPosix(glob);
   const anchored = g.includes('/');
   const src = globToRegExpSource(anchored ? g.replace(/^\.\//, '') : g);
-  const re = new RegExp(`^${src}$`);
+  const matches = tester(new RegExp(`^${src}$`));
   return (relPath) => {
     const rel = toPosix(relPath);
-    if (re.test(rel)) return true;
+    if (matches(rel)) return true;
     if (!anchored) {
       const base = rel.slice(rel.lastIndexOf('/') + 1);
-      return re.test(base);
+      return matches(base);
     }
     return false;
   };
@@ -149,10 +151,10 @@ export function parseIgnore(content, baseDir = '') {
     const base = anchored ? src : `(?:.*/)?${src}`;
     rules.push({
       // The entry itself. For a `dir/` rule this only counts when it IS a dir.
-      exact: new RegExp(`^${base}$`),
+      exact: tester(new RegExp(`^${base}$`)),
       // Anything inside it — always counts, since ignoring a directory
       // ignores its whole subtree.
-      under: new RegExp(`^${base}/.*$`),
+      under: tester(new RegExp(`^${base}/.*$`)),
       negate,
       dirOnly,
       baseDir: toPosix(baseDir),
@@ -176,7 +178,7 @@ export function isIgnored(rules, relPath, isDir) {
       subject = rel.slice(rule.baseDir.length + 1);
     }
     const hit =
-      rule.under.test(subject) || ((!rule.dirOnly || isDir) && rule.exact.test(subject));
+      rule.under(subject) || ((!rule.dirOnly || isDir) && rule.exact(subject));
     if (hit) ignored = !rule.negate;
   }
   return ignored;

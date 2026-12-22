@@ -98,6 +98,17 @@ export const DEFAULTS = {
     maxImageBytes: 5242880,
   },
 
+  // --- Undo. ---
+  // Before a file tool changes, moves or deletes something, a copy goes to
+  // ~/.terminalmcp/undo, and the "undo" tool or the panel can put it back.
+  // Commands are not covered. The oldest copies go first when it gets too much.
+  undo: {
+    enabled: true,
+    days: 7,
+    maxBytes: 524288000,
+    maxChangeBytes: 104857600,
+  },
+
   // --- Optional plugins: integrations that are off unless asked for. ---
   // Names of built-in plugins (fivem, discord, telegram), or paths to your
   // own .js files. A plugin is never part of "all": naming it here is what
@@ -127,6 +138,15 @@ export const DEFAULTS = {
     cors: true,
     strictSessions: false,
     sseReplies: false,
+    // An answer that takes longer than this is sent as a stream, to clients
+    // that take one, so that a tunnel does not give up on a silent connection.
+    // 0: never.
+    slowReplyMs: 20000,
+    // Web pages that may call this server from a browser, as origins
+    // ("https://app.example.com"). Pages on this machine always may; "*" lets
+    // in every site the browser visits, which with authentication off means
+    // every site gets a shell.
+    allowedOrigins: [],
     // A Cloudflare quick tunnel, for reaching the server from outside the
     // network it is on. Off by default: it makes the server public.
     tunnel: false,
@@ -174,6 +194,7 @@ function envOverrides() {
     out.browser = { ...(out.browser || {}), headless: truthy(e.TERMINALMCP_BROWSER_HEADLESS) };
   }
   if (e.TERMINALMCP_SHOTS_DIR) out.screenshots = { dir: e.TERMINALMCP_SHOTS_DIR };
+  if (e.TERMINALMCP_UNDO) out.undo = { enabled: truthy(e.TERMINALMCP_UNDO) };
   if (e.TERMINALMCP_PLUGINS) out.plugins = e.TERMINALMCP_PLUGINS;
   if (e.TERMINALMCP_ALLOWED_ROOTS) {
     out.allowedRoots = e.TERMINALMCP_ALLOWED_ROOTS.split(/[;:](?![\\/])/).filter(Boolean);
@@ -185,6 +206,7 @@ function envOverrides() {
   if (e.TERMINALMCP_HTTP_PORT) http.port = Number(e.TERMINALMCP_HTTP_PORT);
   if (e.TERMINALMCP_HTTP_PATH) http.path = e.TERMINALMCP_HTTP_PATH;
   if (e.TERMINALMCP_HTTP_CORS) http.cors = truthy(e.TERMINALMCP_HTTP_CORS);
+  if (e.TERMINALMCP_HTTP_ALLOWED_ORIGINS) http.allowedOrigins = e.TERMINALMCP_HTTP_ALLOWED_ORIGINS.split(/[\s,]+/).filter(Boolean);
   if (Object.keys(http).length) out.http = http;
 
   return out;
@@ -194,10 +216,11 @@ function truthy(v) {
   return /^(1|true|yes|on)$/i.test(String(v).trim());
 }
 
-export function loadConfig({ cwd = process.cwd(), overrides = {} } = {}) {
+/** `files` replaces the usual places to look for a config file, `port` the usual one. */
+export function loadConfig({ cwd = process.cwd(), overrides = {}, files = null, port = DEFAULTS.http.port } = {}) {
   let fileCfg = {};
   let sourcePath = null;
-  for (const p of candidatePaths(cwd)) {
+  for (const p of files ?? candidatePaths(cwd)) {
     if (p && existsSync(p)) {
       fileCfg = readJson(p);
       sourcePath = p;
@@ -213,6 +236,7 @@ export function loadConfig({ cwd = process.cwd(), overrides = {} } = {}) {
   // key in a config file does not silently drop the other defaults.
   cfg.http = {
     ...DEFAULTS.http,
+    port,
     ...(fileCfg.http || {}),
     ...(envCfg.http || {}),
     ...(overrides.http || {}),
@@ -234,6 +258,9 @@ export function loadConfig({ cwd = process.cwd(), overrides = {} } = {}) {
     ...(envCfg.screenshots || {}),
     ...(overrides.screenshots || {}),
   };
+  cfg.undo = { ...DEFAULTS.undo, ...(fileCfg.undo || {}), ...(envCfg.undo || {}), ...(overrides.undo || {}) };
+  for (const key of ['maxBytes', 'maxChangeBytes']) cfg.undo[key] = parseSize(cfg.undo[key], `undo.${key}`);
+  if (!Number.isFinite(cfg.undo.days) || cfg.undo.days < 0) throw new Error(`undo.days must be a number, not ${JSON.stringify(cfg.undo.days)}`);
   // Per-plugin settings merge one level down, so setting a Discord token in a
   // config file does not erase the Telegram block next to it.
   cfg.pluginConfig = { ...(fileCfg.pluginConfig || {}) };
@@ -253,6 +280,14 @@ export function loadConfig({ cwd = process.cwd(), overrides = {} } = {}) {
   cfg.denyPaths = compileRegexes(cfg.denyPaths, 'denyPaths');
 
   return cfg;
+}
+
+/** Bytes, as a number or like "500MB". Anything else would quietly be nothing at all. */
+function parseSize(value, label) {
+  if (Number.isFinite(value) && value >= 0) return value;
+  const m = /^(\d+(?:\.\d+)?)\s*([kmg]?)b?$/i.exec(String(value).trim());
+  if (!m) throw new Error(`${label} must be a number of bytes, or like "500MB", not ${JSON.stringify(value)}`);
+  return Math.round(Number(m[1]) * 1024 ** ['', 'k', 'm', 'g'].indexOf(m[2].toLowerCase()));
 }
 
 function compileRegexes(list, label) {

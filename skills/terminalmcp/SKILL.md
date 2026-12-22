@@ -5,13 +5,46 @@ description: Drive a machine through the TerminalMCP server — run shell comman
 
 # TerminalMCP
 
-Full terminal, filesystem, browser and system control over MCP. Up to 28 tools
-in thirteen groups, built so a whole task fits in as few calls — and as few
+Full terminal, filesystem, browser and system control over MCP. Up to 32 tools
+in fifteen groups, built so a whole task fits in as few calls — and as few
 tokens — as possible.
 
 Not every group is always enabled. Call `shell_info` once if you need to know
 what you have; it reports the active profile. Anything not exposed as a tool is
 still reachable through `shell_exec`.
+
+## When the owner is asked
+
+The owner may have chosen to be asked before something dangerous: deleting with a
+command, `sudo`, a forced push, a deploy. Then the call waits for them, up to 50
+seconds.
+
+- `Policy: Not run yet` — nothing happened and nobody has answered. Tell them
+  what you want to do and why, and make **the very same call** again once they
+  agree. A changed command or folder is a new question.
+- `Policy: The owner … said no` — do not reach the same end in another way. Ask
+  what they want instead.
+- Put what belongs together in one `shell_bulk`: it is asked about once, before
+  the first step.
+- `fs_op delete` is not asked about, since it can be undone. Prefer it to `rm`.
+
+## Undoing
+
+Changes made with the file tools can be taken back with `undo` (`list`, `diff`,
+`revert`); one call is one change. What a command did cannot. So prefer
+`file_write`, `file_edit` and `fs_op` over `echo >`, `sed -i`, `mv` and `rm` when
+the user might want it back, and use `revert` instead of retyping the old
+content. If it says that a file was changed again since, look at the `diff` and
+ask before using `force`.
+
+## When there is a `machines` tool
+
+Then this is a hub: several computers behind one server. Call `machines` first,
+and pass the name as `machine` on every call from then on. Files, variables,
+jobs and the working folder belong to one machine; to move something between two,
+read it on the one and write it on the other. A `tool_bulk` or `shell_bulk` runs
+on one machine as a whole. If an answer says that nobody knows whether a call
+finished, check before repeating it.
 
 ## The one rule
 
@@ -27,8 +60,19 @@ GOOD: shell_bulk { steps: [
       ], cwd: "app" }
 ```
 
-`cd` between calls is pointless anyway — each command gets a fresh shell. Use
-`cwd` instead.
+`cd` between calls is pointless by itself — each command gets a fresh shell. Use
+`cwd`, or a session when more than the folder has to stay:
+
+```
+shell_exec { command: "cd app && source .venv/bin/activate", session: "new" }
+  -> exit=0 14ms session=k3f9xw cwd=/home/me/app
+shell_exec { command: "pytest -x", session: "k3f9xw" }
+```
+
+A session keeps folder, variables, functions, aliases and options. Pass the name
+you were given; you cannot make one up. "There is no shell session" means that it
+has ended with the server: start a new one and set again what was set in it. For
+one or two commands, `cwd` and `env` are simpler.
 
 ## Choosing a tool
 
@@ -44,6 +88,7 @@ GOOD: shell_bulk { steps: [
 | See a file's shape before reading it | `code` action `outline` |
 | Create or replace a whole file | `file_write` |
 | Change a few lines of an existing file | `file_edit` |
+| Take back a change to a file, or several | `undo` |
 | Apply a patch someone gave you | `diff` action `apply` |
 | See what is in a directory | `fs_list`, or `fs_op` action `tree` |
 | Copy, move, delete, chmod, hash, disk usage | `fs_op` |
@@ -734,9 +779,8 @@ that is a deliberate operator setting: report it, do not try to work around it.
 
 ## Things that will bite you
 
-- Each command is a **fresh shell**: `cd`, `export` and `source` do not carry
-  over between steps or calls. Use `cwd`, `env`, or chain within one command
-  string (`cd x && make`).
+- Each command is a **fresh shell** unless it has a `session`: `cd`, `export` and
+  `source` do not carry over between calls or bulk steps otherwise.
 - `timeout_ms` kills the **whole process tree**, not just the top process.
 - Output is middle-truncated at `max_output_bytes` — raise it if you genuinely
   need the middle of a long log, or use `file_read` with `tail_lines` on a log

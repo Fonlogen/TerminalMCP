@@ -1,9 +1,10 @@
 // Group: archive — create, inspect and extract zip / tar / tar.gz / gz.
 
-import { readFile, writeFile, mkdir, stat, lstat, chmod, utimes } from 'node:fs/promises';
+import { readFile, stat, lstat, chmod, utimes } from 'node:fs/promises';
 import { dirname, resolve, sep, basename } from 'node:path';
 import process from 'node:process';
 import { resolveSafePath } from '../guards.js';
+import { makeDir, save } from '../undo.js';
 import { walkAll } from '../walk.js';
 import { compileGlobList } from '../glob.js';
 import { truncateMiddle } from '../format.js';
@@ -154,8 +155,8 @@ export function createHandlers({ cfg }) {
         else if (format === 'tar') out = createTar(entries);
         else out = gzipSync(createTar(entries), { level: p.level ?? 6 });
 
-        await mkdir(dirname(target), { recursive: true });
-        await writeFile(target, out);
+        await makeDir(dirname(target));
+        await save(cfg, target, out);
         const ratio = rawBytes ? Math.round((1 - out.length / rawBytes) * 100) : 0;
         return (
           `created ${target} (${format}) — ${entries.length} file(s), ` +
@@ -169,7 +170,7 @@ export function createHandlers({ cfg }) {
         const dest = resolveSafePath(cfg, p.to ?? `${p.path}.gz`, { forWrite: true });
         const data = await readFile(src);
         const out = gzipSync(data, { level: p.level ?? 6 });
-        await writeFile(dest, out);
+        await save(cfg, dest, out);
         return `gzipped ${src} -> ${dest} (${humanBytes(data.length)} -> ${humanBytes(out.length)})`;
       }
 
@@ -181,7 +182,7 @@ export function createHandlers({ cfg }) {
           forWrite: true,
         });
         const out = gunzipSync(data);
-        await writeFile(dest, out);
+        await save(cfg, dest, out);
         return `gunzipped ${src} -> ${dest} (${humanBytes(data.length)} -> ${humanBytes(out.length)})`;
       }
 
@@ -209,7 +210,7 @@ export function createHandlers({ cfg }) {
           return `${archivePath} — gzip stream, ${humanBytes(buf.length)} compressed, ${humanBytes(inner.length)} raw`;
         }
         const dest = resolveSafePath(cfg, p.to ?? String(p.path).replace(/\.gz$/, ''), { forWrite: true });
-        await writeFile(dest, inner);
+        await save(cfg, dest, inner);
         return `extracted gzip ${archivePath} -> ${dest} (${humanBytes(inner.length)})`;
       }
 
@@ -232,7 +233,7 @@ export function createHandlers({ cfg }) {
       }
 
       const destRoot = resolveSafePath(cfg, p.to ?? '.', { forWrite: true });
-      await mkdir(destRoot, { recursive: true });
+      await makeDir(destRoot);
       const include = compileGlobList(p.glob);
       const exclude = compileGlobList(p.exclude);
       const hasExclude = Boolean(p.exclude && p.exclude.length);
@@ -253,18 +254,26 @@ export function createHandlers({ cfg }) {
           refused.push(entry.name);
           continue;
         }
+        // The destination passed the policy; what is inside the archive has
+        // not. An entry can name a denied path, or land behind a symlink.
+        try {
+          resolveSafePath(cfg, safe.abs, { forWrite: true });
+        } catch {
+          refused.push(entry.name);
+          continue;
+        }
 
         if (entry.isDir) {
-          await mkdir(safe.abs, { recursive: true });
+          await makeDir(safe.abs);
           continue;
         }
 
         const exists = await lstat(safe.abs).then(() => true, () => false);
         if (exists && !p.overwrite) { skipped++; continue; }
 
-        await mkdir(dirname(safe.abs), { recursive: true });
+        await makeDir(dirname(safe.abs));
         const data = entry.read();
-        await writeFile(safe.abs, data);
+        await save(cfg, safe.abs, data);
         bytes += data.length;
         written++;
         if (entry.mode && process.platform !== 'win32') {
@@ -281,7 +290,7 @@ export function createHandlers({ cfg }) {
       if (refused.length) {
         out.push(
           `REFUSED ${refused.length} entr${refused.length === 1 ? 'y' : 'ies'} whose path escaped the ` +
-          `destination: ${refused.slice(0, 5).join(', ')}${refused.length > 5 ? ', ...' : ''}`,
+          `destination or is denied by policy: ${refused.slice(0, 5).join(', ')}${refused.length > 5 ? ', ...' : ''}`,
         );
       }
       return out.join('\n');

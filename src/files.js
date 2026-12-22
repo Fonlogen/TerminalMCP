@@ -2,10 +2,13 @@
 // cost far more tokens than a targeted read, and because quoting a big file
 // body through a shell command is fragile on Windows.
 
-import { readFile, writeFile, mkdir, stat, readdir } from 'node:fs/promises';
+import { lstat, readFile, stat, readdir } from 'node:fs/promises';
 import { dirname, join, extname } from 'node:path';
 import { resolveSafePath } from './guards.js';
 import { truncateMiddle } from './format.js';
+import { patienceOf, tester, within } from './regex.js';
+import { gateOf } from './running.js';
+import { makeDir, save } from './undo.js';
 
 const BINARY_EXT = new Set([
   '.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.bmp', '.pdf', '.zip', '.gz', '.tar',
@@ -90,14 +93,16 @@ export async function fileRead(cfg, p) {
     const maxMatches = p.max_matches ?? 200;
     const keep = new Set();
     let hits = 0;
-    for (let i = 0; i < total; i++) {
-      if (re.test(lines[i])) {
-        hits++;
-        if (hits > maxMatches) break;
-        for (let j = Math.max(0, i - ctxN); j <= Math.min(total - 1, i + ctxN); j++) keep.add(j);
+    within(patienceOf(cfg), () => {
+      for (let i = 0; i < total; i++) {
+        if (re.test(lines[i])) {
+          hits++;
+          if (hits > maxMatches) break;
+          for (let j = Math.max(0, i - ctxN); j <= Math.min(total - 1, i + ctxN); j++) keep.add(j);
+        }
+        re.lastIndex = 0;
       }
-      re.lastIndex = 0;
-    }
+    });
     if (hits === 0) return `${abs} ${total} lines — no line matches /${p.match}/`;
 
     const idx = [...keep].sort((a, b) => a - b);
@@ -169,11 +174,11 @@ export async function fileWrite(cfg, p) {
   if (mode === 'create_new' && existed) {
     throw new Error(`Refusing to overwrite existing file (mode="create_new"): ${abs}`);
   }
-  if (p.create_dirs !== false) await mkdir(dirname(abs), { recursive: true });
+  if (p.create_dirs !== false) await makeDir(dirname(abs));
 
   if (encoding === 'base64') {
     const buf = Buffer.from(p.content, 'base64');
-    await writeFile(abs, buf, { flag: mode === 'append' ? 'a' : 'w' });
+    await save(cfg, abs, buf, { append: mode === 'append' });
     return `${mode === 'append' ? 'appended' : 'wrote'} ${humanBytes(buf.length)} (base64) -> ${abs}`;
   }
 
@@ -196,7 +201,7 @@ export async function fileWrite(cfg, p) {
     finalText = content + before;
   }
 
-  await writeFile(abs, finalText, 'utf8');
+  await save(cfg, abs, finalText);
   const lineCount = splitLines(finalText).lines.length;
   const verb = mode === 'append' ? 'appended to' : mode === 'prepend' ? 'prepended to' : existed ? 'overwrote' : 'created';
   return `${verb} ${abs} — now ${humanBytes(Buffer.byteLength(finalText, 'utf8'))}, ${lineCount} lines`;
@@ -355,11 +360,12 @@ export async function fileEdit(cfg, p) {
         throw new Error(`ops[${op._i}] invalid regex: ${err.message}`);
       }
       const before = text;
-      const hits = (text.match(new RegExp(re.source, re.flags.includes('g') ? re.flags : re.flags + 'g')) || []).length;
+      const every = new RegExp(re.source, re.flags.includes('g') ? re.flags : `${re.flags}g`);
+      const hits = within(patienceOf(cfg), () => (before.match(every) || []).length);
       if (hits === 0 && op.allow_no_match !== true) {
         throw new Error(`ops[${op._i}] regex_replace: /${op.pattern}/ matched nothing in ${abs}`);
       }
-      text = before.replace(re, String(op.replacement ?? ''));
+      text = within(patienceOf(cfg), () => before.replace(re, String(op.replacement ?? '')));
       log.push(`regex_replace /${op.pattern}/ -> ${hits} match(es)`);
     }
   }
@@ -376,7 +382,7 @@ export async function fileEdit(cfg, p) {
     );
   }
 
-  await writeFile(abs, finalText, 'utf8');
+  await save(cfg, abs, finalText);
   return (
     `edited ${abs} — ${originalTotal} -> ${newTotal} lines, ` +
     `${humanBytes(Buffer.byteLength(finalText, 'utf8'))}\n` +
@@ -420,6 +426,15 @@ function diffPreview(before, after, ctx) {
 
 // ------------------------------------------------------------------ list
 
+/** What a link points at — or the link itself, when that is out of bounds. */
+async function statLink(cfg, path) {
+  try {
+    return await stat(resolveSafePath(cfg, path));
+  } catch {
+    return lstat(path);
+  }
+}
+
 export async function fsList(cfg, p) {
   const abs = resolveSafePath(cfg, p.path ?? '.');
   const st = await stat(abs).catch(() => null);
@@ -431,10 +446,10 @@ export async function fsList(cfg, p) {
   const depth = Math.max(1, p.depth ?? 1);
   const maxEntries = p.max_entries ?? 500;
   const skipDirs = new Set(p.skip_dirs ?? ['.git', 'node_modules', '.venv', '__pycache__', 'dist', 'build', '.next', 'target']);
-  let re = null;
+  let matches = null;
   if (p.pattern) {
     try {
-      re = new RegExp(globToRegex(p.pattern), 'i');
+      matches = tester(new RegExp(globToRegex(p.pattern), 'i'));
     } catch (err) {
       throw new Error(`Invalid pattern: ${err.message}`);
     }
@@ -461,14 +476,14 @@ export async function fsList(cfg, p) {
       const full = join(dir, ent.name);
       if (ent.isDirectory()) {
         if (skipDirs.has(ent.name)) { rows.push({ name: `${rel}/`, dir: true, size: 0, mtime: 0, note: 'skipped' }); continue; }
-        if (!re || re.test(rel)) rows.push({ name: `${rel}/`, dir: true, size: 0, mtime: 0 });
-        if (level < depth) await walk(full, level + 1, `${rel}/`);
+        if (!matches || matches(rel)) rows.push({ name: `${rel}/`, dir: true, size: 0, mtime: 0 });
+        if (level < depth && !gateOf()?.keepsOut(full)) await walk(full, level + 1, `${rel}/`);
       } else {
-        if (re && !re.test(rel)) continue;
+        if (matches && !matches(rel)) continue;
         let size = 0;
         let mtime = 0;
         if (p.details !== false) {
-          const s = await stat(full).catch(() => null);
+          const s = await (ent.isSymbolicLink() ? statLink(cfg, full) : stat(full)).catch(() => null);
           if (s) { size = s.size; mtime = s.mtimeMs; }
         }
         rows.push({ name: rel, dir: false, size, mtime });

@@ -19,6 +19,7 @@ import * as browser from './browser.js';
 import * as screen from './screen.js';
 import * as input from './input.js';
 import * as varsTool from './vars.js';
+import * as undo from './undo.js';
 
 /** Group modules export TOOLS + createHandlers; normalise that shape here. */
 function group(label, mod) {
@@ -40,6 +41,8 @@ export const GROUPS = {
   // Always on: ${vars.…} expansion is always active, so being unable to set
   // a variable would be a confusing half-feature.
   vars: { ...group('server-side variables reusable across calls', varsTool), always: true },
+  // Goes with file_write and file_edit, which are always there as well.
+  undo: { ...group('take back changes to files', undo), always: true },
   search: group('grep a tree, find files, project-wide replace', search),
   git: group('git status/log/diff/branch/commit and raw passthrough', git),
   fs: group('copy, move, delete, stat, hash, chmod, tree, disk usage', fsops),

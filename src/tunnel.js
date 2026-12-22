@@ -1,4 +1,9 @@
-// A public URL for the HTTP transport, through Cloudflare's quick tunnels.
+// A public URL for the HTTP transport, through Cloudflare.
+//
+// Two kinds. A NAMED tunnel belongs to a Cloudflare account and has a fixed
+// hostname; `terminalmcp setup` stores its token, and that is the kind to use
+// for anything that should still work tomorrow — a client's configuration and
+// a sign-in both need an address that stays put. A QUICK tunnel needs nothing:
 //
 // `cloudflared tunnel --url http://127.0.0.1:8787` asks Cloudflare for a
 // throwaway hostname under trycloudflare.com and connects to it outbound. No
@@ -9,12 +14,10 @@
 // Two things about it are worth being blunt about rather than discovering:
 //
 //   * The URL is public. It is random, but random is not secret: it travels
-//     through whatever you paste it into, and the HTTP transport has no
-//     authentication, so anyone who has it has a shell on this machine. A
-//     quick tunnel is for a session, not for leaving up.
-//   * The hostname changes every time. Quick tunnels are ephemeral by design;
-//     a stable one needs a named tunnel and a Cloudflare account, which is a
-//     different feature and not this one.
+//     through whatever you paste it into. Unless authentication is set up,
+//     anyone who has it has a shell on this machine.
+//   * The hostname changes every time, so GitHub and Ervisio cannot send
+//     anybody back to it: with a quick tunnel, only access keys work.
 
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
@@ -106,14 +109,23 @@ export function tunnelFailureDetail(text, limit = 6) {
   return (interesting.length ? interesting : lines).slice(-limit).join('\n  ');
 }
 
+/** cloudflared has reached Cloudflare and the hostname is being served. */
+export function tunnelIsUp(text) {
+  return /Registered tunnel connection|Connection [0-9a-f-]+ registered/i.test(String(text ?? ''));
+}
+
 /**
- * Start a quick tunnel to a local port and wait for its public URL.
+ * Start a tunnel to a local port and wait for its public URL. With `token` it
+ * is the named tunnel the token belongs to, reachable at `publicUrl`; where it
+ * leads is configured at Cloudflare. Without, it is a quick tunnel.
  *
  * Resolves to { url, bin, stop }. `stop` is idempotent: it is called both from
  * the signal handlers and from the exit path, and killing an already-dead
  * child must not be an event.
  */
-export function startQuickTunnel({
+export function startTunnel({
+  token = null,
+  publicUrl = null,
   port,
   host = '127.0.0.1',
   bin = null,
@@ -126,7 +138,7 @@ export function startQuickTunnel({
   if (!exe) {
     return Promise.reject(
       new Error(
-        'cloudflared is not installed, and a quick tunnel is what it does.\n' +
+        'cloudflared is not installed, and it is what opens the tunnel.\n' +
         `  ${installHint(platform)}\n` +
         'Without it the server still runs — it is just reachable on the local network only.',
       ),
@@ -136,12 +148,14 @@ export function startQuickTunnel({
   // cloudflared dials the server itself, so the loopback address is the right
   // target even when the server also listens on 0.0.0.0.
   const target = `http://${host === '0.0.0.0' || host === '::' ? '127.0.0.1' : host}:${port}`;
-  const args = ['tunnel', '--no-autoupdate', '--url', target];
+  const args = token ? ['tunnel', '--no-autoupdate', 'run'] : ['tunnel', '--no-autoupdate', '--url', target];
+  // In the environment, not in the arguments: those show up in `ps`.
+  const childEnv = token ? { ...env, TUNNEL_TOKEN: token } : env;
 
   return new Promise((resolve, reject) => {
     let child;
     try {
-      child = spawn(exe, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+      child = spawn(exe, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, env: childEnv });
     } catch (err) {
       reject(new Error(`Could not start ${exe}: ${err.message}`));
       return;
@@ -171,9 +185,9 @@ export function startQuickTunnel({
 
     const timer = setTimeout(() => {
       fail(
-        `cloudflared did not produce a tunnel URL within ${Math.round(timeoutMs / 1000)}s.\n` +
+        `cloudflared did not ${token ? 'connect' : 'produce a tunnel URL'} within ${Math.round(timeoutMs / 1000)}s.\n` +
         `  ${tunnelFailureDetail(log) || 'it printed nothing at all'}\n` +
-        'A quick tunnel needs outbound HTTPS to Cloudflare; a proxy or a firewall that blocks ' +
+        'A tunnel needs outbound HTTPS to Cloudflare; a proxy or a firewall that blocks ' +
         'it looks exactly like this.',
       );
     }, timeoutMs);
@@ -185,7 +199,7 @@ export function startQuickTunnel({
       if (log.length > 64 * 1024) log = log.slice(-32 * 1024);
       if (onLog) onLog(text);
       if (settled) return;
-      const url = parseTunnelUrl(log);
+      const url = token ? (tunnelIsUp(log) ? publicUrl : null) : parseTunnelUrl(log);
       if (!url) return;
       settled = true;
       clearTimeout(timer);
@@ -206,7 +220,7 @@ export function startQuickTunnel({
     child.on('exit', (code, signal) => {
       if (settled) return;
       fail(
-        `cloudflared exited (${signal ? `signal ${signal}` : `code ${code}`}) before giving a URL.\n` +
+        `cloudflared exited (${signal ? `signal ${signal}` : `code ${code}`}) before ${token ? 'connecting' : 'giving a URL'}.\n` +
         `  ${tunnelFailureDetail(log) || 'it printed nothing at all'}`,
       );
     });

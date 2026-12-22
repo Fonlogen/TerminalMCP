@@ -2,9 +2,11 @@
 // Centralising it keeps the skip rules (and therefore the results) consistent
 // across every tool that crawls a tree.
 
-import { readdir, stat, readFile } from 'node:fs/promises';
-import { join, relative } from 'node:path';
+import { lstat, readdir, stat, readFile } from 'node:fs/promises';
+import { basename, join, relative } from 'node:path';
 import { parseIgnore, isIgnored, toPosix } from './glob.js';
+import { realPathOf } from './guards.js';
+import { gateOf } from './running.js';
 
 /** Directories nobody wants in a code search. Overridable per call. */
 export const DEFAULT_SKIP_DIRS = [
@@ -59,11 +61,18 @@ export async function* walk(root, options = {}) {
   const skip = new Set(skipDirs);
   const state = { count: 0, truncated: false };
   const seenDirs = new Set(); // symlink loop protection
+  // Our own files, while the owner wants to be asked about them.
+  const gate = gateOf();
+  // It is met from above, so by its own name.
+  const own = gate?.isOn() && gate.home ? basename(realPathOf(gate.home)).toLowerCase() : null;
+  const isOut = (dir, name) => own !== null && (followSymlinks || name.toLowerCase() === own) && gate.keepsOut(dir);
 
   // Ignore rules accumulated from .gitignore files, deepest last.
   let rules = [];
   if (respectGitignore) {
-    const top = await readFile(join(root, '.gitignore'), 'utf8').catch(() => null);
+    const file = join(root, '.gitignore');
+    // A link is skipped here like everywhere else in the walk.
+    const top = await lstat(file).then((st) => (st.isFile() ? readFile(file, 'utf8') : null)).catch(() => null);
     if (top !== null) rules = parseIgnore(top, '');
   }
 
@@ -110,7 +119,7 @@ export async function* walk(root, options = {}) {
       if (respectGitignore && isIgnored(localRules, relPath, isDir)) continue;
 
       if (isDir) {
-        if (skip.has(ent.name)) continue;
+        if (skip.has(ent.name) || isOut(absPath, ent.name)) continue;
         if (includeDirs) {
           state.count++;
           yield { absPath, relPath, isDir: true, size: 0, mtimeMs: 0, depth };

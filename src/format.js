@@ -88,9 +88,11 @@ export function renderResult(r, { label = null, showCwd = false } = {}) {
   if (r.signal) head.push(`signal=${r.signal}`);
   if (r.timedOut) head.push('TIMED_OUT');
   head.push(ms(r.durationMs));
-  if (showCwd) head.push(`cwd=${r.cwd}`);
+  if (r.session) head.push(`session=${r.session.id} cwd=${r.session.cwd}`);
+  else if (showCwd) head.push(`cwd=${r.cwd}`);
 
   const parts = [head.join(' ')];
+  if (r.note) parts.push(`note: ${r.note}`);
   if (r.stdout) parts.push(r.mergedStreams ? r.stdout : `--- stdout ---\n${r.stdout}`);
   if (r.stderr) parts.push(`--- stderr ---\n${r.stderr}`);
   if (!r.stdout && !r.stderr) parts.push('(no output)');

@@ -5,8 +5,11 @@
 // compact forms are what an agent actually needs. Anything not covered has a
 // `raw` action, so the tool is never a cage.
 
+import { existsSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { runArgv } from '../exec.js';
-import { resolveSafePath, assertCommandAllowed } from '../guards.js';
+import { askAbout, mayRun } from '../approve.js';
+import { PolicyError, isInside, realPathOf, resolveSafePath, assertCommandAllowed } from '../guards.js';
 import { shapeOutput, truncateMiddle, ms } from '../format.js';
 
 const READ_ACTIONS = [
@@ -142,18 +145,72 @@ function renderLog(stdout) {
     .join('\n');
 }
 
+/**
+ * Git for a caller that may look but not run commands.
+ *
+ * Git is a program launcher in disguise: a repository's config names commands
+ * it will run, `diff` reads any file on the disk once a path leaves the
+ * worktree, and a flag slipped into `ref` can write one. So the repository is
+ * found here rather than by git (which would also accept a plain folder
+ * dressed up as a bare one, or a repository above the granted folder), and
+ * nothing that is not a plain name gets through.
+ */
+function restrictedGit(cfg, p) {
+  if (Array.isArray(p.args) && p.args.length) {
+    throw new PolicyError('Extra git flags ("args") need the "shell" permission.');
+  }
+  if (p.ref !== undefined && p.ref !== null && (typeof p.ref !== 'string' || p.ref.startsWith('-'))) {
+    throw new PolicyError(`${JSON.stringify(p.ref)} is not a ref.`);
+  }
+  if (p.limit !== undefined && !Number.isInteger(p.limit)) throw new PolicyError('"limit" must be a whole number.');
+
+  const cwd = realPathOf(resolveSafePath(cfg, p.cwd ?? '.'));
+  for (const path of Array.isArray(p.paths) ? p.paths : []) resolveSafePath(cfg, resolve(cwd, String(path)));
+
+  const root = cfg.allowedRoots.map((r) => realPathOf(r)).find((r) => isInside(r, cwd));
+  for (let dir = cwd; ; dir = dirname(dir)) {
+    if (existsSync(join(dir, '.git'))) {
+      return { GIT_DIR: join(dir, '.git'), GIT_WORK_TREE: dir, GIT_OPTIONAL_LOCKS: '0' };
+    }
+    if (dir === root || dirname(dir) === dir) break;
+  }
+  throw new Error(`Not a git repository (within the granted folders): ${cwd}`);
+}
+
+/** Whether flags of the caller's make a change of an action that only looks. */
+function changesSomething(action, args) {
+  const given = (...flags) => args.some((a) => flags.some((f) => (/^-\w$/.test(f) ? /^-[a-zA-Z]+$/.test(a) && a.includes(f[1]) : a === f || a.startsWith(`${f}=`))));
+  if (args.some((a) => /^(-o|--output)/.test(a))) return true;
+  const isList = given('-l', '--list', '--contains', '--no-contains', '--merged', '--no-merged', '--points-at');
+  const names = args.some((a) => !a.startsWith('-'));
+  switch (action) {
+    case 'branches':
+      return given('-d', '-D', '-m', '-M', '-c', '-C', '-f', '-u', '-t', '--delete', '--move', '--copy', '--force', '--track', '--set-upstream-to', '--unset-upstream', '--edit-description', '--create-reflog') || (names && !isList);
+    case 'tags': return given('-d', '-a', '-s', '-u', '-f', '-m', '-F', '-e', '--delete', '--annotate', '--sign', '--force', '--message', '--file', '--local-user') || (names && !isList);
+    case 'remotes':
+    case 'config_get': return names || given('--unset', '--unset-all', '--add', '--replace-all', '--edit', '-e', '--remove-section', '--rename-section');
+    default: return false;
+  }
+}
+
 export function createHandlers({ cfg }) {
   async function git(p, args, { write = false, timeout } = {}) {
     const cwd = resolveSafePath(cfg, p.cwd ?? '.', { forWrite: write });
     // Respect the same policy gates as shell_exec: a git write IS a mutation.
-    if (write) assertCommandAllowed(cfg, `git ${args.join(' ')}`);
+    const command = { command: `git ${args.join(' ')}`, argv: ['git', ...args], cwd: p.cwd };
+    if (write) await mayRun(cfg, command);
+    // With flags of the caller's, looking can be something else: `branch -D`.
+    else if (p.args?.length) {
+      if (cfg.readOnly && changesSomething(p.action, p.args.map(String))) throw new PolicyError('Server is in readOnly mode; these flags could change something.');
+      await askAbout(cfg, { text: command.command, argv: command.argv, cwd: p.cwd });
+    }
 
     const run = await runArgv(cfg, {
       file: 'git',
       args,
       cwd,
       timeoutMs: p.timeout_ms ?? timeout ?? cfg.timeoutMs,
-      env: { GIT_TERMINAL_PROMPT: '0', GIT_PAGER: 'cat', LC_ALL: 'C' },
+      env: { GIT_TERMINAL_PROMPT: '0', GIT_PAGER: 'cat', LC_ALL: 'C', ...(cfg.restricted ? restrictedGit(cfg, p) : {}) },
     });
     if (run.error) throw new Error(run.error);
     return run;
@@ -391,7 +448,7 @@ export function createHandlers({ cfg }) {
         case 'apply': {
           if (!p.patch) throw new Error('apply needs "patch" (unified diff text)');
           const cwd = resolveSafePath(cfg, p.cwd ?? '.', { forWrite: true });
-          assertCommandAllowed(cfg, 'git apply');
+          await mayRun(cfg, { command: ['git apply', ...extra].join(' '), argv: ['git', 'apply', ...extra], cwd: p.cwd, stdin: p.patch });
           const run = await runArgv(cfg, {
             file: 'git',
             args: ['apply', '--verbose', ...extra],

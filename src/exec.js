@@ -4,9 +4,21 @@ import { spawn } from 'node:child_process';
 import process from 'node:process';
 import { existsSync, statSync } from 'node:fs';
 import { resolve as resolvePath, isAbsolute } from 'node:path';
+import { checkpoint, trackRun } from './running.js';
 import { buildInvocation, resolveShell } from './shells.js';
 
 const IS_WIN = process.platform === 'win32';
+/** What a session may say about itself. More than is kept of it (sessions.js). */
+const MAX_SAID = 16 * 1024 * 1024;
+const AS_BEFORE = 'the session is as it was before: the command was stopped';
+
+/**
+ * The environment of a child process. spawn() also passes on what an object
+ * inherits, so this one inherits nothing.
+ */
+function childEnv(cfg, extra) {
+  return Object.assign(Object.create(null), process.env, cfg.env, extra);
+}
 
 /**
  * A running (or finished) command. Buffers output so background jobs can be
@@ -133,6 +145,7 @@ function resolveCwd(cfg, cwd) {
  * finished result.
  */
 export function startCommand(cfg, opts) {
+  checkpoint();
   const {
     command,
     cwd,
@@ -145,10 +158,14 @@ export function startCommand(cfg, opts) {
     mode,
     name = null,
     keepStdinOpen = false,
+    // Start from the state of a session (sessions.js), and unless it is only to
+    // look at it, leave it as it is after the command.
+    session = null,
+    keepState = true,
   } = opts;
 
-  const shell = resolveShell(shellSpec ?? cfg.shell, cfg.shells);
-  const workDir = resolveCwd(cfg, cwd);
+  const shell = session ? session.shell : resolveShell(shellSpec ?? cfg.shell, cfg.shells);
+  const workDir = session ? session.folder(cwd) : resolveCwd(cfg, cwd);
   const timeout = timeoutMs === undefined || timeoutMs === null ? cfg.timeoutMs : timeoutMs;
 
   const run = new CommandRun({
@@ -165,13 +182,18 @@ export function startCommand(cfg, opts) {
   run.done = (async () => {
     let cleanup = () => {};
     try {
-      const inv = await buildInvocation(shell, command, { login: login ?? cfg.login, mode });
+      const inv = session
+        ? await session.prepare(command, { cwd, env: extraEnv, login })
+        : await buildInvocation(shell, command, { login: login ?? cfg.login, mode });
       cleanup = inv.cleanup;
+      // That took a moment, and until there is a process there is nothing to kill.
+      checkpoint();
 
       const child = spawn(inv.file, inv.args, {
         cwd: workDir,
-        env: { ...process.env, ...cfg.env, ...extraEnv },
-        stdio: ['pipe', 'pipe', 'pipe'],
+        env: inv.env ? Object.assign(Object.create(null), inv.env) : childEnv(cfg, extraEnv),
+        // The fourth is for what has become of the session.
+        stdio: ['pipe', 'pipe', 'pipe', ...(inv.pipe ? ['pipe'] : [])],
         detached: !IS_WIN, // own process group => killable as a tree
         windowsHide: true,
       });
@@ -182,6 +204,12 @@ export function startCommand(cfg, opts) {
       child.stderr.setEncoding('utf8');
       child.stdout.on('data', (d) => run._append('stdout', d));
       child.stderr.on('data', (d) => run._append('stderr', d));
+
+      const said = [];
+      let size = 0;
+      child.stdio[3]?.on('data', (d) => { size += d.length; if (size < MAX_SAID) said.push(d); });
+      child.stdio[3]?.on('error', () => {});
+      if (inv.pipe) child.on('exit', () => letGo(child.stdio[3], () => size, () => Buffer.concat(said.slice(-5)).subarray(-5).toString() === '\0end\0'));
 
       child.stdin.on('error', () => {}); // EPIPE when the child exits early
       if (stdin !== null && stdin !== undefined) child.stdin.write(stdin);
@@ -214,9 +242,13 @@ export function startCommand(cfg, opts) {
       });
       if (timer) clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
+      // Some shells still say it when they are told to stop, others do not. It
+      // does not count: how far the command has got is anybody's guess.
+      if (session && keepState && !run.error) run.note = run.timedOut || run.killed ? AS_BEFORE : inv.finish(Buffer.concat(said));
     } catch (err) {
       run.error = err.message;
     } finally {
+      if (session && keepState) run.session = { id: session.id, cwd: session.cwd };
       if (run.exitCode === undefined) run.exitCode = null;
       run._settle();
       await cleanup();
@@ -224,7 +256,26 @@ export function startCommand(cfg, opts) {
     return run;
   })();
 
-  return run;
+  return trackRun(run);
+}
+
+/**
+ * Close the pipe of a shell that is gone. Something it has left running may hold
+ * on to it, so nobody waits for the end of it: only until all of it is there, or
+ * nothing more comes. Where a lot is going on that can take a moment, so first
+ * what has arrived is read, and then it is looked at.
+ */
+export function letGo(pipe, sizeNow, isWhole) {
+  const since = Date.now();
+  let seen = -1;
+  const look = () => {
+    if (pipe.destroyed) return;
+    const size = sizeNow();
+    if (size === seen && (isWhole() || Date.now() - since > 250)) { pipe.destroy(); return; }
+    seen = size;
+    setTimeout(() => setImmediate(look), isWhole() ? 0 : 20).unref();
+  };
+  setImmediate(look);
 }
 
 /** Convenience: run to completion. */
@@ -269,6 +320,7 @@ export function describeRunFailure(run, what = 'the command') {
 }
 
 export function startArgv(cfg, opts) {
+  checkpoint();
   const {
     file,
     args = [],
@@ -301,7 +353,7 @@ export function startArgv(cfg, opts) {
     try {
       const child = spawn(file, args, {
         cwd: workDir,
-        env: { ...process.env, ...cfg.env, ...extraEnv },
+        env: childEnv(cfg, extraEnv),
         stdio: ['pipe', 'pipe', 'pipe'],
         detached: !IS_WIN,
         windowsHide: true,
@@ -353,7 +405,7 @@ export function startArgv(cfg, opts) {
     return run;
   })();
 
-  return run;
+  return trackRun(run);
 }
 
 export async function runArgv(cfg, opts) {

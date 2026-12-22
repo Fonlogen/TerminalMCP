@@ -7,10 +7,12 @@
 //   step.build.ok || vars.branch == "main"
 //   matches(prev.stdout, "^v[0-9]+") && len(steps) > 2
 
+import { tester } from './regex.js';
+
 const FUNCS = {
   contains: (h, n) => String(h ?? '').includes(String(n ?? '')),
   icontains: (h, n) => String(h ?? '').toLowerCase().includes(String(n ?? '').toLowerCase()),
-  matches: (s, re, flags) => new RegExp(String(re), typeof flags === 'string' ? flags : '').test(String(s ?? '')),
+  matches: (s, re, flags) => tester(new RegExp(String(re), typeof flags === 'string' ? flags : ''))(String(s ?? '')),
   empty: (v) => v === null || v === undefined || v === '' || (Array.isArray(v) && v.length === 0),
   len: (v) => (v === null || v === undefined ? 0 : Array.isArray(v) || typeof v === 'string' ? v.length : Object.keys(v).length),
   lower: (s) => String(s ?? '').toLowerCase(),
@@ -215,7 +217,7 @@ function evalNode(n, ctx) {
     case 'and': return truthy(evalNode(n.left, ctx)) ? truthy(evalNode(n.right, ctx)) : false;
     case 'or': return truthy(evalNode(n.left, ctx)) ? true : truthy(evalNode(n.right, ctx));
     case 'call': {
-      const fn = FUNCS[n.name];
+      const fn = Object.hasOwn(FUNCS, n.name) ? FUNCS[n.name] : null;
       if (!fn) {
         throw new Error(`Unknown function "${n.name}". Available: ${Object.keys(FUNCS).join(', ')}`);
       }
@@ -231,8 +233,8 @@ function evalNode(n, ctx) {
         case '<': return numOf(a) < numOf(b);
         case '>=': return numOf(a) >= numOf(b);
         case '<=': return numOf(a) <= numOf(b);
-        case '=~': return new RegExp(String(b)).test(String(a ?? ''));
-        case '!~': return !new RegExp(String(b)).test(String(a ?? ''));
+        case '=~': return tester(new RegExp(String(b)))(String(a ?? ''));
+        case '!~': return !tester(new RegExp(String(b)))(String(a ?? ''));
         default: throw new Error(`Unsupported operator ${n.op}`);
       }
     }

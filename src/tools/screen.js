@@ -16,6 +16,7 @@ import path from 'node:path';
 import { PolicyError, resolveSafePath } from '../guards.js';
 import { imageMime, imageSize, imageTokens, toImageContent } from '../image.js';
 import { truncateMiddle } from '../format.js';
+import { willReplace } from '../undo.js';
 import { capture, listDisplays, listWindows, probe, sessionType } from '../screen.js';
 import { saveBuffer } from '../browser.js';
 
@@ -150,7 +151,9 @@ export function createHandlers({ cfg }) {
             } else {
               const target =
                 a.path ?? path.join(cfg.screenshots?.dir ?? path.join(cfg.cwd, '.terminalmcp', 'shots'), `${stamp()}.png`);
-              saved = await saveBuffer(resolveSafePath(cfg, target, { forWrite: true }), shot.buf);
+              const abs = resolveSafePath(cfg, target, { forWrite: true });
+              await willReplace(abs);
+              saved = await saveBuffer(abs, shot.buf);
               lines.push(`saved ${saved} (${shot.buf.length} bytes, full resolution)`);
             }
           }

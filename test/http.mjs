@@ -14,6 +14,7 @@ import {
   installHint,
   parseTunnelUrl,
   tunnelFailureDetail,
+  tunnelIsUp,
 } from '../src/tunnel.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -119,7 +120,7 @@ function openSse(path, { headers = {}, port = PORT } = {}) {
 function startServer(extraArgs = [], port = PORT) {
   const proc = spawn(process.execPath, [ENTRY, '--http', '--host', HOST, '--port', String(port), ...extraArgs], {
     stdio: ['ignore', 'pipe', 'pipe'],
-    env: { ...process.env, TERMINALMCP_CONFIG: '/nonexistent-terminalmcp.json' },
+    env: { ...process.env, TERMINALMCP_CONFIG: '/nonexistent-terminalmcp.json', TERMINALMCP_HOME: '/nonexistent-terminalmcp-home' },
   });
   let stderr = '';
   proc.stderr.setEncoding('utf8');
@@ -156,7 +157,7 @@ async function main() {
     let r = await req('GET', '/health');
     check('GET /health returns ok', r.status === 200 && r.json?.status === 'ok', r.text.slice(0, 200));
     check('/health names the server', r.json?.name === 'terminalmcp', r.text.slice(0, 200));
-    check('/health lists the full toolset', r.json?.tools?.length === 31, JSON.stringify(r.json?.tools));
+    check('/health lists the full toolset', r.json?.tools?.length === 32, JSON.stringify(r.json?.tools));
     check('/health reports the tool groups', Array.isArray(r.json?.toolGroups) && r.json.toolGroups.includes('core'), JSON.stringify(r.json?.toolGroups));
     r = await req('GET', '/');
     check('GET / also serves info', r.status === 200 && r.json?.status === 'ok', String(r.status));
@@ -181,7 +182,7 @@ async function main() {
 
     // ------------------------------------------------------------ tools/list
     r = await req('POST', '/mcp', { headers: S, body: rpc(2, 'tools/list', {}) });
-    check('tools/list over HTTP works', r.json?.result?.tools?.length === 31, r.text.slice(0, 150));
+    check('tools/list over HTTP works', r.json?.result?.tools?.length === 32, r.text.slice(0, 150));
 
     // ------------------------------------------------------------ tools/call
     r = await req('POST', '/mcp', {
@@ -279,7 +280,38 @@ async function main() {
       headers: JSON_AND_SSE,
       body: rpc(12, 'initialize', { protocolVersion: '1999-01-01', capabilities: {}, clientInfo: { name: 'weird', version: '1' } }),
     });
-    check('an unknown protocol version falls back to the newest', r.json?.result?.protocolVersion === '2025-06-18', r.text.slice(0, 200));
+    check('an unknown protocol version falls back to the newest', r.json?.result?.protocolVersion === '2025-11-25', r.text.slice(0, 200));
+
+    // ------------------------------------------- 2026-07-28: no handshake
+    {
+      const V = '2026-07-28';
+      const meta = (version = V) => ({ 'io.modelcontextprotocol/protocolVersion': version, 'io.modelcontextprotocol/clientCapabilities': {} });
+      const send = (method, params = {}, { version = V, headers = {}, body } = {}) => req('POST', '/mcp', {
+        headers: { ...JSON_AND_SSE, 'MCP-Protocol-Version': version, 'Mcp-Method': method, ...(params.name ? { 'Mcp-Name': params.name } : {}), ...headers },
+        body: body ?? rpc(1, method, { ...params, _meta: meta(version) }),
+      });
+      let m = await send('server/discover');
+      check('server/discover says which versions there are', m.status === 200 && m.json?.result?.supportedVersions?.[0] === V && m.json.result.supportedVersions.includes('2025-06-18'), m.text.slice(0, 200));
+      check('...who is answering, and for how long that holds', m.json.result._meta['io.modelcontextprotocol/serverInfo'].name === 'terminalmcp' && m.json.result.ttlMs > 0 && m.json.result.cacheScope === 'public');
+      m = await send('tools/list');
+      check('tools can be listed without a handshake', m.json?.result?.tools?.length === 32 && m.json.result.resultType === 'complete' && m.json.result.cacheScope === 'private', m.text.slice(0, 120));
+      check('...and without a session', m.headers['mcp-session-id'] === undefined);
+      const run = { name: 'shell_exec', arguments: { command: 'echo stateless-ran' } };
+      m = await send('tools/call', run);
+      check('and called', m.status === 200 && m.json?.result?.resultType === 'complete' && m.json.result.content[0].text.includes('stateless-ran'), m.text.slice(0, 200));
+      m = await send('tools/call', run, { headers: { 'Mcp-Name': `=?base64?${Buffer.from('shell_exec').toString('base64')}?=` } });
+      check('a name may come in Base64', m.status === 200, m.text.slice(0, 200));
+      m = await send('tools/call', run, { headers: { 'Mcp-Name': 'file_read' } });
+      check('headers that say something else are refused, and nothing runs', m.status === 400 && m.json?.error?.code === -32020 && !m.text.includes('stateless-ran\n'), m.text.slice(0, 200));
+      m = await send('tools/call', run, { version: '1900-01-01' });
+      check('an unknown version is told the known ones', m.status === 400 && m.json?.error?.code === -32022 && m.json.error.data.supported.includes(V) && m.json.error.data.requested === '1900-01-01', m.text.slice(0, 200));
+      m = await send('no/such');
+      check('an unknown method is a 404', m.status === 404 && m.json?.error?.code === -32601, m.text.slice(0, 200));
+      m = await send('tools/list', {}, { body: rpc(1, 'tools/list', {}) });
+      check('the version in the header alone is not enough', m.status === 400 && m.json?.error?.code === -32602, `${m.status} ${m.text.slice(0, 200)}`);
+      m = await send('tools/list', {}, { body: [rpc(1, 'tools/list', { _meta: meta() })] });
+      check('there are no batches', m.status === 400 && m.json?.error?.code === -32600, m.text.slice(0, 200));
+    }
 
     // ---------------------------------------------------------------- errors
     r = await req('POST', '/mcp', { headers: S, body: '{not json' });
@@ -294,8 +326,10 @@ async function main() {
 
     // ------------------------------------------------------------------ CORS
     r = await req('OPTIONS', '/mcp', { headers: { Origin: 'http://example.com', 'Access-Control-Request-Method': 'POST' } });
+    check('a page from another site is refused', r.status === 403 && !r.headers['access-control-allow-origin'], `${r.status} ${JSON.stringify(r.headers['access-control-allow-origin'])}`);
+    r = await req('OPTIONS', '/mcp', { headers: { Origin: 'http://localhost:3000', 'Access-Control-Request-Method': 'POST' } });
     check('CORS preflight returns 204', r.status === 204, String(r.status));
-    check('CORS allows the origin', r.headers['access-control-allow-origin'] === 'http://example.com', JSON.stringify(r.headers['access-control-allow-origin']));
+    check('CORS allows a page on this machine', r.headers['access-control-allow-origin'] === 'http://localhost:3000', JSON.stringify(r.headers['access-control-allow-origin']));
     check('CORS exposes Mcp-Session-Id', /Mcp-Session-Id/i.test(r.headers['access-control-expose-headers'] || ''), String(r.headers['access-control-expose-headers']));
 
     // -------------------------------------------------- lenient vs strict id
@@ -373,6 +407,7 @@ async function main() {
         '2026-10-19T10:00:00Z INF |  https://brave-lemon-rally-pine.trycloudflare.com    |',
         '2026-10-19T10:00:00Z INF +------------------------------------------------------+',
       ].join('\n');
+      check('a named tunnel is up when its connection is registered', tunnelIsUp('INF Registered tunnel connection connIndex=0') && !tunnelIsUp('INF Starting tunnel'));
       check('the tunnel URL is found in the banner', parseTunnelUrl(banner) === 'https://brave-lemon-rally-pine.trycloudflare.com', String(parseTunnelUrl(banner)));
       check('a partial banner yields nothing rather than a guess', parseTunnelUrl('INF Requesting new quick Tunnel...') === null);
       check('an unrelated https URL is not mistaken for it', parseTunnelUrl('see https://developers.cloudflare.com/docs') === null);

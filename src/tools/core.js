@@ -8,7 +8,7 @@ import { runCommand } from '../exec.js';
 import { runBulk, renderBulk } from '../bulk.js';
 import { runToolBulk, renderToolBulk } from '../toolbulk.js';
 import { fileRead, fileWrite, fileEdit, fsList } from '../files.js';
-import { assertCommandAllowed } from '../guards.js';
+import { mayRun, mayType, runIn } from '../approve.js';
 import { detectAvailable, resolveShell } from '../shells.js';
 import { shapeOutput, renderResult, ms } from '../format.js';
 
@@ -17,6 +17,7 @@ const S = {
   cwd: { type: 'string', description: 'Working directory. Relative paths resolve against the server cwd. Default: server cwd.' },
   shell: { type: 'string', description: 'Override shell for this call: auto|bash|gitbash|zsh|fish|sh|cmd|powershell|pwsh|wsl, a configured name, or an absolute path.' },
   env: { type: 'object', additionalProperties: { type: 'string' }, description: 'Extra environment variables.' },
+  session: { type: 'string', description: 'Keep cd, variables, functions and aliases for the next command: "new" starts a session and returns its name, that name goes on with it. Without it every command gets a fresh shell.' },
   timeout: { type: 'integer', description: 'Kill the command (whole process tree) after this many ms. 0 = no limit.' },
   maxOut: { type: 'integer', description: 'Byte cap on returned output before middle-truncation. Lower it to save tokens.' },
 };
@@ -31,6 +32,7 @@ export const CORE_TOOLS = [
       type: 'object',
       properties: {
         command: S.command,
+        session: S.session,
         cwd: S.cwd,
         shell: S.shell,
         env: S.env,
@@ -55,6 +57,7 @@ export const CORE_TOOLS = [
       type: 'object',
       properties: {
         command: S.command,
+        session: { type: 'string', description: 'Name of a session to start from. It is not changed by the job.' },
         cwd: S.cwd,
         shell: S.shell,
         env: S.env,
@@ -113,6 +116,7 @@ export const CORE_TOOLS = [
             properties: {
               command: S.command,
               id: { type: 'string', description: 'Name for this step, referenced as step.<id> in later conditions. Default s1, s2, ...' },
+              session: { type: 'string', description: 'As for the run, for this step; "none" for a fresh shell.' },
               cwd: S.cwd,
               shell: S.shell,
               env: S.env,
@@ -332,20 +336,37 @@ export const CORE_TOOLS = [
 
 // ------------------------------------------------------------------ handlers
 
-export function createCoreHandlers({ cfg, jobs, vars = null, server = null }) {
+export function createCoreHandlers({ cfg, jobs, vars = null, sessions = null, server = null }) {
+  // A command is echoed back with its variables expanded; the secret ones must
+  // not come back with it.
+  const scrub = (text) => (vars ? vars.scrub(text) : text);
+
   return {
     async shell_exec(a) {
       requireString(a, 'command');
-      assertCommandAllowed(cfg, a.command);
-      const run = await runCommand(cfg, {
-        command: a.command,
-        cwd: a.cwd,
-        shell: a.shell,
-        env: a.env,
-        timeoutMs: a.timeout_ms,
-        stdin: a.stdin,
-        login: a.login,
-      });
+      const session = a.session ? sessions.take(a.session, { shell: a.shell }) : null;
+      const go = async () => {
+        const what = { command: a.command, shell: a.shell, cwd: a.cwd, env: a.env, stdin: a.stdin, login: a.login, session };
+        await mayRun(cfg, what);
+        return runIn(cfg, session, what, () => runCommand(cfg, {
+          command: a.command,
+          cwd: a.cwd,
+          shell: a.shell,
+          env: a.env,
+          timeoutMs: a.timeout_ms,
+          stdin: a.stdin,
+          login: a.login,
+          session,
+        }));
+      };
+      let run;
+      try {
+        run = await (session ? session.within(go) : go());
+      } catch (err) {
+        // One that has not come to anything.
+        if (a.session === 'new') sessions.drop(session);
+        throw err;
+      }
 
       let assigned = null;
       if (a.assign && vars) {
@@ -361,7 +382,9 @@ export function createCoreHandlers({ cfg, jobs, vars = null, server = null }) {
         return (
           `exit=${run.exitCode === null ? 'killed' : run.exitCode} ${ms(run.durationMs)}` +
           (run.timedOut ? ' TIMED_OUT' : '') +
+          (run.session ? ` session=${run.session.id} cwd=${run.session.cwd}` : '') +
           (run.error ? ` error: ${run.error}` : '') +
+          (run.note ? `\nnote: ${run.note}` : '') +
           (assigned ? `\n${assigned}` : '')
         );
       }
@@ -383,8 +406,15 @@ export function createCoreHandlers({ cfg, jobs, vars = null, server = null }) {
 
     async shell_exec_async(a) {
       requireString(a, 'command');
-      assertCommandAllowed(cfg, a.command);
+      if (a.session === 'new') throw new Error('A job starts from a session there is, and does not change it. session:"new" is for shell_exec and shell_bulk.');
+      // As it is now, or when what runs in it is done: what is asked about is
+      // what the job starts from, whatever is done in the session meanwhile.
+      const from = a.session ? sessions.take(a.session, { shell: a.shell }) : null;
+      const session = from && await from.within(() => from.copy());
+      await mayRun(cfg, { command: a.command, shell: a.shell, cwd: a.cwd, env: a.env, login: a.login, session });
       const job = jobs.start({
+        session,
+        keepState: false,
         command: a.command,
         cwd: a.cwd,
         shell: a.shell,
@@ -400,7 +430,7 @@ export function createCoreHandlers({ cfg, jobs, vars = null, server = null }) {
       return (
         `job_id=${job.id}${job.name ? ` name=${job.name}` : ''} pid=${r.pid ?? '?'} ` +
         `${r.running ? 'RUNNING' : `EXITED exit=${r.exitCode}`} shell=${r.shellName} cwd=${r.cwd}\n` +
-        `$ ${a.command}\n` +
+        `$ ${scrub(a.command)}\n` +
         (r.error ? `spawn error: ${r.error}\n` : '') +
         `Read with shell_job {action:"output", job_id:"${job.id}", wait_ms:5000}`
       );
@@ -419,7 +449,7 @@ export function createCoreHandlers({ cfg, jobs, vars = null, server = null }) {
             return (
               `${j.id}${j.name ? ` (${j.name})` : ''} ` +
               `${r.running ? 'RUNNING' : `exit=${r.exitCode}`} ${ms(r.durationMs)} ` +
-              `out=${r.combined.length}B pid=${r.pid ?? '?'} $ ${flat(j.run.command)}`
+              `out=${r.combined.length}B pid=${r.pid ?? '?'} $ ${flat(scrub(j.run.command))}`
             );
           })
           .join('\n');
@@ -442,6 +472,7 @@ export function createCoreHandlers({ cfg, jobs, vars = null, server = null }) {
         const job = jobs.get(a.job_id);
         if (a.data === undefined) throw new Error('action="write" needs "data"');
         if (!job.run.running) return `${a.job_id} already exited (exit=${job.run.exitCode}); nothing written.`;
+        await mayType(String(a.data), job);
         const ok = job.run.write(a.data);
         return ok
           ? `wrote ${a.data.length} chars to ${a.job_id} stdin`
@@ -486,15 +517,15 @@ export function createCoreHandlers({ cfg, jobs, vars = null, server = null }) {
     },
 
     async shell_bulk(a) {
-      const out = await runBulk(cfg, a, { store: vars });
-      return renderBulk(out);
+      const out = await runBulk(cfg, a, { store: vars, sessions });
+      return renderBulk({ ...out, scrub });
     },
 
     async tool_bulk(a) {
       if (!server) throw new Error('tool_bulk needs the server it runs in');
       const out = await runToolBulk(cfg, a, {
-        call: (tool, args) => server.invoke(tool, args, 'tool_bulk'),
-        known: (tool) => typeof server.handlers[tool] === 'function',
+        call: (tool, args, shown) => server.invoke(tool, args, 'tool_bulk', shown),
+        known: (tool) => Object.hasOwn(server.handlers, tool),
         store: vars,
       });
       return { text: renderToolBulk(out), images: out.images };
@@ -531,6 +562,7 @@ export function createCoreHandlers({ cfg, jobs, vars = null, server = null }) {
         `config file: ${cfg.configPath || '(none — using defaults)'}`,
         `guardrails: ${guards.length ? guards.join(' | ') : 'none (full access)'}`,
         `jobs: ${live.length} tracked, ${live.filter((j) => j.run.running).length} running`,
+        sessions?.list().length ? `sessions: ${sessions.list().map((s) => `${s.id} (${s.shell}, ${s.cwd}${s.busy ? ', busy' : ''})`).join('; ')}` : null,
         vars
           ? `variables: ${vars.list().length} set${cfg.varsFile ? ` (mirrored to ${cfg.varsFile})` : ''}` +
             `${vars.list().length ? ` — ${vars.list().map((v) => v.name).slice(0, 20).join(', ')}` : ''}`

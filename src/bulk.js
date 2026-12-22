@@ -3,7 +3,8 @@
 // MCP round-trip on it instead of one per command.
 
 import { runCommand } from './exec.js';
-import { mayRun } from './approve.js';
+import { SAME_CALL } from './approvals.js';
+import { mayRun, runIn } from './approve.js';
 import { evaluate, interpolate } from './expr.js';
 import { checkpoint, pause as sleep } from './running.js';
 import { envFor } from './tools/interpolate.js';
@@ -42,6 +43,19 @@ function okForStep(exitCode, expect) {
  * steps[i], so keep its shape stable.
  */
 export async function runBulk(cfg, params, { store = null, sessions = null } = {}) {
+  const used = new Map();
+  try {
+    return await runSteps(cfg, params, { store, sessions, used });
+  } finally {
+    for (const session of used.values()) {
+      session.held--;
+      // One that nothing was done in is not worth a name.
+      sessions.drop(session);
+    }
+  }
+}
+
+async function runSteps(cfg, params, { store, sessions, used }) {
   const {
     steps,
     cwd: baseCwd,
@@ -79,8 +93,9 @@ export async function runBulk(cfg, params, { store = null, sessions = null } = {
   // One for the whole run, if there is one. Its folder is where the last step has
   // left it, so the one given for the run is only where it begins.
   const shared = params.session ? sessions.take(params.session, { shell: baseShell }) : null;
-  const used = new Map();
-  let movedTo = baseCwd;
+  if (shared) { used.set(shared.id, shared); shared.held++; }
+  // Until a step has made something else of it.
+  const begins = shared?.at;
 
   const ctx = () => ({
     prev: results.length ? results[results.length - 1] : { exit: null, ok: true, stdout: '', stderr: '', skipped: false },
@@ -143,54 +158,51 @@ export async function runBulk(cfg, params, { store = null, sessions = null } = {
     const retry = spec.retry || {};
     const maxAttempts = Math.max(1, Math.floor(num(retry.count, 0)) + 1);
     let session = shared;
-    try {
-      if (spec.session !== undefined) session = !spec.session || spec.session === 'none' ? null : sessions.take(interpolate(String(spec.session), ctx(), { unresolved }), { shell: spec.shell });
-      if (session) {
-        if (spec.cwd === undefined) stepCwd = session === shared ? movedTo : undefined;
-        if (session === shared) movedTo = undefined;
-        used.set(session.id, session);
-      }
-    } catch (err) {
-      throw new Error(`steps[${i}] (${id}) ${err.message}`);
-    }
-    // Every try is asked for: a yes is for as many as were shown.
-    const allowed = (times) => mayRun(cfg, {
-      command, cwd: stepCwd, shell: spec.shell ?? baseShell, login: spec.login ?? baseLogin, env: { ...baseEnv, ...(spec.env || {}) }, stdin, times, session,
-    });
-    /** Asked and started without anything else in the same session in between. */
-    const launch = (times) => {
-      const go = async () => {
-        await allowed(times);
-        let launched;
+    let run = null;
+    let attempt = 0;
+    let ok = false;
+    /** The step with all its tries, with nothing else in the same session in between. */
+    const work = async () => {
+      // A second try starts from where the first one did.
+      const before = session?.at;
+      if (session === shared && shared && spec.cwd === undefined) stepCwd = begins && begins === shared.at ? baseCwd : undefined;
+      const what = { command, cwd: stepCwd, shell: spec.shell ?? baseShell, login: spec.login ?? baseLogin, env: { ...baseEnv, ...(spec.env || {}) }, stdin, session };
+      while (attempt < maxAttempts) {
+        attempt++;
+        if (attempt > 1) await sleep(num(retry.delay_ms, 500));
+        if (session && attempt > 1) session.at = before;
         try {
-          launched = await runCommand(cfg, {
-            command,
-            cwd: stepCwd,
-            shell: spec.shell ?? baseShell,
-            env: { ...baseEnv, ...(spec.env || {}) },
-            timeoutMs: spec.timeout_ms ?? baseTimeout,
-            login: spec.login ?? baseLogin,
-            stdin,
-            name: id,
-            session,
-          });
+          // Every try is asked for: a yes is for as many as were shown.
+          await mayRun(cfg, { ...what, times: maxAttempts - attempt + 1 });
+        } catch (err) {
+          if (attempt === 1) throw err;
+          run = launchFailure(command, stepCwd, err.message);
+          return;
+        }
+        try {
+          run = await runIn(cfg, session, what, () => runCommand(cfg, { ...what, timeoutMs: spec.timeout_ms ?? baseTimeout, name: id }));
         } catch (err) {
           // A bad shell name or a missing cwd throws before anything spawns.
           // Record it as this step's failure rather than discarding the results
           // of every step that already ran.
-          launched = launchFailure(command, stepCwd, err.message);
+          run = launchFailure(command, stepCwd, err.message);
         }
-        return launched;
-      };
-      return session ? session.within(go) : go();
+        ok = !run.error && okForStep(run.exitCode, spec.expect_exit);
+        if (ok) return;
+      }
     };
-    let firstRun;
     try {
-      firstRun = await launch(maxAttempts);
+      if (spec.session !== undefined) session = !spec.session || spec.session === 'none' ? null : sessions.take(interpolate(String(spec.session), ctx(), { unresolved }), { shell: spec.shell });
+      else if (shared && spec.shell !== undefined) sessions.take(shared.id, { shell: spec.shell });
+      if (session && spec.cwd === undefined) stepCwd = undefined;
+      if (session && !used.has(session.id)) { used.set(session.id, session); session.held++; }
+      await (session ? session.within(work) : work());
     } catch (err) {
       // Label policy refusals the same way single-tool errors are, so the
       // caller recognises "the operator forbade this" in either place.
-      const msg = err.name === 'PolicyError' ? `Policy: ${err.message}` : err.message;
+      let msg = err.name === 'PolicyError' ? `Policy: ${err.message}` : err.message;
+      // Once more from the start would be the steps before it twice.
+      if (session && results.some((r) => !r.skipped && !r.refused)) msg = msg.replace(SAME_CALL, `run this step by itself in session ${session.id}, and then those after it,`);
       const r = {
         index: i, id, command, skipped: false, refused: true, reason: msg,
         exit: null, ok: false, stdout: '', stderr: '', ms: 0, timedOut: false,
@@ -204,23 +216,6 @@ export async function runBulk(cfg, params, { store = null, sessions = null } = {
         break;
       }
       continue;
-    }
-
-    // --- run, with optional retries -------------------------------------
-    let run = null;
-    let attempt = 0;
-    let ok = false;
-
-    while (attempt < maxAttempts) {
-      attempt++;
-      try {
-        run = attempt === 1 ? firstRun : await launch(maxAttempts - attempt + 1);
-      } catch (err) {
-        run = launchFailure(command, stepCwd, err.message);
-      }
-      ok = !run.error && okForStep(run.exitCode, spec.expect_exit);
-      if (ok || attempt >= maxAttempts) break;
-      await sleep(num(retry.delay_ms, 500));
     }
 
     const capture = spec.capture ?? baseCapture;
@@ -288,11 +283,9 @@ export async function runBulk(cfg, params, { store = null, sessions = null } = {
     }
   }
 
-  // One that nothing was done in is not worth a name.
-  if (params.session === 'new') sessions.drop(shared);
   return {
     results,
-    sessions: [...used.values()].filter((x) => x.state).map((x) => ({ id: x.id, cwd: x.cwd })),
+    sessions: [...used.values()].filter((x) => x.state && sessions.has(x.id)).map((x) => ({ id: x.id, cwd: x.cwd })),
     vars,
     storeErrors,
     unresolved,

@@ -8,8 +8,10 @@ import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { assertCommandAllowed, isOwnFile, overlaps, realPathOf } from './guards.js';
-import { gateOf } from './running.js';
+import { markAfter, topOf } from './approvals.js';
+import { currentCall, gateOf } from './running.js';
 import { resolveShell } from './shells.js';
+import { quote } from './shellstate.js';
 
 /** The shell a line goes to, as [program, ...flags] the way it is started. Null when there is no such shell: then nothing runs either. */
 function shellOf(cfg, spec) {
@@ -22,14 +24,50 @@ function shellOf(cfg, spec) {
 }
 
 /** A command as it is asked about: with everything that decides what it does. */
-const lineFor = (cfg, { command, shell, login, cwd, env, stdin, times, session = null }) => (session ? {
-  // In a session it is the session that has the folder, and variables and
-  // functions that mean something in the line.
-  text: command, shell: [session.shell.command, ...session.shell.argFlags], shellName: session.spec, login: !session.state && (login ?? cfg.login),
-  cwd: session.folder(cwd), env: { ...session.namesIn(`${command}\n${stdin ?? ''}`), ...env }, defined: session.definedIn(`${command}\n${stdin ?? ''}`), stdin, times,
-} : {
+const lineFor = (cfg, { command, shell, login, cwd, env, stdin, times, session = null }) => (session ? inSession(cfg, session, { command, login, cwd, env, stdin, times }) : {
   text: command, shell: shellOf(cfg, shell), shellName: shell, login: login ?? cfg.login, cwd, env, stdin, times,
 });
+
+// What a call has done in a session so far, for a run that has been asked about
+// as a whole: a yes for its third step is one for what the first two make of the
+// session, and for nothing that somebody else has done to it meanwhile.
+const done = new WeakMap();
+
+/** What stands for the session: how it is, or what this call has done to it. */
+function markOf(session) {
+  const last = done.get(topOf(currentCall()) ?? session)?.get(session.id);
+  return last && last.at === session.at ? last.mark : session.digest();
+}
+
+/** In a session it is the session that has the folder, and variables and functions that mean something in the line. */
+function inSession(cfg, session, { command, login, cwd, env, stdin, times }, { mark = markOf(session), chain = null, isLater = false } = {}) {
+  const about = session.about(`${command}\n${stdin ?? ''}`);
+  const given = Object.entries(env ?? {}).map(([k, v]) => [k, String(v)]);
+  return {
+    text: command, shell: [session.shell.command, ...session.shell.argFlags], shellName: session.spec, login: !session.state && !isLater && (login ?? cfg.login),
+    // Where it is, and how it has been said: the one is shown, the other counts.
+    cwd: isLater ? session.cwd : session.folder(cwd), goTo: cwd, env, stdin, times,
+    state: chain ? mark : session.digest(), mark, chain, isLater, ...about,
+    vars: [...about.vars.filter(([n]) => !given.some(([k]) => k === n)), ...given],
+    values: { ...about.values, ...Object.fromEntries(given) },
+    isPlain: about.isPlain && !given.length,
+  };
+}
+
+/**
+ * Run a command in a session, and remember that this call has. Only when it went
+ * well: after a `cd` that did not, the next step is not where it was going to be.
+ */
+export async function runIn(cfg, session, what, run) {
+  const top = topOf(currentCall());
+  const thing = session && top && isAsking() ? inSession(cfg, session, what) : null;
+  const out = await run();
+  if (thing && out.exitCode === 0 && !out.note && !out.error) {
+    if (!done.has(top)) done.set(top, new Map());
+    done.get(top).set(session.id, { at: session.at, mark: markAfter(thing) });
+  }
+  return out;
+}
 
 /**
  * May this command run? By the rules first, then by the owner. With `argv` no
@@ -74,6 +112,11 @@ export async function mayDo(text, kind, why, args = null) {
 }
 
 const listOf = (value) => (Array.isArray(value) ? value : []);
+/** Whether something of it is filled in at the time. */
+const isLater = (v) => (v && typeof v === 'object' ? Object.values(v).some(isLater) : typeof v === 'string' && v.includes('${'));
+
+/** Steps in a session as the one script that they are. */
+const scriptOf = (session) => (things) => things.map((t) => `${typeof t.goTo === 'string' ? `cd ${session.carrier === 'unix' || session.carrier === 'fish' ? quote(t.goTo) : `"${t.goTo}"`}\n` : ''}${t.text}`).join('\n');
 
 /**
  * The commands in a call that can be read off its arguments, so that a bulk run
@@ -81,21 +124,49 @@ const listOf = (value) => (Array.isArray(value) ? value : []);
  * is asked about then. They have to come out as they will at the start itself,
  * or they are asked about twice.
  */
-export function commandsIn(tool, args, cfg) {
+export function commandsIn(tool, args, cfg, sessions = null, chains = new Map()) {
   if (!args || typeof args !== 'object') return [];
-  // What a session has to offer by then is only known by then.
-  const line = (a) => (typeof a?.command === 'string' && a.command && (!a.session || a.session === 'none') ? [lineFor(cfg, a)] : []);
+  const line = (a) => {
+    if (typeof a?.command !== 'string' || !a.command) return [];
+    if (!a.session || a.session === 'none') return isLater(a) ? [] : [lineFor(cfg, a)];
+    return inChain(a);
+  };
+  /**
+   * The steps in one session, each with what those before it will have made of
+   * it. Where one of them is only known later, so is what comes after it.
+   */
+  const inChain = (a) => {
+    const key = a.session === 'new' ? a.isShared ? args : {} : a.session;
+    if (!chains.has(key)) {
+      const session = typeof a.session === 'string' && !isLater(a.session) ? sessions?.peek(a.session, { shell: a.shell }) : null;
+      chains.set(key, session ? { session, mark: session.digest(), chain: { script: scriptOf(session) }, isLater: false } : null);
+    }
+    const c = chains.get(key);
+    if (!c) return [];
+    if (isLater(a)) { chains.set(key, null); return []; }
+    let thing;
+    try { thing = inSession(cfg, c.session, a, c); } catch { chains.set(key, null); return []; }
+    c.mark = markAfter(thing);
+    c.isLater = true;
+    return [thing];
+  };
   // Each try is one time.
   const tries = (retry) => Math.max(1, (Number.isFinite(Number(retry?.count)) ? Math.floor(Number(retry.count)) : 0) + 1);
   switch (tool) {
     case 'shell_exec': return line(args);
     case 'shell_exec_async': return line({ ...args, stdin: undefined });
-    case 'shell_bulk':
+    case 'shell_bulk': {
+      // The folder for the whole run is where its session begins (bulk.js).
+      let hasBegun = false;
       return listOf(args.steps).flatMap((raw) => {
         const s = typeof raw === 'string' ? { command: raw } : raw ?? {};
-        return line({ ...s, cwd: s.cwd !== undefined ? s.cwd : args.cwd, shell: s.shell ?? args.shell, login: s.login ?? args.login, env: { ...args.env, ...s.env }, times: tries(s.retry), session: s.session !== undefined ? s.session : args.session });
+        const isShared = s.session === undefined && Boolean(args.session);
+        const cwd = s.cwd !== undefined ? s.cwd : (isShared && hasBegun) || (s.session && s.session !== 'none') ? undefined : args.cwd;
+        if (isShared) hasBegun = true;
+        return line({ ...s, cwd, shell: s.shell ?? args.shell, login: s.login ?? args.login, env: { ...args.env, ...s.env }, times: tries(s.retry), session: isShared ? args.session : s.session, isShared });
       });
-    case 'tool_bulk': return listOf(args.steps).flatMap((s) => commandsIn(s?.tool, s?.args, cfg).map((c) => ({ ...c, times: (c.times ?? 1) * tries(s.retry) })));
+    }
+    case 'tool_bulk': return listOf(args.steps).flatMap((s) => commandsIn(s?.tool, s?.args, cfg, sessions, chains).map((c) => ({ ...c, times: (c.times ?? 1) * tries(s.retry) })));
     case 'git': return gitIn(args);
     default: return [];
   }

@@ -571,20 +571,23 @@ const HOME_NAME = /^(~|\$\{?HOME\}?|%USERPROFILE%|\$env:USERPROFILE|\$\{?USERPRO
  * [program, ...flags]; `stdin` is what is typed into it, `typed` says that the
  * line itself is, into who knows what. `isOwn` says of a path, from the folder
  * where this runs, whether it leads to one of our own files; `exists` whether
- * there is anything. `defined` has the functions and aliases there are.
+ * there is anything.
+ *
+ * `defined` has the functions and aliases that the line can come to call, and
+ * `values` the variables it names, where there are such from before.
  */
 export function dangersOf(command, {
-  shell = null, stdin = null, typed = false, defined = {}, isOwn = () => false, exists = () => false, windows = process.platform === 'win32',
+  shell = null, stdin = null, typed = false, defined = {}, values = {}, isOwn = () => false, exists = () => false, windows = process.platform === 'win32',
 } = {}) {
   const out = new Map();
   const found = (kind, why) => { if (!out.has(kind)) out.set(kind, why); };
   const ctx = {
-    found, windows, depth: 0, isOwn, exists, defined: defined ?? {},
+    found, windows, depth: 0, isOwn, exists, defined: defined ?? {}, within: 0,
     // What was downloaded in this very line, to see it being run.
     fetched: new Set(),
     // Where `cd` has led so far; `lost` when that cannot be told.
     place: { dirs: ['.'], lost: false },
-    left: { programs: MAX_PROGRAMS, inside: 0 },
+    left: { programs: MAX_PROGRAMS, inside: 0, seen: new Set() },
   };
   const input = stdin === null || stdin === undefined ? null : String(stdin);
   const length = (Array.isArray(command) ? command.join(' ') : String(command)).length + (input?.length ?? 0);
@@ -594,7 +597,8 @@ export function dangersOf(command, {
     if (input !== null) for (const c of commands) if (!c.from) c.input ??= input;
     lookAt(commands, { ...ctx, windows: win });
   };
-  if (length > MAX_LENGTH) found('remote', 'is too long to be looked through');
+  const bodies = Object.values(ctx.defined).map((d) => String(d.body));
+  if (length + bodies.reduce((n, b) => n + b.length, 0) > MAX_LENGTH * (bodies.length ? 4 : 1)) found('remote', 'is too long to be looked through');
   else if (Array.isArray(command)) lookAt([{ words: command.map(wordOf), from: null, input }], ctx);
   else if (shell) {
     const name = nameOf(wordOf(shell[0]));
@@ -611,8 +615,25 @@ export function dangersOf(command, {
       if (FLUSH.test(command)) found('data', 'empties a database');
     }
   }
+  if (Object.keys(ctx.defined).length + Object.keys(values).length && length <= MAX_LENGTH) {
+    const win = windows || ['cmd', ...POWERSHELLS].includes(nameOf(wordOf(shell?.[0] ?? '')));
+    const known = Object.fromEntries(Object.entries(values).map(([k, v]) => [win ? k.toLowerCase() : k, v]));
+    // With what is known of it already. Next to how it is written, not instead.
+    const filled = (text) => text.replace(/\$\{(\w+)\}|\$(?:env:)?(\w+)|%(\w+)%/gi, (all, a, b, c) => { const n = win ? (a ?? b ?? c).toLowerCase() : a ?? b ?? c; return Object.hasOwn(known, n) ? known[n] : all; });
+    const text = String(command);
+    if (filled(text) !== text) line(filled(text), win);
+    // Each for itself: whether, and with what, it is called does not always show.
+    for (const [name, { body }] of Object.entries(ctx.defined)) {
+      const { [name]: _, ...others } = ctx.defined;
+      for (const t of new Set([String(body), filled(String(body))])) lookAt(takeApart(t, { windows: win }), { ...ctx, windows: win, defined: others });
+    }
+  }
   return [...out].map(([kind, why]) => ({ kind, why }));
 }
+
+/** What stands for the arguments of a function in it: all of them, or one. */
+const ALL_OF_THEM = /^(\$[@*]|\$\{[@*]\}|\$argv|\$args|@args)$/i;
+const ONE_OF_THEM = /^\$(?:\{([1-9])(?::?-)?\}|([1-9])|argv\[([1-9])\])$/;
 
 /** A program in another language, on its own. */
 const code = (text, ctx) => inCode(text, ctx.found, (t) => lookAt(takeApart(t, { windows: false }), { ...ctx, depth: ctx.depth + 1 }), (argv) => lookAt([{ words: argv.map(wordOf), from: null, input: null }], { ...ctx, depth: ctx.depth + 1 }));
@@ -658,23 +679,42 @@ function lookAt(commands, ctx) {
     // What is only printed is not gone for; where it is printed to is.
     aboutUs([...(args.length && /^(echo|printf|write-output|write-host)$/.test(nameOf(args[0])) ? args.slice(0, 1) : args), ...files], ctx);
 
+    /**
+     * A function or an alias from before, with what it is given here. What it is
+     * called may be the name of a program, and that is looked at all the same:
+     * most of these go on to call it, and `command git` always does.
+     */
+    const standsFor = ([first, ...rest]) => {
+      const name = first && Object.keys(ctx.defined).find((n) => n === first.text || (windows && n.toLowerCase() === first.text.toLowerCase()));
+      if (!name || ctx.within > 3) return;
+      const { body, isAlias } = ctx.defined[name];
+      const what = `${name} ${rest.map((w) => w.text).join(' ')}`;
+      if (left.seen.has(what)) return;
+      left.seen.add(what);
+      const inner = takeApart(body, { windows });
+      if (isAlias && inner.length) inner.at(-1).words.push(...rest);
+      else {
+        for (const c of inner) {
+          c.words = c.words.flatMap((w) => {
+            if (ALL_OF_THEM.test(w.text)) return rest;
+            const n = ONE_OF_THEM.exec(w.text);
+            return n ? rest.slice((n[1] ?? n[2] ?? n[3]) - 1, n[1] ?? n[2] ?? n[3]) : [w];
+          });
+        }
+      }
+      // Not inside itself, where `ls` in `alias ls='ls -l'` is the program again.
+      const { [name]: _, ...others } = ctx.defined;
+      lookAt(inner, { ...ctx, depth: depth + 1, within: ctx.within + 1, defined: others });
+    };
     const simple = (list) => {
       // A line can be built so that it comes to more than there are stars.
       if (--left.programs < 0 || left.inside > 60) { found('remote', 'is too tangled to be looked through'); return; }
+      // Before anything is taken off: `env` can be one as well.
+      standsFor(list.slice(Math.max(0, list.findIndex((w) => !w.isVariable))));
       const { rest, line } = unwrap(list, found, windows);
       if (line !== undefined) { deeper(line); return; }
       if (!rest.length) return;
-      // A function or an alias of the session: it is what it stands for. Not
-      // inside itself, where `ls` in `alias ls='ls -l'` is the program again.
-      const { text: name } = rest[0];
-      if (Object.hasOwn(ctx.defined, name)) {
-        const { body, isAlias } = ctx.defined[name];
-        const { [name]: _, ...others } = ctx.defined;
-        const inner = takeApart(body, { windows });
-        if (isAlias && inner.length) inner.at(-1).words.push(...rest.slice(1));
-        lookAt(inner, { ...ctx, depth: depth + 1, defined: others });
-        return;
-      }
+      if (rest[0] !== list[0]) standsFor(rest);
       if (DOWNLOADERS.has(nameOf(rest[0]))) for (const file of [...into, ...savedBy(rest)]) ctx.fetched.add(posix.normalize(file));
       left.inside++;
       try { one(rest, { ...ctx, from, given, deeper, simple, called: command.called }); } finally { left.inside--; }

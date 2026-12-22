@@ -165,8 +165,7 @@ export class ToolView {
       await mayDo(`${name} ${summarise(args)}`, 'self', 'goes for the settings and keys of TerminalMCP', args);
     }
     if (call.parent || !Array.isArray(args?.steps)) return;
-    const later = (v) => (v && typeof v === 'object' ? Object.values(v).some(later) : typeof v === 'string' && v.includes('${'));
-    const things = commandsIn(name, args, this.cfg).filter((c) => ![c.text, c.cwd, c.stdin, c.env].some(later));
+    const things = commandsIn(name, args, this.cfg, this.sessions);
     if (things.length) await call.gate.check(things, { ahead: true });
   }
 

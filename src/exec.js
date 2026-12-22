@@ -10,6 +10,7 @@ import { buildInvocation, resolveShell } from './shells.js';
 const IS_WIN = process.platform === 'win32';
 /** What a session may say about itself. More than is kept of it (sessions.js). */
 const MAX_SAID = 16 * 1024 * 1024;
+const AS_BEFORE = 'the session is as it was before: the command was stopped';
 
 /**
  * The environment of a child process. spawn() also passes on what an object
@@ -243,7 +244,9 @@ export function startCommand(cfg, opts) {
       });
       if (timer) clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
-      if (session && keepState && !run.error) run.note = inv.finish(Buffer.concat(said));
+      // Some shells still say it when they are told to stop, others do not. It
+      // does not count: how far the command has got is anybody's guess.
+      if (session && keepState && !run.error) run.note = run.timedOut || run.killed ? AS_BEFORE : inv.finish(Buffer.concat(said));
     } catch (err) {
       run.error = err.message;
     } finally {

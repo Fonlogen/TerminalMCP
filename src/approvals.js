@@ -36,7 +36,7 @@ import { isOwnFile, ownFileFinder, realPathOf } from './guards.js';
 import { resolveSecret } from './plugins.js';
 import { tester } from './regex.js';
 import { PolicyError } from './policy.js';
-import { currentCall, haltReason } from './running.js';
+import { currentCall, haltReason, isGone } from './running.js';
 import { visible } from './undo.js';
 
 export const CHANNELS = ['panel', 'telegram'];
@@ -166,24 +166,65 @@ export function judge(things, rules, { home, from }) {
     const input = args ? JSON.stringify(args) : thing.stdin === undefined || thing.stdin === null ? null : String(thing.stdin);
     const vars = Object.entries(env ?? {}).map(([k, v]) => [k, String(v)]).sort(([a], [b]) => (a < b ? -1 : 1));
     const dir = job?.cwd ?? resolve(from, typeof cwd === 'string' ? cwd : '.');
-    const id = hash([text, same(argv), dir, same(shell), Boolean(login), vars, Object.entries(thing.defined ?? {}), input, Boolean(typed), same(job?.id), same(thing.into), same(given?.kind)]);
+    // In a session, everything that is in it: what of that a command makes use
+    // of cannot be told for certain. `mark` is the same for a step of a run that
+    // was asked about before the steps ahead of it had been done.
+    const step = thing.state ? stepOf(thing) : null;
+    const id = step ? hash([thing.state, step]) : hash([text, same(argv), dir, same(shell), Boolean(login), vars, input, Boolean(typed), same(job?.id), same(thing.into), same(given?.kind)]);
+    const planned = step && thing.mark !== thing.state ? hash([thing.mark, step]) : null;
     if (out.has(id)) { out.get(id).times += times; continue; }
-    const found = given ? [given] : dangersOf(argv ?? text, { shell, stdin: input, typed, defined: thing.defined, isOwn: (path) => isOwn(resolve(dir, path)), exists: (path) => existsSync(resolve(dir, path)) });
+    const found = given ? [given] : dangersOf(argv ?? text, { shell, stdin: input, typed, defined: thing.defined, values: thing.values, isOwn: (path) => isOwn(resolve(dir, path)), exists: (path) => existsSync(resolve(dir, path)) });
     if (typeof cwd === 'string' && cwd && isOwnFile(home, realPathOf(dir))) found.push({ kind: 'self', why: 'runs in the folder where TerminalMCP keeps its settings and keys' });
     let kept = found.filter((d) => rules.kinds.includes(d.kind));
     let own = rules.ask.some((p) => matches(p, text, true) || (input !== null && matches(p, input, true)));
     // The owner's word, for the whole of it — except for what that word is kept in.
-    if (input === null && rules.allow.some((p) => matches(`^(?:${p})$`, text, false))) {
+    // It is about what these words usually mean.
+    const isUsual = thing.state ? thing.isPlain : !vars.some(([k]) => DECIDES.test(k));
+    if (input === null && isUsual && rules.allow.some((p) => matches(`^(?:${p})$`, text, false))) {
       kept = kept.filter((d) => d.kind === 'self');
       own = false;
     }
-    if (!kept.length && !own) continue;
-    out.set(id, { id, thing, dir, input, vars, times, own, kinds: kept.map((d) => d.kind), why: [...new Set([...kept.map((d) => d.why), ...(own ? ['is on your own list'] : [])])] });
+    if (!kept.length && !own && !thing.chain) continue;
+    out.set(id, { id, planned, thing, dir, input, vars: thing.vars ?? vars, times, own, kinds: kept.map((d) => d.kind), why: [...new Set([...kept.map((d) => d.why), ...(own ? ['is on your own list'] : [])])] });
+  }
+  // The steps that follow each other in a session are one thing: what one of
+  // them does depends on those before it. So all of them are shown, or none.
+  const chains = new Map();
+  for (const d of out.values()) if (d.thing.chain) chains.set(d.thing.chain, [...chains.get(d.thing.chain) ?? [], d]);
+  for (const [chain, steps] of chains) {
+    const whole = chain.script(steps.map((d) => d.thing));
+    const more = dangersOf(whole, { shell: steps[0].thing.shell, isOwn: (path) => isOwn(resolve(steps[0].dir, path)), exists: (path) => existsSync(resolve(steps[0].dir, path)) }).filter((d) => rules.kinds.includes(d.kind) && !steps.some((s) => s.kinds.includes(d.kind)));
+    const last = steps.at(-1);
+    // What only shows when they are looked at together. A step on the owner's
+    // list of what is always fine is not fine because of it.
+    if (steps.length > 1 && more.length && !steps.every((s) => s.thing.isPlain && rules.allow.some((p) => matches(`^(?:${p})$`, s.thing.text, false)))) {
+      last.kinds.push(...more.map((d) => d.kind));
+      last.why.push(...more.map((d) => d.why));
+    }
+    if (!steps.some((d) => d.why.length)) { for (const d of steps) out.delete(d.id); continue; }
+    const covers = [...new Set(steps.flatMap((d) => d.kinds))];
+    for (const d of steps) { d.covers = covers; if (!d.why.length) d.why.push('is part of the same run'); }
   }
   return [...out.values()];
 }
 
+/** A command as such, in whatever state it finds the session. */
+const stepOf = ({ text, goTo, env = {}, stdin, login }) => hash([text, same(goTo), Object.entries(env).map(([k, v]) => [k, String(v)]).sort(([a], [b]) => (a < b ? -1 : 1)), stdin === undefined || stdin === null ? null : String(stdin), Boolean(login)]);
+/** What stands for a session after this has been done in it. */
+export const markAfter = (thing) => hash(['then', thing.mark, stepOf(thing)]);
+
+/** What the client is told to do. A step of a longer run says something else (bulk.js). */
+export const SAME_CALL = 'make the very same call again';
+
+/** With one of these, the words of a command are not what they usually are. */
+const DECIDES = /^(PATH|PATHEXT|CDPATH|IFS|HOME|USERPROFILE|ENV|BASH_ENV|ZDOTDIR|NODE_OPTIONS|(LD|DYLD|GIT|NPM_CONFIG)_\w+)$/i;
+
 const SECRET_NAME = /KEY|TOKEN|SECRET|PASS|CREDENTIAL|PRIVATE|COOKIE|DSN|AUTH(?!OR)/i;
+/**
+ * Whether a variable of a session is not to be shown. Nobody has said that it is
+ * a secret, so by its name; but COMPASS_DIR is none, and a place never is.
+ */
+const isSecret = (name, value) => value.length >= 8 && /(^|_|[a-z](?=[A-Z]))(KEY|TOKEN|SECRET|PASS(WORD|WD|PHRASE)?|PWD|CREDENTIALS?|COOKIE|DSN)$/i.test(name) && !/^(~|\.{0,2}[\\/]|[a-zA-Z]:[\\/])|[*?]/.test(value);
 
 /** The environment has secrets of its own, and `${env.NAME}` puts them into commands. */
 function withoutSecrets(text) {
@@ -219,11 +260,10 @@ export function present(dangers, { scrub = (t) => t, from }) {
     text: asWritten(safe(thing.text)),
     why,
     times,
-    cwd: thing.into ? null : oneLine(safe(dir ?? from)),
+    cwd: thing.into ? null : `${thing.isLater ? 'wherever the steps before it have led, from ' : ''}${oneLine(safe(dir ?? from))}`,
     shell: thing.shellName || thing.login ? oneLine(`${typeof thing.shellName === 'object' ? JSON.stringify(safe(thing.shellName)) : safe(thing.shellName ?? 'usual one')}${thing.login ? ', as a login shell' : ''}`) : null,
-    // Where the name says that it is one, nobody has to have said so as well.
-    env: vars.length ? vars.map(([k, v]) => (v.length >= 8 && SECRET_NAME.test(k) ? `${oneLine(k)}=<hidden>` : oneLine(safe(`${k}=${v}`)))).join('\n') : null,
-    uses: Object.keys(thing.defined ?? {}).length ? asWritten(safe(Object.entries(thing.defined).map(([n, d]) => (d.isAlias ? `alias ${n}='${d.body}'` : d.body.trim())).join('\n'))) : null,
+    env: vars.length ? vars.map(([k, v]) => (v === null ? `${oneLine(k)} is not set` : thing.state && isSecret(k, v) ? `${oneLine(k)}=<hidden, ${v.length} characters>` : oneLine(safe(`${k}=${v}`)))).join('\n') : null,
+    uses: asWritten(safe([...(thing.options ?? []), ...Object.entries(thing.defined ?? {}).map(([n, d]) => (d.isAlias ? `alias ${n}='${d.body}'` : d.body.trim()))].join('\n'))) || null,
     input: input === null || input === '' ? null : asWritten(thing.args ? JSON.stringify(safe(thing.args), null, 2) : safe(input)),
     ...(thing.inputIs ? { inputIs: thing.inputIs } : {}),
     into: thing.job ? oneLine(safe(`${thing.job.name}: ${thing.job.command}`)) : thing.into ?? null,
@@ -246,8 +286,10 @@ export class Allowed {
     if (!has) return dangers;
     const since = lastBlock(this.home) ?? 0;
     return dangers.filter((d) => {
-      const entry = has.get(d.id);
+      const entry = (d.planned && has.get(d.planned)) || has.get(d.id);
       if (!entry || entry.at <= since || entry.left < 1) return true;
+      // It has turned out to be more than was said when they were asked.
+      if (entry.covers && d.kinds.some((k) => !entry.covers.includes(k))) return true;
       entry.left--;
       return false;
     });
@@ -258,7 +300,7 @@ export class Allowed {
     if (!top) return;
     if (!this.calls.has(top)) this.calls.set(top, new Map());
     const has = this.calls.get(top);
-    for (const d of dangers) if (d.times > spent) has.set(d.id, { at: Date.now(), left: (has.get(d.id)?.left ?? 0) + d.times - spent });
+    for (const d of dangers) if (d.times > spent) has.set(d.id, { at: Date.now(), covers: d.covers ?? null, left: (has.get(d.id)?.left ?? 0) + d.times - spent });
   }
 }
 
@@ -626,7 +668,7 @@ export class Approvals {
     ].filter(Boolean);
     throw new PolicyError(
       `Not run yet: this needs the approval of the owner${this._about(q)}, who has not answered. They can do so ${ways.join(' or ')}. ` +
-      'Tell them what you want to do and why. Once they have agreed, make the very same call again within 10 minutes and it goes through. ' +
+      `Tell them what you want to do and why. Once they have agreed, ${SAME_CALL} within 10 minutes and it goes through. ` +
       `Do not look for a way around it.${q.kinds.includes('delete') ? ' Deleting with fs_op is not asked about, because it can be undone.' : ''}`,
     );
   }
@@ -848,10 +890,4 @@ export class Approvals {
     // One that nobody has closed, since whoever asked has crashed.
     if (!done && cb.message && ID_RE.test(id) && !this._read(id)) await telegram(bot, 'editMessageReplyMarkup', { chat_id: bot.chat, message_id: cb.message.message_id }).catch(() => {});
   }
-}
-
-/** Whether the client has hung up, or taken the call back. */
-export function isGone(call) {
-  for (let c = call; c; c = c.parent) if (c.gone) return true;
-  return false;
 }

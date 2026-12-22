@@ -56,6 +56,12 @@ export function hangUp(call) {
   call.hangUp?.();
 }
 
+/** Whether the client has hung up, or taken the call back. */
+export function isGone(call = currentCall()) {
+  for (let c = call; c; c = c.parent) if (c.gone) return true;
+  return false;
+}
+
 /** Why the current work has to end here, or null. */
 export function haltReason(call = currentCall()) {
   if (blockedSince() !== null) return blockedMessage();

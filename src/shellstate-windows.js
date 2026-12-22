@@ -13,20 +13,25 @@ export const psPipe =
 export const psFile = (path) => `(${psQuote(path)}, $false, (New-Object System.Text.UTF8Encoding $false))`;
 
 export const power = {
-  before: (state, command) => JSON.stringify({ state: state?.script ?? null, command }),
+  /** `env` has the variables that are too large to be handed over as such. */
+  before: (state, command, env = {}) => JSON.stringify({ state: state?.script ?? null, command, env }),
 
   /** The script around it. `out` says where to write what has become of the state. */
   wrap: (chunks, out) => `
 $ErrorActionPreference = 'Continue'
 $__tmcp = (${chunks.map((c) => `$env:${c}`).join(' + ')}) | ConvertFrom-Json
 Remove-Item ${chunks.map((c) => `Env:${c}`).join(', ')} -ErrorAction SilentlyContinue
-$__tmcp_known = @{}; Get-Variable -Scope 0 | ForEach-Object { $__tmcp_known[$_.Name] = $true }; $__tmcp_known.Remove('ErrorActionPreference')
+$__tmcp_start = $null
+if (-not $__tmcp.state) { $__tmcp_start = @{}; Get-ChildItem Env: | ForEach-Object { $__tmcp_start[$_.Name] = $_.Value } }
+$__tmcp_known = @{}; Get-Variable -Scope 0 | ForEach-Object { $__tmcp_known[$_.Name] = $(if ($_.Value -is [string] -or $_.Value -is [ValueType]) { "=$($_.Value)" } else { $true }) }; $__tmcp_known.Remove('ErrorActionPreference')
+$__tmcp_lost = @()
+foreach ($__tmcp_k in $__tmcp.env.PSObject.Properties) { Set-Item -LiteralPath "Env:$($__tmcp_k.Name)" -Value $__tmcp_k.Value }
 $__tmcp_functions = @{}; Get-ChildItem Function: | ForEach-Object { $__tmcp_functions[$_.Name] = "$($_.Definition)" }
 $__tmcp_aliases = @{}; Get-Alias | ForEach-Object { $__tmcp_aliases[$_.Name] = $_.Definition }
 if ($__tmcp.state) {
   $__tmcp_s = [System.Management.Automation.PSSerializer]::Deserialize($__tmcp.state)
   foreach ($__tmcp_k in @($__tmcp_s.variables.Keys)) { Set-Variable -Name $__tmcp_k -Value $__tmcp_s.variables[$__tmcp_k] -ErrorAction SilentlyContinue }
-  foreach ($__tmcp_k in @($__tmcp_s.functions.Keys)) { Set-Item -LiteralPath "Function:script:$__tmcp_k" -Value ([scriptblock]::Create($__tmcp_s.functions[$__tmcp_k])) }
+  foreach ($__tmcp_k in @($__tmcp_s.functions.Keys)) { try { Set-Item -LiteralPath "Function:script:$__tmcp_k" -Value ([scriptblock]::Create($__tmcp_s.functions[$__tmcp_k])) -ErrorAction Stop } catch { $__tmcp_lost += $__tmcp_k } }
   foreach ($__tmcp_k in @($__tmcp_s.aliases.Keys)) { Set-Alias -Name $__tmcp_k -Value $__tmcp_s.aliases[$__tmcp_k] -Scope Script -Force -ErrorAction SilentlyContinue }
   Remove-Variable __tmcp_s, __tmcp_k -ErrorAction SilentlyContinue
 }
@@ -38,18 +43,21 @@ try { $__tmcp_run = [scriptblock]::Create($__tmcp.command) } catch {
 }
 try { . $__tmcp_run } finally {
   if ($null -eq $__tmcp_code) { $__tmcp_code = $global:LASTEXITCODE }
-  $__tmcp_v = @{}; $__tmcp_shown = @{}
+  $__tmcp_v = @{}; $__tmcp_shown = @{}; $__tmcp_l = @{}
   foreach ($__tmcp_x in Get-Variable -Scope 0) {
-    if ($__tmcp_known[$__tmcp_x.Name] -or $__tmcp_x.Options -match 'ReadOnly|Constant') { continue }
-    if ($__tmcp_x.Name -match '^(__tmcp.*|args|input|this|_|PSItem|Matches|foreach|switch|MyInvocation|PSBoundParameters|PSCommandPath|PSScriptRoot|LASTEXITCODE|StackTrace)$') { continue }
+    $__tmcp_k = $__tmcp_known[$__tmcp_x.Name]
+    # What was there at the start is the shell's, unless it is another now.
+    if ($__tmcp_x.Options -match 'ReadOnly|Constant' -or ($null -ne $__tmcp_k -and ($__tmcp_k -is [bool] -or $__tmcp_k -ceq "=$($__tmcp_x.Value)"))) { continue }
+    if ($__tmcp_x.Name -match '^(__tmcp.*|args|input|this|_|PSItem|Matches|foreach|switch|MyInvocation|PSBoundParameters|PSCommandPath|PSScriptRoot|LASTEXITCODE|StackTrace|\\?|\\^|\\$)$') { continue }
     $__tmcp_v[$__tmcp_x.Name] = $__tmcp_x.Value
     if ($__tmcp_x.Value -is [string] -or $__tmcp_x.Value -is [ValueType]) { $__tmcp_shown[$__tmcp_x.Name] = "$($__tmcp_x.Value)" }
+    elseif ($__tmcp_x.Value -is [System.Collections.IEnumerable]) { try { $__tmcp_l[$__tmcp_x.Name] = ConvertTo-Json -InputObject $__tmcp_x.Value -Compress -Depth 2 -WarningAction SilentlyContinue } catch { } }
   }
   $__tmcp_f = @{}; Get-ChildItem Function: | Where-Object { $__tmcp_functions[$_.Name] -ne "$($_.Definition)" } | ForEach-Object { $__tmcp_f[$_.Name] = "$($_.Definition)" }
   $__tmcp_a = @{}; Get-Alias | Where-Object { $__tmcp_aliases[$_.Name] -ne $_.Definition } | ForEach-Object { $__tmcp_a[$_.Name] = $_.Definition }
   $__tmcp_e = @{}; Get-ChildItem Env: | ForEach-Object { $__tmcp_e[$_.Name] = $_.Value }
   $__tmcp_out = @{
-    cwd = (Get-Location -PSProvider FileSystem).ProviderPath; variables = $__tmcp_shown; functions = $__tmcp_f; aliases = $__tmcp_a; env = $__tmcp_e
+    cwd = (Get-Location -PSProvider FileSystem).ProviderPath; variables = $__tmcp_shown; lists = $__tmcp_l; functions = $__tmcp_f; aliases = $__tmcp_a; env = $__tmcp_e; lost = @($__tmcp_lost); base = $__tmcp_start
     script = [System.Management.Automation.PSSerializer]::Serialize(@{ variables = $__tmcp_v; functions = $__tmcp_f; aliases = $__tmcp_a }, 3)
   } | ConvertTo-Json -Depth 4 -Compress
   $__tmcp_w = New-Object System.IO.StreamWriter ${out}
@@ -64,13 +72,21 @@ if ($null -eq $__tmcp_code) { exit 0 } else { exit $__tmcp_code }
       kind: 'powershell',
       cwd: data.cwd,
       env: data.env ?? {},
-      variables: { ...data.env, ...data.variables },
+      variables: { ...data.env, ...data.variables, ...Object.fromEntries(Object.entries(data.lists ?? {}).map(([n, v]) => [n, inOrder(v)])) },
       functions: data.functions ?? {},
       aliases: Object.fromEntries(Object.entries(data.aliases ?? {})),
       script: data.script,
+      lost: data.lost ?? [],
+      ...(data.base ? { base: { variables: data.base, functions: {}, aliases: {}, settings: [], options: [] } } : {}),
     };
   },
 };
+
+/** The tables of PowerShell are in another order every time it runs. */
+function inOrder(json) {
+  const sort = (v) => (Array.isArray(v) ? v.map(sort) : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, x]) => [k, sort(x)])) : v);
+  try { return JSON.stringify(sort(JSON.parse(json))); } catch { return json; }
+}
 
 export const cmd = {
   /** `script` is the command as a file, `out` where the environment and the folder go. */

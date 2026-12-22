@@ -8,7 +8,7 @@ import { runCommand } from '../exec.js';
 import { runBulk, renderBulk } from '../bulk.js';
 import { runToolBulk, renderToolBulk } from '../toolbulk.js';
 import { fileRead, fileWrite, fileEdit, fsList } from '../files.js';
-import { mayRun, mayType } from '../approve.js';
+import { mayRun, mayType, runIn } from '../approve.js';
 import { detectAvailable, resolveShell } from '../shells.js';
 import { shapeOutput, renderResult, ms } from '../format.js';
 
@@ -346,8 +346,9 @@ export function createCoreHandlers({ cfg, jobs, vars = null, sessions = null, se
       requireString(a, 'command');
       const session = a.session ? sessions.take(a.session, { shell: a.shell }) : null;
       const go = async () => {
-        await mayRun(cfg, { command: a.command, shell: a.shell, cwd: a.cwd, env: a.env, stdin: a.stdin, login: a.login, session });
-        return runCommand(cfg, {
+        const what = { command: a.command, shell: a.shell, cwd: a.cwd, env: a.env, stdin: a.stdin, login: a.login, session };
+        await mayRun(cfg, what);
+        return runIn(cfg, session, what, () => runCommand(cfg, {
           command: a.command,
           cwd: a.cwd,
           shell: a.shell,
@@ -356,7 +357,7 @@ export function createCoreHandlers({ cfg, jobs, vars = null, sessions = null, se
           stdin: a.stdin,
           login: a.login,
           session,
-        });
+        }));
       };
       let run;
       try {
@@ -406,7 +407,10 @@ export function createCoreHandlers({ cfg, jobs, vars = null, sessions = null, se
     async shell_exec_async(a) {
       requireString(a, 'command');
       if (a.session === 'new') throw new Error('A job starts from a session there is, and does not change it. session:"new" is for shell_exec and shell_bulk.');
-      const session = a.session ? sessions.take(a.session, { shell: a.shell }) : null;
+      // As it is now, or when what runs in it is done: what is asked about is
+      // what the job starts from, whatever is done in the session meanwhile.
+      const from = a.session ? sessions.take(a.session, { shell: a.shell }) : null;
+      const session = from && await from.within(() => from.copy());
       await mayRun(cfg, { command: a.command, shell: a.shell, cwd: a.cwd, env: a.env, login: a.login, session });
       const job = jobs.start({
         session,

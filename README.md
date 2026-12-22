@@ -12,7 +12,7 @@ fraction of the tokens a naive tool server burns.
 
 [![Node](https://img.shields.io/badge/node-%E2%89%A5%2018-5FA04E?logo=node.js&logoColor=white)](https://nodejs.org)
 [![Dependencies](https://img.shields.io/badge/dependencies-0-success)](package.json)
-[![Tests](https://img.shields.io/badge/tests-1910%20assertions-success)](test)
+[![Tests](https://img.shields.io/badge/tests-1939%20assertions-success)](test)
 [![MCP](https://img.shields.io/badge/MCP-stdio%20%2B%20HTTP-635BFF)](https://modelcontextprotocol.io)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-informational)](#compatibility)
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
@@ -479,17 +479,27 @@ or a step, and a background job can start from one.
 
 - **There is no process behind it.** Every command is one of its own that is given
   the state and hands it back. So a time limit, the stop button or a crash end a
-  command and not the session, `stdin` works, and nothing has to be closed.
+  command and not the session, `stdin` works, and nothing has to be closed. A
+  command that is stopped leaves the session as it was before.
+- `cwd` and `env` of a call stay in the session, like a `cd` and an `export`. What
+  does not stay: traps, `set --`, `ulimit`.
 - **Names are given, not chosen.** `"new"` returns one. A name that is not known is
   an error: after a restart, a command must not run in the wrong folder with none
   of its variables.
-- One command at a time; a second one waits. What is running in the background
-  goes on, but `jobs` and `fg` do not know about it.
-- They are in memory only, one account does not see those of another, and they
-  end with the server or after a day without use. `shell_info` and the panel list
-  them.
-- With [approvals](#asking-you-first), you are shown the folder, the variables and
-  the functions that the command will find there.
+- One command at a time; a second one waits. Two bulk runs in one session take
+  turns, step by step, as two people would at one keyboard. What is running in
+  the background goes on, but `jobs` and `fg` do not know about it.
+- They are kept in memory only, and one account does not see those of another. They
+  end with the server, after a day without use, or when there are more than 20 (8
+  for an account of a hub): then the one unused the longest goes. `shell_info` and
+  the panel list them. (On Windows the state passes through a file in a private
+  folder, deleted at once.)
+- With [approvals](#asking-you-first), you are shown the folder and what the session
+  has changed that matters to the command: variables, functions, options. **A yes
+  is for the session as it is**; any change to it is another question. The steps of
+  a bulk run in a session are asked about together, before the first. What you
+  always `allow` counts as long as nothing in the session gives these words
+  another meaning.
 
 ### `vars` — always on
 
@@ -1151,6 +1161,8 @@ the end of `setup`.
   and to come back. Your yes still counts if it comes within 10 minutes: the very
   same call then goes through, once. A yes is for what you were shown. Another
   folder, shell or variable is another question, and so is one more try than it said.
+  In a [shell session](#shell-sessions-cd-and-variables-that-stay) it is for the
+  session as it is at that moment.
 - **Deleting with `fs_op` is not asked about**, because it can be undone. When it
   cannot — undo is off, the folder is too large, the disk is full — it is.
 - `--kinds delete,git` asks about those only. `ask` and `allow` in
@@ -1687,7 +1699,7 @@ quietly disappear:
 ## Testing
 
 ```bash
-npm test                 # 1910 assertions
+npm test                 # 1939 assertions
 npm run test:smoke       # stdio protocol, exec, jobs, bulk, files, profiles (102)
 npm run test:guards      # guardrails: readOnly, allowedRoots, deny*         (14)
 npm run test:tools       # extended tools: search, git, fs, archive, bulk   (172)
@@ -1703,7 +1715,7 @@ npm run test:panel       # the panel, the stop button, the service           (93
 npm run test:hub         # several machines, a bad line, a hub gone bad       (121)
 npm run test:undo        # every file tool there and back, random runs of them (134)
 npm run test:approvals   # 970 commands, the questions, Telegram, a hub       (248)
-npm run test:sessions    # what stays from one command to the next, per shell  (55 with all of them installed)
+npm run test:sessions    # what stays from one command to the next, per shell  (84 with all of them installed)
 ```
 
 The tests spawn the **real server** and speak MCP to it — over stdio for the

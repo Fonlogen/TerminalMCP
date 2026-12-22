@@ -25,11 +25,11 @@ export class ToolView {
     this.levels = principal ? expandLevels(principal.levels) : LEVELS;
     const trusted = this.levels.includes('shell');
 
-    this.cfg = trusted ? cfg : restrictConfig(cfg, { folders: principal.folders, privateDirs });
+    this.cfg = trusted ? cfg : restrictConfig(cfg, { folders: principal.folders, writable: principal.writable, privateDirs });
     // A client without `shell` gets a corner of its own, even among clients of
     // the same person. Otherwise it could read what the stronger ones keep in
     // variables or, worse, change one that ends up in a command they run.
-    const corner = trusted ? workspace : workspace.corner(JSON.stringify([this.levels, this.cfg.allowedRoots]));
+    const corner = trusted ? workspace : workspace.corner(JSON.stringify([this.levels, this.cfg.allowedRoots, this.cfg.writeRoots]));
     this.owner = corner.owner;
     this.jobs = corner.jobs;
     this.vars = corner.vars;

@@ -18,7 +18,7 @@ import { createServer } from 'node:http';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
 import process from 'node:process';
-import { LEVELS, LEVEL_LABELS } from '../access.js';
+import { LEVELS, labelOf } from '../access.js';
 import { providerInfo } from '../auth/providers.js';
 import { PROVIDER_NAMES } from '../auth/store.js';
 import { blockedSince, setBlocked } from '../block.js';
@@ -176,7 +176,7 @@ function settingsForPage(store) {
     }),
     people: s?.people ?? [],
     orgs: s?.orgs ?? [],
-    levels: LEVELS.map((name) => ({ name, label: LEVEL_LABELS[name] })),
+    levels: LEVELS.map((name) => ({ name, label: labelOf(name, store.hub) })),
     file: store.settingsFile,
     isHub: store.hub,
     localUrl: store.localUrl,
@@ -190,7 +190,7 @@ function settingsForPage(store) {
  * about it that this module cannot know.
  */
 export async function startPanel({
-  store, server = null, machines = null, status = () => ({}), port = PANEL_PORT, log = () => {}, restart = null, fetch: fetchImpl,
+  store, server = null, machines = null, status = () => ({}), port = PANEL_PORT, httpPort = null, log = () => {}, restart = null, fetch: fetchImpl,
 }) {
   const key = panelKey(store);
   const usedTickets = new Map();
@@ -232,6 +232,7 @@ export async function startPanel({
       blockedSince: blockedSince(),
       configured: settings !== null,
       required: settings?.enabled ?? false,
+      localUrl: `${store.localUrl}/mcp`,
       people: [...people],
       calls: monitor?.running() ?? [],
       jobs: jobs(),
@@ -368,7 +369,7 @@ export async function startPanel({
       }
       if (req.method === 'POST' && path === '/api/enter') { send(res, 200, enter((await readJson(req)).ticket)); return; }
       if (!path.startsWith('/api/')) throw new Problem(404, 'Not found.');
-      if (!isIn(req)) throw new Problem(401, 'Open the panel again with "terminalmcp panel".');
+      if (!isIn(req)) throw new Problem(401, `Open the panel again with "${store.command} panel".`);
 
       if (req.method === 'GET' && path === '/api/state') { send(res, 200, state()); return; }
       if (req.method === 'GET' && path === '/api/settings') { send(res, 200, settingsForPage(store)); return; }
@@ -398,7 +399,7 @@ export async function startPanel({
   ownHosts = new Set([`127.0.0.1:${actual}`, `localhost:${actual}`]);
   http.on('error', (err) => log(`panel: ${err.message}`));
 
-  const info = { id, pid: process.pid, panelPort: actual, startedAt: Date.now(), cwd: process.cwd(), server: Boolean(server) };
+  const info = { id, pid: process.pid, panelPort: actual, startedAt: Date.now(), cwd: process.cwd(), server: Boolean(server), httpPort };
   mkdirSync(runDir(store.home), { recursive: true, mode: 0o700 });
   const file = join(runDir(store.home), `${process.pid}.json`);
   writeFileSync(file, JSON.stringify(info), { mode: 0o600 });

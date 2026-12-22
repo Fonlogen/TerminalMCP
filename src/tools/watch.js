@@ -213,8 +213,8 @@ export function createHandlers({ cfg, owner = null }) {
 }
 
 /** Called on shutdown so watchers do not hold the process open. */
-export function stopAllWatchers(before = Infinity) {
-  const old = [...all.values()].filter((w) => w.startedAt <= before);
+export function stopAllWatchers(before = Infinity, whose = () => true) {
+  const old = [...all.values()].filter((w) => w.startedAt <= before && whose(w.owner ?? ''));
   for (const entry of old) stopWatcher(entry);
   return old.length;
 }

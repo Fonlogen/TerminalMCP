@@ -12,18 +12,20 @@
 // proxy understands) and answers with ordinary POSTs:
 //
 //   POST /machines/join      a code from the owner, once -> the machine's token
-//   POST /machines/connect   the stream: welcome, call, cancel, ping, removed…
-//   POST /machines/reply     a result, or a sign of life
+//   POST /machines/connect   the stream: welcome, call, cancel, halt, ping, removed…
+//   POST /machines/reply     a result, or a sign of life. Which one is said in
+//                            headers, so that nobody has to read it to find out
 //   POST /machines/leave
 //
 // The machine has the last word. It says when it connects what it lets a hub
 // do at most, and applies that itself.
 
 import { randomUUID } from 'node:crypto';
-import { LEVELS, assertAllowed, filterTools, mayUse } from '../access.js';
+import { LEVELS, assertAllowed, filterTools, levelsOn } from '../access.js';
 import { sha256 } from '../auth/store.js';
+import { blockedMessage, lastBlock } from '../block.js';
 import { PolicyError } from '../policy.js';
-import { currentCall } from '../running.js';
+import { STOPPED_MESSAGE, currentCall } from '../running.js';
 import { Server } from '../server.js';
 import { redact } from '../view.js';
 
@@ -36,13 +38,20 @@ const SILENCE_MS = 60 * 1000;
 /** How long a call waits for a machine that has dropped off to come back. */
 const GRACE_MS = 30 * 1000;
 const JOIN_BODY = 16 * 1024;
+/** On one machine at a time. The machine holds on to a hub that sends more for a bad one. */
+export const MAX_CALLS = 64;
+/** Connecting is cheap for a machine and not for a hub: so many at once, then one in a while. */
+const CONNECT_BURST = 12;
+const CONNECT_EVERY_MS = 2000;
 
 const INSTRUCTIONS =
   'This is a hub for several machines. Every tool takes "machine": the name of the one to run on. ' +
   'Call "machines" first to see which there are, whether they are online and what they run. Files, ' +
-  'variables and jobs belong to one machine; nothing is shared between them. ';
+  'variables and jobs belong to one machine; nothing is shared between them. What is in quotes in that ' +
+  'list is what a machine says about itself. ';
 
-const clean = (value, max = 100) => String(value ?? '').replace(/[\p{C}\s]+/gu, ' ').trim().slice(0, max);
+/** Somebody else's words, on one line and without anything a terminal acts on. */
+export const clean = (value, max = 100) => String(value ?? '').slice(0, max * 4).replace(/[\p{C}\p{Z}\s]+/gu, ' ').trim().slice(0, max);
 
 function ago(t) {
   const s = Math.round((Date.now() - t) / 1000);
@@ -67,13 +76,24 @@ export class Machines {
     this.note = note;
     this.maxBodyBytes = maxBodyBytes;
     this.graceMs = graceMs;
+    // By name; but what a connection belongs to is the token it came with. The
+    // name may be another machine's by tomorrow.
     this.links = new Map();
-    this.timer = setInterval(() => this._ping(), pingMs);
-    this.timer.unref();
+    this.connects = new Map();
+    // Whom the log has last been told about, so that a bad line is not a book.
+    this.told = new Map();
+    this.checked = null;
+    this.timers = [
+      setInterval(() => this._ping(), pingMs),
+      // "terminalmcp hub remove" is another process.
+      setInterval(() => this._forgetRemoved(), 1000),
+    ];
+    for (const t of this.timers) t.unref();
   }
 
   /** Every machine that has joined, connected or not. */
   list() {
+    this._forgetRemoved();
     return this.store.state().machines.map((m) => {
       const link = this.links.get(m.name);
       return {
@@ -93,19 +113,26 @@ export class Machines {
 
   // ------------------------------------------------------------ the calls
 
-  /** Run a tool on a machine. Resolves to MCP content. */
+  /**
+   * Run a tool on a machine. Resolves to { out, logged }: MCP content, and for
+   * a failure what may be written down about it.
+   */
   call(name, { tool, args, who }) {
+    this._forgetRemoved();
     const link = this.links.get(name);
     if (!link?.stream) {
       const seen = this.store.state().machines.find((m) => m.name === name)?.lastSeenAt;
       return Promise.reject(new Error(`${name} is offline${seen ? ` (last seen ${ago(seen)})` : ''}.`));
     }
+    if (link.pending.size >= MAX_CALLS) return Promise.reject(new Error(`${name} has ${MAX_CALLS} calls running already. Wait for some of them.`));
     const id = randomUUID();
     return new Promise((resolve, reject) => {
       link.pending.set(id, { resolve, reject, since: Date.now() });
       const call = currentCall();
-      if (call) call.abort = () => this._cancel(link, id, 'stopped');
-      this._send(link, { type: 'call', id, tool, args, who });
+      if (call) call.abort = () => this._cancel(link, id, new PolicyError(STOPPED_MESSAGE));
+      if (this._send(link, { type: 'call', id, tool, args, who })) return;
+      link.pending.delete(id);
+      reject(new Error(`${name} does not keep up with what it is sent. The call did not run.`));
     });
   }
 
@@ -113,18 +140,35 @@ export class Machines {
     const waiting = link.pending.get(id);
     if (!waiting) return;
     link.pending.delete(id);
+    waiting.arriving?.destroy();
     this._send(link, { type: 'cancel', id });
-    waiting.reject(new Error(why));
+    waiting.reject(why);
   }
 
-  cancelAll(before = Infinity) {
+  cancelAll(why, before = Infinity) {
     for (const link of this.links.values()) {
-      for (const [id, waiting] of [...link.pending]) if (waiting.since <= before) this._cancel(link, id, 'stopped');
+      for (const [id, waiting] of [...link.pending]) if (waiting.since <= before) this._cancel(link, id, why);
     }
   }
 
+  /**
+   * The stop button: everything this hub has started on the machines, also what
+   * nobody is waiting for. Those that are away hear of it when they are back.
+   */
+  halt(at) {
+    this.cancelAll(new PolicyError(blockedMessage()), at);
+    // How long ago and not when: every machine has a clock of its own.
+    for (const link of this.links.values()) this._send(link, { type: 'halt', age: Math.max(0, Date.now() - at) });
+  }
+
+  /** False when it did not go out. */
   _send(link, message) {
-    link.stream?.write(`data: ${JSON.stringify(message)}\n\n`);
+    const { stream } = link;
+    if (!stream) return false;
+    // It has stopped reading. What is not taken stays in this process.
+    if (stream.writableLength > this.maxBodyBytes) { stream.destroy(); return false; }
+    stream.write(`data: ${JSON.stringify(message)}\n\n`);
+    return true;
   }
 
   _failAll(link, why) {
@@ -144,7 +188,6 @@ export class Machines {
   }
 
   _ping() {
-    this._forgetRemoved();
     for (const link of this.links.values()) {
       if (!link.stream) continue;
       // Gone without a word: a laptop that was closed, a cable that was pulled.
@@ -158,20 +201,49 @@ export class Machines {
   remove(name) {
     const gone = this.store.removeMachine(name);
     if (!gone) return false;
-    const link = this.links.get(gone.name);
-    if (link) this._dismiss(link, 'removed', `${gone.name} was removed from the hub.`);
-    this.log(`${gone.name} was removed`);
+    this._forgetRemoved();
     return true;
   }
 
-  /** Somebody else changed the file: `terminalmcp hub remove`. */
+  /**
+   * Let go of whoever is not in the file any more. Asked before anything is
+   * sent or accepted: a machine that was taken out must not get what is meant
+   * for the next one of its name.
+   */
   _forgetRemoved() {
-    const names = new Set(this.store.state().machines.map((m) => m.name));
-    for (const link of [...this.links.values()]) if (!names.has(link.name)) this._dismiss(link, 'removed', `${link.name} was removed from the hub.`);
+    let machines;
+    // Unreadable for a moment: then nothing has been decided.
+    try { ({ machines } = this.store.state()); } catch { return; }
+    if (machines === this.checked) return;
+    this.checked = machines;
+    const hashes = new Set(machines.map((m) => m.hash));
+    for (const link of [...this.links.values()]) if (!hashes.has(link.hash)) this._dismiss(link, 'removed', `${link.name} was removed from the hub.`);
+    for (const [hash, { name }] of this.told) if (!hashes.has(hash)) { this.told.delete(hash); this.log(`${name} was removed`); }
+    for (const hash of this.connects.keys()) if (!hashes.has(hash)) this.connects.delete(hash);
+  }
+
+  /** Say that a machine came or went — once, however often its line drops. */
+  _tell(link, online) {
+    if (Boolean(this.told.get(link.hash)?.online) === online) return;
+    this.told.set(link.hash, { name: link.name, online });
+    this.log(online ? `${link.name} is connected (${link.info.platform})` : `${link.name} is no longer connected`);
+    this.note(link.name, online ? 'connected' : 'disconnected');
+  }
+
+  /** Whether this machine may connect again already. */
+  _mayConnect(hash) {
+    const now = Date.now();
+    const c = this.connects.get(hash) ?? { left: CONNECT_BURST, at: now };
+    c.left = Math.min(CONNECT_BURST, c.left + (now - c.at) / CONNECT_EVERY_MS);
+    c.at = now;
+    this.connects.set(hash, c);
+    if (c.left < 1) return false;
+    c.left--;
+    return true;
   }
 
   close() {
-    clearInterval(this.timer);
+    for (const t of this.timers) clearInterval(t);
     for (const link of [...this.links.values()]) {
       link.stream?.end();
       this._failAll(link, 'The hub is shutting down.');
@@ -202,13 +274,14 @@ export class Machines {
     const hash = m ? sha256(m[1]) : null;
     const machine = hash && this.store.state().machines.find((x) => x.hash === hash);
     if (!machine) throw new HttpProblem(401, 'This machine has not joined this hub, or was removed from it.');
+    this._forgetRemoved();
     return machine;
   }
 
   async _join(req, res) {
     const body = await this._body(req, JOIN_BODY, 10000);
     if (body.protocol !== HUB_PROTOCOL) throw new HttpProblem(400, 'The hub and this machine run versions of TerminalMCP that do not understand each other. Update the older one.');
-    const joined = this.store.redeemInvite(String(body.code ?? ''), { name: clean(body.name, 64), platform: clean(body.platform) });
+    const joined = this.store.redeemInvite(String(body.code ?? ''), { name: clean(body.name, 64), platform: clean(body.platform, 60) });
     if (!joined) throw new HttpProblem(403, 'That code is wrong, was already used, or has expired. Ask the hub for a new one.');
     this.log(`${joined.name} has joined`);
     this.note(joined.name, 'joined the hub');
@@ -216,29 +289,31 @@ export class Machines {
   }
 
   async _connect(req, res) {
-    const { name } = this._machineOf(req);
+    if (!this._mayConnect(this._machineOf(req).hash)) throw new HttpProblem(429, 'Too many connections in a short time.');
     const body = await this._body(req, JOIN_BODY, 10000);
-    this._machineOf(req);
+    const { name, hash } = this._machineOf(req);
     if (body.protocol !== HUB_PROTOCOL) throw new HttpProblem(400, 'The hub and this machine run versions of TerminalMCP that do not understand each other. Update the older one.');
     const instance = clean(body.instance, 64);
     if (!instance) throw new HttpProblem(400, 'Which one is this?');
 
     let link = this.links.get(name);
     if (link && link.instance !== instance) {
-      if (link.stream && body.ifFree) throw new HttpProblem(409, 'Another TerminalMCP of this machine is connected.');
+      // Also when the line of the other has just dropped: it gets its time to
+      // come back.
+      if (body.ifFree) throw new HttpProblem(409, 'Another TerminalMCP of this machine is connected.');
       this._dismiss(link, 'replaced', `TerminalMCP on ${name} was started again in the meantime. Whether the call finished is not known.`);
       link = null;
     }
     if (!link) {
-      link = { name, instance, pending: new Map(), stream: null, grace: null };
+      link = { name, hash, instance, pending: new Map(), stream: null, grace: null, arriving: 0 };
       this.links.set(name, link);
     }
     clearTimeout(link.grace);
     link.stream?.end();
     link.info = {
       version: clean(body.version, 20),
-      platform: clean(body.platform),
-      cwd: clean(body.cwd, 300),
+      platform: clean(body.platform, 60),
+      cwd: clean(body.cwd, 200),
       levels: LEVELS.filter((l) => Array.isArray(body.levels) && body.levels.includes(l)),
       tools: new Set(Array.isArray(body.tools) ? body.tools.slice(0, 500).map((t) => clean(t)) : []),
     };
@@ -252,18 +327,19 @@ export class Machines {
     });
     // What it was still doing when the line dropped. It answers for those it
     // never heard of, so that nobody waits for them.
-    this._send(link, { type: 'welcome', name, pending: [...link.pending.keys()] });
-    this.store.updateState((s) => { for (const m of s.machines) if (m.name === name) Object.assign(m, { lastSeenAt: Date.now(), platform: link.info.platform }); });
-    this.log(`${name} is connected (${link.info.platform})`);
-    this.note(name, 'connected');
+    const stopped = lastBlock();
+    this._send(link, { type: 'welcome', name, pending: [...link.pending.keys()], ...(stopped ? { halt: Math.max(0, Date.now() - stopped) } : {}) });
+    this.store.updateState((s) => { for (const m of s.machines) if (m.hash === hash) Object.assign(m, { lastSeenAt: Date.now(), platform: link.info.platform }); });
+    this._tell(link, true);
 
     res.on('close', () => {
       if (link.stream !== res) return;
       link.stream = null;
-      this.log(`${name} is no longer connected`);
-      this.note(name, 'disconnected');
-      this.store.updateState((s) => { for (const m of s.machines) if (m.name === name) m.lastSeenAt = Date.now(); });
+      try {
+        this.store.updateState((s) => { for (const m of s.machines) if (m.hash === hash) m.lastSeenAt = Date.now(); });
+      } catch (err) { this.log(`${name}: ${err.message}`); }
       link.grace = setTimeout(() => {
+        this._tell(link, false);
         this._failAll(link, `${name} lost its connection while this was running. It may or may not have finished: check before repeating it.`);
         if (this.links.get(name) === link) this.links.delete(name);
       }, this.graceMs);
@@ -272,18 +348,38 @@ export class Machines {
   }
 
   async _reply(req, res) {
-    const { name } = this._machineOf(req);
-    const body = await this._body(req, this.maxBodyBytes, 5 * 60 * 1000);
+    const { name, hash } = this._machineOf(req);
     const link = this.links.get(name);
-    if (!link || link.instance !== body.instance) throw new HttpProblem(409, 'Not connected.');
+    if (!link || link.hash !== hash || link.instance !== req.headers['x-terminalmcp-instance']) throw new HttpProblem(409, 'Not connected.');
     link.heard = Date.now();
+    const id = req.headers['x-terminalmcp-call'];
+    if (id === undefined) { this._json(res, 200, {}); return; }
+
     // Only ever its own calls: the ids of the others are not in this list.
-    const waiting = typeof body.id === 'string' ? link.pending.get(body.id) : undefined;
-    if (waiting) {
-      link.pending.delete(body.id);
-      if (body.lost) waiting.reject(new Error(`${name} lost its connection and never received this call. It did not run.`));
-      else waiting.resolve(contentOf(body.result));
+    const waiting = link.pending.get(id);
+    if (!waiting) throw new HttpProblem(404, 'Nobody is waiting for that.');
+    // It counts before it is here. Without a length it counts as the most.
+    const length = Number(req.headers['content-length'] ?? NaN);
+    const size = Number.isFinite(length) ? length : this.maxBodyBytes;
+    if (size > this.maxBodyBytes) throw new HttpProblem(413, 'Too large.');
+    // Sent again because the line dropped halfway: the first will not end.
+    waiting.arriving?.destroy();
+    if (link.arriving && link.arriving + size > this.maxBodyBytes * 2) throw new HttpProblem(429, 'One at a time.');
+    waiting.arriving = req;
+    link.arriving += size;
+    let body;
+    try {
+      body = await this._body(req, this.maxBodyBytes, 5 * 60 * 1000);
+    } finally {
+      link.arriving -= size;
+      if (waiting.arriving === req) waiting.arriving = null;
     }
+    // Stopped, or taken out of the hub, while this was on its way.
+    this._machineOf(req);
+    if (link.pending.get(id) !== waiting) throw new HttpProblem(404, 'Nobody is waiting for that.');
+    link.pending.delete(id);
+    if (body.lost) waiting.reject(new Error(`${name} lost its connection and never received this call. It did not run.`));
+    else waiting.resolve({ out: contentOf(body.result), logged: typeof body.logged === 'string' ? clean(body.logged, 500) : null });
     this._json(res, 200, {});
   }
 
@@ -351,38 +447,44 @@ class HubView {
   constructor(hub, principal) {
     this.hub = hub;
     this.principal = principal;
+    // Together, for the list of tools. On one machine it can be less.
     this.levels = principal.levels;
     this.tools = [MACHINES_TOOL, ...filterTools(hub.tools, this.levels).map(withMachine)];
   }
 
+  /** What this caller may do there, as far as the hub is concerned. */
+  on(name) {
+    return levelsOn(this.principal.rights ?? [], name);
+  }
+
   /** The machines this caller may use. */
   machines() {
-    return this.hub.machines.list().filter((m) => mayUse(this.principal.machines, m.name));
+    return this.hub.machines.list().filter((m) => this.on(m.name).length);
   }
 
   /** Never a guess: a command on the wrong computer is worse than an error. */
   pick(asked) {
     const mine = this.machines();
-    const names = () => mine.map((m) => `${m.name} (${m.online ? 'online' : 'offline'}${m.platform ? `, ${m.platform}` : ''})`).join(', ') || 'none yet';
+    const names = () => mine.map((m) => `${m.name} (${m.online ? 'online' : 'offline'}${m.platform ? `, ${JSON.stringify(m.platform)}` : ''})`).join(', ') || 'none yet';
     if (asked === undefined || asked === null || asked === '') {
       if (mine.length === 1) return mine[0].name;
       throw new Error(`Say on which machine, with "machine". There are: ${names()}.`);
     }
-    const found = mine.find((m) => m.name.toLowerCase() === String(asked).toLowerCase());
-    if (!found) throw new Error(`There is no machine called ${JSON.stringify(String(asked).slice(0, 64))} that you may use. There are: ${names()}.`);
+    const found = typeof asked === 'string' && mine.find((m) => m.name.toLowerCase() === asked.toLowerCase());
+    if (!found) throw new Error(`There is no machine called ${clean(JSON.stringify(asked), 70)} that you may use. There are: ${names()}.`);
     return found.name;
   }
 
   describe() {
     const mine = this.machines();
     if (!mine.length) return 'No machine has joined this hub yet, or none that you may use. Its owner adds one in the panel, or with "terminalmcp hub invite".';
-    const has = new Set(this.levels);
     return mine
       .map((m) => {
-        const may = m.levels ? LEVELS.filter((l) => has.has(l) && m.levels.includes(l)) : null;
+        const may = m.levels ? this.on(m.name).filter((l) => m.levels.includes(l)) : null;
         return m.online
-          ? `${m.name}  online  ${m.platform}  in ${m.cwd}  you may: ${may.join(', ') || 'nothing'}${m.busy ? `  (${m.busy} call(s) running)` : ''}`
-          : `${m.name}  OFFLINE${m.lastSeenAt ? `, last seen ${ago(m.lastSeenAt)}` : ''}${m.platform ? `  ${m.platform}` : ''}`;
+          // In quotes: these two are what the machine says about itself.
+          ? `${m.name}  online  ${JSON.stringify(m.platform)}  in ${JSON.stringify(m.cwd)}  you may: ${may.join(', ') || 'nothing'}${m.busy ? `  (${m.busy} call(s) running)` : ''}`
+          : `${m.name}  OFFLINE${m.lastSeenAt ? `, last seen ${ago(m.lastSeenAt)}` : ''}${m.platform ? `  ${JSON.stringify(m.platform)}` : ''}`;
       })
       .join('\n');
   }
@@ -404,46 +506,56 @@ class HubView {
         assertAllowed(this.levels, name, args);
         where = this.pick(asked);
         currentCall().shown.machine = where;
-        const { id, user, client, levels } = this.principal;
-        const out = await this.hub.machines.call(where, { tool: name, args: oneMachine(args, where), who: { id, user, client, levels } });
+        const levels = this.on(where);
+        assertAllowed(levels, name, args);
+        const { id, user, client } = this.principal;
+        const { out, logged: told } = await this.hub.machines.call(where, { tool: name, args: oneMachine(args, where), who: { id, user, client, levels } });
         if (!out.isError) return out;
         // So that it counts as what it was, here as well.
         const text = String(out.content[0]?.text ?? '');
         const failure = text.startsWith('Policy: ') ? new PolicyError(text.slice(8)) : new Error(text.replace(/^Error: /, ''));
-        throw Object.assign(failure, { reply: out });
+        // An error can quote a secret, and only the machine knows which those are.
+        throw Object.assign(failure, { reply: out, logged: told ?? 'failed (the machine did not say more)' });
       });
       record({ ok: true });
       return reply;
     } catch (err) {
-      record({ ok: false, error: String(err.message).slice(0, 500) });
+      record({ ok: false, error: String(err.logged ?? err.message).slice(0, 500) });
       if (err.reply) return err.reply;
       return { content: [{ type: 'text', text: `${err instanceof PolicyError ? 'Policy' : 'Error'}: ${err.message}` }], isError: true };
     }
   }
 }
 
-/** A bulk run goes to one machine as a whole. A step that names another would silently run on this one. */
-function oneMachine(args, where) {
-  if (!Array.isArray(args.steps)) return args;
+/**
+ * A bulk run goes to one machine as a whole. A step that names another, at any
+ * depth, would silently run on this one.
+ */
+function oneMachine(args, where, path = '') {
+  if (!args || typeof args !== 'object' || !Array.isArray(args.steps)) return args;
+  const strip = (value, at) => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+    const { machine: other, ...rest } = value;
+    if (other !== undefined && String(other).toLowerCase() !== where.toLowerCase()) {
+      throw new Error(`${at} is for ${JSON.stringify(other)}, but a bulk run happens on one machine (${where}). Make a call for each.`);
+    }
+    return rest;
+  };
   return {
     ...args,
-    steps: args.steps.map((step, i) => {
-      if (!step || typeof step !== 'object') return step;
-      const { machine, ...rest } = step;
-      const { machine: inner, ...stepArgs } = rest.args && typeof rest.args === 'object' ? rest.args : {};
-      for (const other of [machine, inner]) {
-        if (other !== undefined && String(other).toLowerCase() !== where.toLowerCase()) {
-          throw new Error(`steps[${i}] is for ${JSON.stringify(other)}, but a bulk run happens on one machine (${where}). Make a call for each.`);
-        }
-      }
-      return rest.args && typeof rest.args === 'object' ? { ...rest, args: stepArgs } : rest;
+    steps: args.steps.map((given, i) => {
+      const at = `${path}steps[${i}]`;
+      const step = strip(given, at);
+      return step?.args ? { ...step, args: oneMachine(strip(step.args, at), where, `${at}.`) } : step;
     }),
   };
 }
 
 export class HubServer extends Server {
   constructor(cfg, plugins, { store, log }) {
-    super(cfg, plugins);
+    // No variables are kept here, so there is no file for them either: it would
+    // be the one of the server next door.
+    super({ ...cfg, varsFile: null }, plugins);
     this.schemas = new Map(this.tools.map((t) => [t.name, t.inputSchema]));
     this.instructions = INSTRUCTIONS + this.instructions;
     this.machines = new Machines({
@@ -458,8 +570,9 @@ export class HubServer extends Server {
     return new HubView(this, principal);
   }
 
-  stopEverything(options) {
-    this.machines.cancelAll(options?.before);
-    return super.stopEverything(options);
+  stopEverything({ leftover = false, before = Date.now() } = {}) {
+    if (leftover) this.machines.halt(before);
+    else this.machines.cancelAll(new Error('The hub is shutting down.'));
+    return super.stopEverything({ leftover, before });
   }
 }

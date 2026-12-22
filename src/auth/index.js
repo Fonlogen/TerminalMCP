@@ -23,7 +23,7 @@
 
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { hostname } from 'node:os';
-import { LEVELS, expandLevels, grantableFolders, intersectLevels, intersectMachines, mayUse, normaliseLevels, normaliseMachines } from '../access.js';
+import { LEVELS, expandLevels, grantableFolders, intersectLevels, limitRights, mayUse, normaliseLevels, normaliseMachines } from '../access.js';
 import { ClientDirectory, ClientError, redirectMatches, registerClient } from './clients.js';
 import { consentPage, loginPage, messagePage } from './pages.js';
 import { Provider } from './providers.js';
@@ -168,9 +168,8 @@ export class Authenticator {
       this._touch(token.id, now);
       return {
         user: person.name,
-        levels: intersectLevels(token.levels, person.levels),
+        ...this._reach([person], token),
         folders: this._foldersOf(person),
-        machines: intersectMachines(token.machines, person.machines),
         client: token.name,
         via: 'key',
         id: token.id,
@@ -186,12 +185,24 @@ export class Authenticator {
     this._touch(grant.id, now);
     return {
       user: who.user,
-      levels: intersectLevels(grant.levels, who.levels),
+      ...this._reach(who.rules, grant),
       folders: who.folders,
-      machines: intersectMachines(grant.machines, who.machines),
       client: grant.clientName,
       via: grant.identity.provider,
       id: grant.id,
+    };
+  }
+
+  /** What a key or a login comes to, given the rules its owner is under today. */
+  _reach(rules, given) {
+    const rights = this.store.hub ? limitRights(rules, given) : null;
+    const all = rights ?? rules.map((r) => ({ levels: intersectLevels(given.levels, r.levels) }));
+    return {
+      levels: LEVELS.filter((l) => all.some((r) => r.levels.includes(l))),
+      ...(rights ? { rights } : {}),
+      // In two organizations, one that lets them look and one that lets them
+      // write: each in its own folders.
+      ...(rules.length > 1 && !rules.some((r) => r.levels.includes('shell')) ? { writable: rules.filter((r) => expandLevels(r.levels).includes('files')).flatMap((r) => r.folders) } : {}),
     };
   }
 
@@ -205,6 +216,12 @@ export class Authenticator {
   _machinesFor(who) {
     if (!this.store.hub) return null;
     return this.store.state().machines.map((m) => m.name).filter((n) => mayUse(who.machines, n));
+  }
+
+  /** Which machines those names stand for right now. */
+  _hashesOf(names) {
+    const wanted = new Set(normaliseMachines(names));
+    return Object.fromEntries(this.store.state().machines.filter((m) => wanted.has(m.name.toLowerCase())).map((m) => [m.name.toLowerCase(), m.hash]));
   }
 
   /**
@@ -470,7 +487,7 @@ export class Authenticator {
       this.audit({ event: 'login_refused', account: label, client: request.client.name });
       throw new OAuthError(
         'access_denied',
-        `You are signed in as ${label}, and that account may not use this machine. To change that, its owner runs "terminalmcp setup".`,
+        `You are signed in as ${label}, and that account may not use this machine. To change that, its owner runs "${this.store.command} setup".`,
         403,
       );
     }
@@ -556,6 +573,9 @@ export class Authenticator {
       identity: request.identity,
       levels,
       machines,
+      // By more than their names: until this is used, one may be taken out
+      // and another one come in under the same name.
+      hashes: this._hashesOf(machines),
       grantId: null,
     });
     this._backToClient(res, request, { code });
@@ -591,6 +611,10 @@ export class Authenticator {
     const verifier = single(form, 'code_verifier');
     if (!/^[A-Za-z0-9._~-]{43,128}$/.test(verifier) || !sameText(s256(verifier), code.challenge)) throw invalid();
 
+    const hashes = this._hashesOf(code.machines);
+    const machines = normaliseMachines(code.machines).filter((n) => n === '*' || hashes[n] === code.hashes[n]);
+    if (!machines.length) throw invalid();
+
     const now = Date.now();
     const days = this.store.settings()?.sessionDays ?? 1;
     const grant = {
@@ -599,7 +623,7 @@ export class Authenticator {
       clientName: code.clientName,
       identity: { provider: code.identity.provider, id: code.identity.id, login: code.identity.login, orgs: code.identity.orgs },
       levels: code.levels,
-      ...(this.store.hub ? { machines: code.machines } : {}),
+      ...(this.store.hub ? { machines } : {}),
       createdAt: now,
       expiresAt: days ? now + days * 86400000 : null,
       lastUsedAt: now,

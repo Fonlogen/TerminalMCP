@@ -251,8 +251,8 @@ async function panel(dir, port) {
   if (POSIX) {
     // Two ways to outlive the command: closing its output, and not listening.
     const beat = (n) => join(work, `beat-${n}`);
-    await tool(port, 'shell_exec', { command: `(while :; do echo x >> '${beat(1)}'; sleep 0.1; done) >/dev/null 2>&1 &` });
-    await tool(port, 'shell_exec_async', { command: `trap '' TERM; while :; do echo x >> '${beat(2)}'; sleep 0.1; done` });
+    await tool(port, 'shell_exec', { command: `(for i in $(seq 300); do echo x >> '${beat(1)}'; sleep 0.1; done) >/dev/null 2>&1 &` });
+    await tool(port, 'shell_exec_async', { command: `trap '' TERM; for i in $(seq 300); do echo x >> '${beat(2)}'; sleep 0.1; done` });
     const fake = join(dir, 'fake-browser');
     await writeFile(fake, `#!/bin/sh\necho $$ > '${join(work, 'browser-pid')}'\nexec sleep 30\n`, { mode: 0o755 });
     const other = await start(home, port + 1, ['--tools', 'core,browser,net', '--browser-path', fake]);
@@ -271,7 +271,8 @@ async function panel(dir, port) {
     const launched = await launching;
     check('so does a browser that was still starting', /blocked TerminalMCP/.test(launched.text) && Date.now() - at < 5000 && !alive(Number(await readFile(join(work, 'browser-pid'), 'utf8'))));
     await fetching;
-    await sleep(2300 - Math.min(2300, Date.now() - at));
+    // Half a second to notice, two to be asked nicely first.
+    await sleep(3200 - Math.min(3200, Date.now() - at));
     const size = async (n) => (await stat(beat(n))).size;
     const sizes = [await size(1), await size(2)];
     await sleep(500);
@@ -367,7 +368,7 @@ async function panel(dir, port) {
 async function tunnelling(dir, port) {
   const home = join(dir, 'tunnel-home');
   const stub = join(dir, 'cloudflared');
-  await writeFile(stub, `#!/bin/sh\nsleep 2\necho "INF |  https://slow-lemon-rally-pine.trycloudflare.com  |" >&2\nwhile :; do sleep 1; done\n`, { mode: 0o755 });
+  await writeFile(stub, `#!/bin/sh\nsleep 2\necho "INF |  https://slow-lemon-rally-pine.trycloudflare.com  |" >&2\nfor i in $(seq 60); do sleep 1; done\n`, { mode: 0o755 });
   cli(home, ['setup', '--yes', '--quick-tunnel']);
   const srv = await start(home, port, ['--cloudflared', stub]);
   const P = await openPanel(home);

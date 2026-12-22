@@ -25,6 +25,9 @@ export const LEVEL_LABELS = {
   desktop: 'control the screen, mouse, keyboard and browser',
 };
 
+/** The same for a hub, where it is not this machine that is meant. */
+export const labelOf = (level, hub = false) => (hub ? LEVEL_LABELS[level].replace(' on this machine', '') : LEVEL_LABELS[level]);
+
 const IMPLIES = { shell: ['files', 'read'], files: ['read'], desktop: [], read: [] };
 
 /** Tools with one level whatever the arguments. */
@@ -126,6 +129,22 @@ export function intersectMachines(a, b) {
   return y.includes('*') ? x : x.filter((n) => y.includes(n));
 }
 
+/**
+ * What several rules allow on one machine. Each of them gives what it gives
+ * where it gives it: "read on prod" and "shell on sandbox" together are not a
+ * shell on prod.
+ */
+export function levelsOn(rights, machine) {
+  return expandLevels(rights.filter((r) => mayUse(r.machines, machine)).flatMap((r) => r.levels));
+}
+
+/** What is left of somebody's rules for one key or login. */
+export function limitRights(rules, { levels, machines }) {
+  return rules
+    .map((r) => ({ levels: intersectLevels(levels, r.levels), machines: intersectMachines(machines, r.machines) }))
+    .filter((r) => r.levels.length && r.machines.length);
+}
+
 /** The level a call needs. */
 export function requiredLevel(tool, args = {}) {
   if (Object.hasOwn(TOOL_LEVEL, tool)) return TOOL_LEVEL[tool];
@@ -203,22 +222,28 @@ export function grantableFolders(folders, privateDirs = []) {
 
 /**
  * The configuration a caller without `shell` runs under: only the granted
- * folders, no environment, and no way to edit the files above.
+ * folders, no environment, and no way to edit the files above. `writable` is
+ * for somebody who may look at more folders than they may change.
  */
-export function restrictConfig(cfg, { folders = [], privateDirs = [] } = {}) {
+export function restrictConfig(cfg, { folders = [], writable = null, privateDirs = [] } = {}) {
   const limits = (cfg.allowedRoots ?? []).map((r) => realPathOf(r));
-  const roots = [];
-  for (const real of grantableFolders(folders, privateDirs)) {
-    // allowedRoots applies to everybody: a folder can only narrow it.
-    if (!limits.length || limits.some((l) => isInside(l, real))) roots.push(real);
-    else roots.push(...limits.filter((l) => isInside(real, l)));
-  }
-  const allowedRoots = [...new Set(roots)];
+  const rootsOf = (list) => {
+    const roots = [];
+    for (const real of grantableFolders(list, privateDirs)) {
+      // allowedRoots applies to everybody: a folder can only narrow it.
+      if (!limits.length || limits.some((l) => isInside(l, real))) roots.push(real);
+      else roots.push(...limits.filter((l) => isInside(real, l)));
+    }
+    return [...new Set(roots)];
+  };
+  const allowedRoots = rootsOf(folders);
   const inside = allowedRoots.some((r) => isInside(r, realPathOf(cfg.cwd)));
   return {
     ...cfg,
     restricted: true,
     allowedRoots,
+    // Where it may also change something, when that is not everywhere it may look.
+    writeRoots: writable ? rootsOf(writable) : null,
     cwd: inside || !allowedRoots.length ? cfg.cwd : allowedRoots[0],
     denyPaths: [...(cfg.denyPaths ?? []), ...CONTROL_FILES],
     // The path of the config file is nobody else's business.

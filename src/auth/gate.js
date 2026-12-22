@@ -6,6 +6,27 @@
 // missing or stopped making sense leave the door shut, and so does an open
 // tunnel: nobody turns a login off in order to publish a shell.
 
+/**
+ * End what a key or a login is still doing once it is no longer there. The next
+ * request is refused anyway; this is for the one that has been let in.
+ */
+export function endRevoked({ store, monitor, everyMs = 1000 }) {
+  let seen = null;
+  const timer = setInterval(() => {
+    let state;
+    try { state = store.state(); } catch { return; }
+    if (state === seen) return;
+    seen = state;
+    const ids = new Set([...state.tokens, ...state.grants].map((x) => x.id));
+    for (const call of [...monitor.calls.values()]) {
+      const { who } = call;
+      if (!call.parent && ['key', 'github', 'ervisio'].includes(who.via) && !ids.has(who.id)) monitor.stop(call.id);
+    }
+  }, everyMs);
+  timer.unref();
+  return () => clearInterval(timer);
+}
+
 export function createGate({ store, make, disabled = false, always = false, tunnelOpen = () => false, log = () => {} }) {
   let auth = null;
   return () => {

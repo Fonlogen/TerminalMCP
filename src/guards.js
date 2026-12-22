@@ -29,6 +29,10 @@ export function resolveSafePath(cfg, p, { forWrite = false } = {}) {
     }
   }
   assertInRoots(cfg, abs);
+  if (forWrite && cfg.writeRoots) {
+    const target = realPathOf(abs);
+    if (!cfg.writeRoots.some((root) => isInside(root, target))) throw new PolicyError(`This account may look at ${abs}, but not change it.`);
+  }
   return abs;
 }
 

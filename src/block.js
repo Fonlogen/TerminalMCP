@@ -10,9 +10,13 @@ import { mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'no
 import { join } from 'node:path';
 import { authHome } from './home.js';
 
-export const BLOCKED_MESSAGE =
+// A hub has a block of its own, released by a command of its own.
+let command = 'terminalmcp';
+export const setBlockCommand = (prefix) => { command = prefix; };
+
+export const blockedMessage = () =>
   'The owner of this machine has blocked TerminalMCP, so nothing runs until they release it ' +
-  '("terminalmcp unblock", or the panel). Do not look for a way around it: tell them, and wait.';
+  `("${command} unblock", or the panel). Do not look for a way around it: tell them, and wait.`;
 
 const file = () => join(authHome(), 'blocked');
 // Stays behind when the block is released, so that a process that looks a
@@ -44,22 +48,26 @@ export function setBlocked(on) {
   }
 }
 
+const lookLast = () => {
+  try {
+    return readFileSync(lastFile(), 'utf8');
+  } catch {
+    return null;
+  }
+};
+
+/** When it was last pressed, released since or not. Null when it never was. */
+export const lastBlock = () => Number(lookLast()?.split(' ')[0]) || null;
+
 /**
  * Call back when it is pressed, wherever that happened, with the time it was.
  * By now it may have been released again, and what has started since is not
  * what was meant.
  */
 export function onBlocked(callback, everyMs = 500) {
-  const look = () => {
-    try {
-      return readFileSync(lastFile(), 'utf8');
-    } catch {
-      return null;
-    }
-  };
-  let was = look();
+  let was = lookLast();
   const timer = setInterval(() => {
-    const is = look();
+    const is = lookLast();
     if (is !== null && is !== was) callback(Number(is.split(' ')[0]) || Date.now());
     was = is;
   }, everyMs);

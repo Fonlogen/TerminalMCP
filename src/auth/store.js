@@ -176,7 +176,7 @@ export function whoIs(settings, identity) {
     const account = p.accounts?.[identity.provider];
     return account && account.id !== null && account.id !== undefined && String(account.id) === String(identity.id);
   });
-  if (person) return { user: person.name, levels: person.levels, folders: person.folders, machines: person.machines, person };
+  if (person) return { user: person.name, levels: person.levels, folders: person.folders, machines: person.machines, rules: [person], person };
 
   const rules = settings.orgs.filter((o) => o.provider === identity.provider && identity.orgs.includes(o.org.toLowerCase()));
   if (!rules.length) return null;
@@ -186,6 +186,8 @@ export function whoIs(settings, identity) {
     levels: LEVELS.filter((l) => rules.some((r) => r.levels.includes(l))),
     folders: [...new Set(rules.flatMap((r) => r.folders))],
     machines: normaliseMachines(rules.flatMap((r) => r.machines)),
+    // The three above are for showing. What counts is each rule by itself.
+    rules,
     person: null,
   };
 }
@@ -196,6 +198,8 @@ export class AuthStore {
     this.home = home;
     this.hub = hub;
     this.localUrl = `http://127.0.0.1:${port}`;
+    // What to type in front of "setup", "key", "unblock"…
+    this.command = hub ? 'terminalmcp hub' : 'terminalmcp';
     this.settingsFile = join(home, 'auth.json');
     this.stateFile = join(home, 'auth-state.json');
     this.cache = {};
@@ -360,6 +364,7 @@ export class AuthStore {
   /** Names of machines there are, or all of them. A typo would otherwise be a key that opens nothing. */
   _existing(machines) {
     const list = normaliseMachines(machines);
+    if (!list.length) throw new Error('Name at least one machine, or "all".');
     const known = new Set(this.state().machines.map((m) => m.name.toLowerCase()));
     const odd = list.filter((n) => n !== '*' && !known.has(n));
     if (odd.length) throw new Error(`There is no machine called ${odd.join(', ')}. There are: ${this.state().machines.map((m) => m.name).join(', ') || 'none yet'}.`);
@@ -381,8 +386,12 @@ export class AuthStore {
   /** Trade a code for a machine's token. Null when the code is no good. */
   redeemInvite(code, { name, platform }) {
     const secret = randomToken('tmcp_m_');
+    const hash = sha256(code.trim().toLowerCase());
+    // Looked at first without the lock: anybody can send a wrong one, and that
+    // must not cost a write to the disk.
+    if (!this.state().invites.some((i) => i.hash === hash)) return null;
     return this.updateState((s) => {
-      const invite = s.invites.find((i) => i.hash === sha256(code.trim().toLowerCase()));
+      const invite = s.invites.find((i) => i.hash === hash);
       if (!invite) return null;
       s.invites = s.invites.filter((i) => i !== invite);
       const wanted = invite.name ?? (String(name).replace(/[^a-z0-9._-]+/gi, '-').replace(/^[^a-z0-9]+/i, '').slice(0, 48) || 'machine');

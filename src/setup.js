@@ -8,7 +8,7 @@ import { userInfo } from 'node:os';
 import { existsSync, statSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
 import process from 'node:process';
-import { LEVELS, LEVEL_LABELS, expandLevels, normaliseMachines, parseLevels } from './access.js';
+import { LEVELS, labelOf, expandLevels, normaliseMachines, parseLevels } from './access.js';
 import { overlaps } from './guards.js';
 import { Provider, providerInfo } from './auth/providers.js';
 import { DEFAULT_SESSION_DAYS, PROVIDER_NAMES, defaultSettings, parsePublicUrl, validateSettings } from './auth/store.js';
@@ -172,7 +172,7 @@ async function askMachines(ask, store, machines) {
 
 async function askLevels(ask, store, { levels, folders }, who) {
   ask.say(`What may ${who} do?`);
-  for (const l of LEVELS) ask.say(`  ${l.padEnd(8)} ${LEVEL_LABELS[l]}`);
+  for (const l of LEVELS) ask.say(`  ${l.padEnd(8)} ${labelOf(l, store.hub)}`);
   ask.say('  (shell includes files and read; desktop is as powerful as shell)');
   const chosen = await ask.until('Permissions, separated by commas', { fallback: levels.join(',') }, (a) => {
     const out = parseLevels(a);
@@ -344,7 +344,13 @@ async function interview(ask, store, tools) {
   return { settings: s, key };
 }
 
-const list = (v) => (v === undefined || v === true ? [] : (Array.isArray(v) ? v : [v]).flatMap((x) => String(x).split(',')).map((x) => x.trim()).filter(Boolean));
+/** An option that is a list. Given without a value it is a mistake, not an empty list. */
+export const listOf = (v, flag) => {
+  if (v === undefined) return [];
+  const out = [v].flat().flatMap((x) => (x === true ? [] : String(x).split(','))).map((x) => x.trim()).filter(Boolean);
+  if (!out.length) throw new Error(`--${flag} needs a value.`);
+  return out;
+};
 const text = (v, flag) => {
   if (v === undefined) return undefined;
   if (typeof v !== 'string') throw new Error(`--${flag} needs a value${Array.isArray(v) ? ', once' : ''}.`);
@@ -379,9 +385,9 @@ async function fromOptions(args, store, tools) {
     person = { name, levels: s.people.length ? ['read'] : [...LEVELS], folders: [], accounts: {} };
     s.people.push(person);
   }
-  if (args.levels !== undefined) person.levels = parseLevels(list(args.levels));
-  if (args.machines !== undefined) person.machines = store._existing(list(args.machines));
-  if (args.folder !== undefined && !store.hub) person.folders = list(args.folder).map((f) => checkFolder(f, store.home));
+  if (args.levels !== undefined) person.levels = parseLevels(listOf(args.levels, 'levels'));
+  if (args.machines !== undefined) person.machines = store._existing(listOf(args.machines, 'machines'));
+  if (args.folder !== undefined && !store.hub) person.folders = listOf(args.folder, 'folder').map((f) => checkFolder(f, store.home));
   for (const provider of PROVIDER_NAMES) {
     const login = text(args[provider], provider);
     if (login) person.accounts = { ...person.accounts, [provider]: await findAccount(provider, s.providers[provider], login, tools) };
@@ -391,13 +397,18 @@ async function fromOptions(args, store, tools) {
   }
 
   if (args.org !== undefined) {
-    const levels = parseLevels(list(args.org_levels ?? 'read'));
-    const folders = list(args.org_folder).map((f) => checkFolder(f, store.home));
-    if (!store.hub && !expandLevels(levels).includes('shell') && !folders.length) throw new Error('--org without the "shell" permission needs at least one --org-folder.');
-    for (const item of list(args.org)) {
+    for (const item of listOf(args.org, 'org')) {
       const [provider, org, more] = item.split(':');
       if (!org || more !== undefined) throw new Error(`--org ${item}: write it as github:NAME or ervisio:NAME.`);
-      s.orgs = [...s.orgs.filter((o) => !(o.provider === provider && o.org.toLowerCase() === org.toLowerCase())), { provider, org, levels, folders, ...(args.org_machines === undefined ? {} : { machines: store._existing(list(args.org_machines)) }) }];
+      const is = (o) => o.provider === provider && o.org.toLowerCase() === org.toLowerCase();
+      // What is not said stays as it was: changing one thing about them must
+      // not quietly widen another.
+      const rule = { levels: ['read'], folders: [], ...s.orgs.find(is), provider, org };
+      if (args.org_levels !== undefined) rule.levels = parseLevels(listOf(args.org_levels, 'org-levels'));
+      if (args.org_folder !== undefined) rule.folders = listOf(args.org_folder, 'org-folder').map((f) => checkFolder(f, store.home));
+      if (args.org_machines !== undefined) rule.machines = store._existing(listOf(args.org_machines, 'org-machines'));
+      if (!store.hub && !expandLevels(rule.levels).includes('shell') && !rule.folders.length) throw new Error('--org without the "shell" permission needs at least one --org-folder.');
+      s.orgs = [...s.orgs.filter((o) => !is(o)), rule];
     }
   }
   return { settings: s, key: args.key === true ? 'default' : text(args.key, 'key') ?? null, person: person.name };
@@ -519,8 +530,10 @@ export async function applyForm({ store, form, fetch: fetchImpl, tunnelOpen = fa
   return { notes };
 }
 
+const machineText = (list) => (!list || list.includes('*') ? 'every machine' : list.join(', ') || 'no machine');
+
 export function describeSettings(s, { hub = false } = {}) {
-  const on = (x) => (hub ? ` on ${x.machines.includes('*') ? 'every machine' : x.machines.join(', ') || 'no machine'}` : '');
+  const on = (x) => (hub ? ` on ${machineText(x.machines)}` : '');
   const out = [`authentication  ${s.enabled ? 'required over HTTP' : 'OFF'}`];
   if (!s.enabled) return out;
   const tunnel = s.tunnel?.mode === 'named' ? ' (Cloudflare tunnel)' : s.tunnel?.mode === 'quick' ? 'Cloudflare quick tunnel, new at every start' : '';
@@ -607,19 +620,21 @@ export async function runSetup({ store, args = {}, input = process.stdin, output
 export function runKeys({ store, args, output = process.stdout }) {
   const say = (line = '') => output.write(`${line}\n`);
   const [, action, id] = args._;
+  const me = store.command;
+  const on = (x) => (store.hub ? ` on ${machineText(x.machines)}` : '');
   const settings = store.settings();
-  if (!settings) throw new Error(`Run "terminalmcp ${store.hub ? 'hub ' : ''}setup" first.`);
+  if (!settings) throw new Error(`Run "${me} setup" first.`);
 
   if (action === 'create') {
     const person = text(args.person, 'person') ?? settings.people[0]?.name;
     const { secret, record } = store.createToken({
       name: text(args.name, 'name') ?? 'default',
       person,
-      levels: args.levels === undefined ? undefined : parseLevels(list(args.levels)),
-      machines: args.machines === undefined ? undefined : list(args.machines),
+      levels: args.levels === undefined ? undefined : parseLevels(listOf(args.levels, 'levels')),
+      machines: args.machines === undefined ? undefined : listOf(args.machines, 'machines'),
       days: args.days === undefined ? 0 : parseDays(text(args.days, 'days')),
     });
-    say(`Created "${record.name}" (${record.id}) for ${record.person}: ${record.levels.join(', ')}${record.expiresAt ? `, until ${new Date(record.expiresAt).toISOString().slice(0, 10)}` : ''}`);
+    say(`Created "${record.name}" (${record.id}) for ${record.person}: ${record.levels.join(', ')}${on(record)}${record.expiresAt ? `, until ${new Date(record.expiresAt).toISOString().slice(0, 10)}` : ''}`);
     say(keyInstructions(secret, `${settings.publicUrl ?? store.localUrl}/mcp`));
     if (!settings.enabled) say('\nNote: authentication is off, so nobody is asked for it. Run "terminalmcp setup" to turn it on.');
     return 0;
@@ -631,16 +646,16 @@ export function runKeys({ store, args, output = process.stdout }) {
     const day = (t) => (t ? new Date(t).toISOString().slice(0, 16).replace('T', ' ') : 'never');
     say();
     say(tokens.length ? 'Access keys' : 'No access keys.');
-    for (const t of tokens) say(`  ${t.id}  ${t.name} — ${t.person}: ${t.levels.join(', ')}; last used ${day(t.lastUsedAt)}; expires ${day(t.expiresAt)}`);
+    for (const t of tokens) say(`  ${t.id}  ${t.name} — ${t.person}: ${t.levels.join(', ')}${on(t)}; last used ${day(t.lastUsedAt)}; expires ${day(t.expiresAt)}`);
     say(grants.length ? 'Logins' : 'No logins.');
-    for (const g of grants) say(`  ${g.id}  ${g.clientName} — ${g.identity.login} on ${g.identity.provider}: ${g.levels.join(', ')}; last used ${day(g.lastUsedAt)}; expires ${day(g.expiresAt)}`);
+    for (const g of grants) say(`  ${g.id}  ${g.clientName} — ${g.identity.login} on ${g.identity.provider}: ${g.levels.join(', ')}${on(g)}; last used ${day(g.lastUsedAt)}; expires ${day(g.expiresAt)}`);
     return 0;
   }
 
   if (action === 'revoke') {
-    if (!id) throw new Error('Which one? terminalmcp key revoke <id>, with the id from "terminalmcp key list".');
+    if (!id) throw new Error(`Which one? ${me} key revoke <id>, with the id from "${me} key list".`);
     const gone = store.revoke(id);
-    if (!gone) throw new Error(`Nothing has the id "${id}". See "terminalmcp key list".`);
+    if (!gone) throw new Error(`Nothing has the id "${id}". See "${me} key list".`);
     say(`Revoked ${gone.name ?? `${gone.clientName} of ${gone.identity.login}`} (${id}). It stops working at once.`);
     return 0;
   }

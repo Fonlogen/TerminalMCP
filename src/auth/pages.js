@@ -3,7 +3,7 @@
 // run commands, so there is as little to them as possible.
 
 import { createHash } from 'node:crypto';
-import { LEVELS, LEVEL_LABELS } from '../access.js';
+import { LEVELS, labelOf } from '../access.js';
 
 const STYLE = `
 :root{color-scheme:light dark;--bg:#f6f6f4;--card:#fff;--ink:#1c1d1f;--soft:#5d6066;--line:#dcdcd7;--accent:#1f5fbf;--on:#fff;--warn:#8a4b00;--warnbg:#fff4e2}
@@ -85,7 +85,8 @@ export function loginPage(res, { request, client, redirectUri, providers, machin
 export function consentPage(res, { request, client, redirectUri, login, providerLabel, machine, offered, preset, folders, machines = null, until }) {
   const boxes = LEVELS.filter((l) => offered.includes(l))
     .map((l) => {
-      const label = LEVEL_LABELS[l][0].toUpperCase() + LEVEL_LABELS[l].slice(1);
+      const text = labelOf(l, machines !== null);
+      const label = text[0].toUpperCase() + text.slice(1);
       const note = l === 'shell'
         ? 'Includes every file of this user account.'
         : l === 'desktop' ? 'As powerful as running commands: it can open a terminal.' : null;

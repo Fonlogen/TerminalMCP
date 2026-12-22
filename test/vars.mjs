@@ -7,6 +7,7 @@ import { dirname, join } from 'node:path';
 import { mkdtemp, rm, writeFile, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import process from 'node:process';
+import { VarStore } from '../src/vars.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const ENTRY = join(ROOT, 'bin', 'terminalmcp.js');
@@ -307,6 +308,17 @@ async function main() {
       res = await d.call('vars', { action: 'set', name: 'again', value: 'ok' });
       check('the store still works after a corrupt load', !res.isError, res.text.slice(0, 200));
       d.close();
+    }
+
+    // Two processes with the same file: the one that has changed nothing must
+    // not put its old copy back when it ends.
+    {
+      const varsFile = join(dir, 'two.json');
+      const [quiet, busy] = [new VarStore({ varsFile }), new VarStore({ varsFile })];
+      busy.set('fresh', 1);
+      busy.flush();
+      quiet.flush();
+      check('a process that changed nothing writes nothing', new VarStore({ varsFile }).get('fresh') === 1);
     }
 
     // ============================================================= caps

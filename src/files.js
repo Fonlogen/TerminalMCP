@@ -6,6 +6,7 @@ import { lstat, readFile, writeFile, mkdir, stat, readdir } from 'node:fs/promis
 import { dirname, join, extname } from 'node:path';
 import { resolveSafePath } from './guards.js';
 import { truncateMiddle } from './format.js';
+import { patienceOf, tester, within } from './regex.js';
 
 const BINARY_EXT = new Set([
   '.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.bmp', '.pdf', '.zip', '.gz', '.tar',
@@ -90,14 +91,16 @@ export async function fileRead(cfg, p) {
     const maxMatches = p.max_matches ?? 200;
     const keep = new Set();
     let hits = 0;
-    for (let i = 0; i < total; i++) {
-      if (re.test(lines[i])) {
-        hits++;
-        if (hits > maxMatches) break;
-        for (let j = Math.max(0, i - ctxN); j <= Math.min(total - 1, i + ctxN); j++) keep.add(j);
+    within(patienceOf(cfg), () => {
+      for (let i = 0; i < total; i++) {
+        if (re.test(lines[i])) {
+          hits++;
+          if (hits > maxMatches) break;
+          for (let j = Math.max(0, i - ctxN); j <= Math.min(total - 1, i + ctxN); j++) keep.add(j);
+        }
+        re.lastIndex = 0;
       }
-      re.lastIndex = 0;
-    }
+    });
     if (hits === 0) return `${abs} ${total} lines — no line matches /${p.match}/`;
 
     const idx = [...keep].sort((a, b) => a - b);
@@ -355,11 +358,12 @@ export async function fileEdit(cfg, p) {
         throw new Error(`ops[${op._i}] invalid regex: ${err.message}`);
       }
       const before = text;
-      const hits = (text.match(new RegExp(re.source, re.flags.includes('g') ? re.flags : re.flags + 'g')) || []).length;
+      const every = new RegExp(re.source, re.flags.includes('g') ? re.flags : `${re.flags}g`);
+      const hits = within(patienceOf(cfg), () => (before.match(every) || []).length);
       if (hits === 0 && op.allow_no_match !== true) {
         throw new Error(`ops[${op._i}] regex_replace: /${op.pattern}/ matched nothing in ${abs}`);
       }
-      text = before.replace(re, String(op.replacement ?? ''));
+      text = within(patienceOf(cfg), () => before.replace(re, String(op.replacement ?? '')));
       log.push(`regex_replace /${op.pattern}/ -> ${hits} match(es)`);
     }
   }
@@ -440,10 +444,10 @@ export async function fsList(cfg, p) {
   const depth = Math.max(1, p.depth ?? 1);
   const maxEntries = p.max_entries ?? 500;
   const skipDirs = new Set(p.skip_dirs ?? ['.git', 'node_modules', '.venv', '__pycache__', 'dist', 'build', '.next', 'target']);
-  let re = null;
+  let matches = null;
   if (p.pattern) {
     try {
-      re = new RegExp(globToRegex(p.pattern), 'i');
+      matches = tester(new RegExp(globToRegex(p.pattern), 'i'));
     } catch (err) {
       throw new Error(`Invalid pattern: ${err.message}`);
     }
@@ -470,10 +474,10 @@ export async function fsList(cfg, p) {
       const full = join(dir, ent.name);
       if (ent.isDirectory()) {
         if (skipDirs.has(ent.name)) { rows.push({ name: `${rel}/`, dir: true, size: 0, mtime: 0, note: 'skipped' }); continue; }
-        if (!re || re.test(rel)) rows.push({ name: `${rel}/`, dir: true, size: 0, mtime: 0 });
+        if (!matches || matches(rel)) rows.push({ name: `${rel}/`, dir: true, size: 0, mtime: 0 });
         if (level < depth) await walk(full, level + 1, `${rel}/`);
       } else {
-        if (re && !re.test(rel)) continue;
+        if (matches && !matches(rel)) continue;
         let size = 0;
         let mtime = 0;
         if (p.details !== false) {

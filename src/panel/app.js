@@ -474,7 +474,7 @@ async function newKey() {
 }
 
 function showKey(secret) {
-  const base = state.server.publicAddress ?? state.server.address ?? 'http://127.0.0.1:8787/mcp';
+  const base = state.server.publicAddress ?? state.server.address ?? state.localUrl;
   const url = base.replace('//0.0.0.0', '//<this machine>');
   dialog(h('div', { class: 'stack' },
     h('h2', {}, 'Copy the key now'),

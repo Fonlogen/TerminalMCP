@@ -200,8 +200,8 @@ function truthy(v) {
   return /^(1|true|yes|on)$/i.test(String(v).trim());
 }
 
-/** `files` replaces the usual places to look for a config file. */
-export function loadConfig({ cwd = process.cwd(), overrides = {}, files = null } = {}) {
+/** `files` replaces the usual places to look for a config file, `port` the usual one. */
+export function loadConfig({ cwd = process.cwd(), overrides = {}, files = null, port = DEFAULTS.http.port } = {}) {
   let fileCfg = {};
   let sourcePath = null;
   for (const p of files ?? candidatePaths(cwd)) {
@@ -220,6 +220,7 @@ export function loadConfig({ cwd = process.cwd(), overrides = {}, files = null }
   // key in a config file does not silently drop the other defaults.
   cfg.http = {
     ...DEFAULTS.http,
+    port,
     ...(fileCfg.http || {}),
     ...(envCfg.http || {}),
     ...(overrides.http || {}),

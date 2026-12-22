@@ -13,19 +13,18 @@ import { loadConfig } from '../src/config.js';
 import { Server, serveStdio, SERVER_NAME, SERVER_VERSION, log } from '../src/server.js';
 import { serveHttp } from '../src/http.js';
 import { findCloudflared, installHint, startTunnel } from '../src/tunnel.js';
-import { grantableFolders } from '../src/access.js';
+import { LEVELS, grantableFolders, parseLevels } from '../src/access.js';
 import { Authenticator } from '../src/auth/index.js';
 import { AuthStore, isLoopbackName } from '../src/auth/store.js';
-import { LEVELS, parseLevels } from '../src/access.js';
 import { authHome } from '../src/home.js';
 import { Agent, joinHub, leaveHub, readLink } from '../src/hub/agent.js';
 import { HUB_PORT, HubServer } from '../src/hub/server.js';
-import { createGate } from '../src/auth/gate.js';
-import { blockedSince, onBlocked, setBlocked } from '../src/block.js';
+import { createGate, endRevoked } from '../src/auth/gate.js';
+import { blockedSince, onBlocked, setBlockCommand, setBlocked } from '../src/block.js';
 import { PANEL_PORT, RESTART_CODE, panelUrl, runningServers, startPanel } from '../src/panel/server.js';
 import { drain } from '../src/running.js';
 import { runService } from '../src/service.js';
-import { checkFolder, describeSettings, runKeys, runSetup } from '../src/setup.js';
+import { checkFolder, describeSettings, listOf, runKeys, runSetup } from '../src/setup.js';
 import { resolveSecret } from '../src/plugins.js';
 import { detectAvailable, resolveShell } from '../src/shells.js';
 import { buildToolset, describeGroups, GROUP_NAMES, ALIASES } from '../src/tools/index.js';
@@ -113,7 +112,8 @@ Setup without questions (terminalmcp setup --yes ...):
   --github-client-id <id>, --github-client-secret <secret|env:NAME>
   --ervisio-client-id <id>, --ervisio-client-secret <secret|env:NAME>
   --github-url <url>, --ervisio-url <url>    a self-hosted instance
-  --org <github:NAME>    let in an organization (--org-levels, --org-folder)
+  --org <github:NAME>    let in an organization (--org-levels, --org-folder, and on a
+                         hub --org-machines). What is left out stays as it was.
   --public-url <url>     https address this machine is reached at
   --tunnel-token <tok>   Cloudflare tunnel that serves it
   --quick-tunnel, --no-tunnel
@@ -387,7 +387,7 @@ function warnIfToolsetIsLarge(server) {
   );
 }
 
-function doctor(cfg, plugins = { groups: {}, loaded: [], errors: [] }, settings = null) {
+function doctor(cfg, plugins, settings, store) {
   const toolset = buildToolset(cfg.tools, { cfg, jobs: { list: () => [] } }, plugins.groups);
   const shell = (() => {
     try {
@@ -434,7 +434,7 @@ function doctor(cfg, plugins = { groups: {}, loaded: [], errors: [] }, settings 
     }`,
     `tunnel      ${describeTunnel(cfg, settings)}`,
     'access over HTTP',
-    ...(settings ? describeSettings(settings) : ['NOT SET UP: no authentication. Run "terminalmcp setup".']).map((l) => `  ${l}`),
+    ...(settings ? describeSettings(settings, store) : [`NOT SET UP${store.hub ? '' : ': no authentication'}. Run "${store.command} setup".`]).map((l) => `  ${l}`),
   ];
   process.stdout.write(`${out.join('\n')}\n`);
   const major = Number(process.versions.node.split('.')[0]);
@@ -474,19 +474,28 @@ async function main() {
   // people, other keys. So it has the same files in a folder of its own, and
   // everything that works on those works on it.
   if (isHub) process.env.TERMINALMCP_HOME = join(authHome(), 'hub');
-  const store = new AuthStore(authHome(), {
-    hub: isHub, port: Number(args.port) || Number(process.env.TERMINALMCP_HTTP_PORT) || (isHub ? HUB_PORT : 8787),
-  });
   const configure = (given) => {
     if (typeof given.config === 'string') process.env.TERMINALMCP_CONFIG = given.config;
     const overrides = overridesFrom(given);
     if (!isHub) return loadConfig({ overrides });
     // Not the config file of whatever folder this is started in.
-    const cfg = loadConfig({ overrides, files: [process.env.TERMINALMCP_CONFIG ?? join(store.home, 'config.json')] });
-    if (given.port === undefined && !process.env.TERMINALMCP_HTTP_PORT && !cfg.configPath) cfg.http.port = HUB_PORT;
+    const cfg = loadConfig({ overrides, port: HUB_PORT, files: [process.env.TERMINALMCP_CONFIG ?? join(authHome(), 'config.json')] });
     cfg.http.enabled = true;
     return cfg;
   };
+  /** Rules about commands and files, where there are no commands and no files. */
+  const assertHubConfig = (cfg) => {
+    const useless = ['readOnly', 'allowedRoots', 'denyCommands', 'denyPaths'].filter((k) => (Array.isArray(cfg[k]) ? cfg[k].length : cfg[k]));
+    if (!isHub || !useless.length) return;
+    throw new Error(
+      `${useless.join(', ')}: a hub runs nothing itself, so this would protect nothing. Set it on the machines ` +
+      '(for example "terminalmcp agent --read-only"), or give people less in "terminalmcp hub setup".',
+    );
+  };
+  let port;
+  try { ({ port } = configure(args).http); } catch { /* said when it matters */ }
+  const store = new AuthStore(authHome(), { hub: isHub, port: port ?? (isHub ? HUB_PORT : 8787) });
+  setBlockCommand(store.command);
   const commands = {
     ...(isHub ? hubCommands(store, args) : {
       join: () => join_(store, args),
@@ -495,17 +504,19 @@ async function main() {
     setup: () => (args.web ? openPanel(store, args, 'settings') : runSetup({ store, args })),
     key: () => runKeys({ store, args }),
     panel: () => openPanel(store, args),
-    block: () => { setBlocked(true); process.stdout.write('Blocked: nothing runs until "terminalmcp unblock".\n'); return 0; },
+    block: () => { setBlocked(true); process.stdout.write(`Blocked: nothing runs until "${store.command} unblock".\n`); return 0; },
     unblock: () => { setBlocked(false); process.stdout.write('Released.\n'); return 0; },
     service: () => runService({
       store,
       entry: ENTRY,
-      argv: process.argv.slice(process.argv.indexOf('service') + 1),
+      argv: ((argv) => (mode === 'agent' && argv[0] === 'install' ? [...argv, '--agent'] : argv))(process.argv.slice(process.argv.indexOf('service') + 1)),
       joined: readLink(store.home),
       // What those options come to, with the config file taken into account.
       understand: (argv) => {
         const given = parseArgs(argv);
-        return { ...configure(given).http, noAuth: Boolean(given.no_auth) };
+        const cfg = configure(given);
+        assertHubConfig(cfg);
+        return { ...cfg.http, noAuth: Boolean(given.no_auth) };
       },
     }),
   };
@@ -514,6 +525,12 @@ async function main() {
     // those) keeps nothing alive, and the program would leave in silence.
     const awake = setInterval(() => {}, 2 ** 30);
     try {
+      checkOptions(args._[0], args);
+      // The address that is printed is the one of the server that is running.
+      if (['key', 'setup', 'invite'].includes(args._[0]) && args.port === undefined) {
+        const live = (await runningServers(store.home)).find((x) => x.httpPort);
+        if (live) store.localUrl = `http://127.0.0.1:${live.httpPort}`;
+      }
       process.exitCode = await commands[args._[0]]();
     } catch (err) {
       process.stderr.write(`${err.message}\n`);
@@ -531,6 +548,7 @@ async function main() {
   let cfg;
   try {
     cfg = configure(args);
+    assertHubConfig(cfg);
   } catch (err) {
     process.stderr.write(`Config error: ${err.message}\n`);
     process.exit(2);
@@ -543,7 +561,7 @@ async function main() {
     settings = store.settings();
   } catch (err) {
     if (cfg.http.enabled) {
-      process.stderr.write(`Authentication settings: ${err.message}\nFix the file, or run "terminalmcp setup" after moving it away.\n`);
+      process.stderr.write(`Authentication settings: ${err.message}\nFix the file, or run "${store.command} setup" after moving it away.\n`);
       process.exit(2);
     }
   }
@@ -555,16 +573,14 @@ async function main() {
     process.stderr.write('The address of a quick tunnel changes at every start, and the machines have to find the hub again.\nRun "terminalmcp hub setup" and use a tunnel with a fixed address.\n');
     process.exit(2);
   }
-  let link = null;
-  if (!isHub && (mode === 'agent' || cfg.http.enabled) && !args.no_hub) {
+  if (mode === 'agent') {
+    let link = null;
     try {
       link = readLink(store.home);
     } catch (err) {
       process.stderr.write(`${err.message}\n`);
-      if (mode === 'agent') process.exit(2);
+      process.exit(2);
     }
-  }
-  if (mode === 'agent') {
     if (!link) {
       process.stderr.write('This machine has not joined a hub yet. On the hub, run "terminalmcp hub invite"; it says what to run here.\n');
       process.exit(2);
@@ -579,7 +595,7 @@ async function main() {
   const plugins = await loadPlugins(cfg);
   for (const e of plugins.errors) process.stderr.write(`[terminalmcp] plugin ${e.name}: ${e.message}\n`);
 
-  if (args.doctor) { doctor(cfg, plugins, settings); return; }
+  if (args.doctor) { doctor(cfg, plugins, settings, store); return; }
   if (args.list_tools) {
     const set = buildToolset(cfg.tools, { cfg, jobs: { list: () => [] } }, plugins.groups);
     const lines = [
@@ -614,7 +630,7 @@ async function main() {
     `${cfg.readOnly ? ' [READ-ONLY]' : ''}`,
   );
 
-  if (blockedSince() !== null) log('BLOCKED by the owner: nothing runs until "terminalmcp unblock"');
+  if (blockedSince() !== null) log(`BLOCKED by the owner: nothing runs until "${store.command} unblock"`);
   onBlocked((at) => {
     log('blocked by the owner: stopping everything');
     server.stopEverything({ leftover: true, before: at });
@@ -671,8 +687,12 @@ async function main() {
   if (mode === 'agent') runWithoutPort(server);
   else serveHttp(server, { ...cfg.http, gate, machines: server.machines });
 
+  if (!args.no_auth && mode !== 'agent') endRevoked({ store, monitor: server.monitor });
+
+  // Also when this machine has joined nothing yet: "terminalmcp join" is then
+  // all it takes.
   let agent = null;
-  if (link) {
+  if (!isHub && !args.no_hub) {
     agent = new Agent({ server, home: store.home, version: SERVER_VERSION, log });
     agent.start();
     process.on('SIGTERM', () => agent.stop());
@@ -684,6 +704,7 @@ async function main() {
     try {
       await startPanel({
         store, server, log, machines: server.machines ?? null,
+        httpPort: mode === 'agent' ? null : cfg.http.port,
         port: args.panel_port === undefined ? PANEL_PORT : Number(args.panel_port),
         restart: asService ? () => {
           log('restarting, as asked in the panel');
@@ -742,7 +763,34 @@ const one = (value, flag) => {
   if (value !== undefined && typeof value !== 'string') throw new Error(`--${flag} needs a value, once.`);
   return value;
 };
-const several = (value) => (value === undefined ? [] : [value].flat().flatMap((v) => String(v).split(',')).map((v) => v.trim()).filter(Boolean));
+
+/**
+ * What each command understands. A typo in one of these decides who may do
+ * what, so it is an error and not something to pass over.
+ */
+const COMMAND_OPTIONS = {
+  setup: [
+    'yes', 'web', 'no_open', 'person', 'github', 'ervisio', 'levels', 'folder', 'machines', 'org', 'org_levels', 'org_folder', 'org_machines',
+    ...['github', 'ervisio'].flatMap((p) => [`${p}_client_id`, `${p}_client_secret`, `${p}_url`]),
+    'public_url', 'tunnel_token', 'quick_tunnel', 'no_tunnel', 'session_days', 'key', 'disable', 'panel_port',
+  ],
+  key: ['name', 'person', 'levels', 'machines', 'days'],
+  panel: ['no_open', 'panel_port'],
+  invite: ['name'],
+  join: ['name', 'levels', 'folder'],
+};
+
+function checkOptions(command, args) {
+  // These are followed by options of the server itself.
+  if (command === 'service') return;
+  const known = [...(COMMAND_OPTIONS[command] ?? []), 'port', 'config', 'cwd'];
+  const flag = (k) => `--${k.replaceAll('_', '-')}`;
+  for (const k of Object.keys(args)) {
+    if (k === '_' || known.includes(k)) continue;
+    const near = known.find((x) => x.startsWith(k) || k.startsWith(x));
+    throw new Error(`"${command}" has no option ${flag(k)}.${near ? ` Did you mean ${flag(near)}?` : ''}`);
+  }
+}
 
 function hubCommands(store, args) {
   const say = (line) => process.stdout.write(`${line}\n`);
@@ -774,16 +822,20 @@ function hubCommands(store, args) {
 async function join_(store, args) {
   const [, url, code] = args._;
   if (!url || !code) throw new Error('terminalmcp join <address of the hub> <code>. The code comes from "terminalmcp hub invite", or from the panel of the hub.');
-  const levels = args.levels === undefined ? LEVELS : parseLevels(several(args.levels));
-  if (!levels.length) throw new Error('--levels needs at least one permission.');
+  const levels = args.levels === undefined ? LEVELS : parseLevels(listOf(args.levels, 'levels'));
+  const everything = levels.includes('shell') || levels.includes('desktop');
+  if (args.folder !== undefined && everything) {
+    throw new Error('--folder limits nothing for a hub that has "shell" or "desktop": with those it reaches every file anyway. Add --levels read, or --levels files.');
+  }
   const link = await joinHub({
-    home: store.home, url, code, name: one(args.name, 'name'), levels, folders: several(args.folder).map((f) => checkFolder(f, store.home)),
+    home: store.home, url, code, name: one(args.name, 'name'), levels, folders: listOf(args.folder, 'folder').map((f) => checkFolder(f, store.home)),
   });
   process.stdout.write([
     `Joined ${link.url} as "${link.name}".`,
     `Whoever the hub lets in may use this machine with at most: ${link.levels.join(', ')}.`,
-    ...(link.levels.includes('shell') ? ['So the hub is as good as an account on this computer. "leave", and join with --levels, to give it less.'] : []),
-    ...(link.levels.includes('shell') ? [] : [`It sees ${link.folders.length ? link.folders.join(', ') : 'the folder the agent is started in'}, and nothing else.`]),
+    everything
+      ? 'So the hub is as good as an account on this computer. "leave", and join with --levels read or files, to give it less.'
+      : `It sees ${link.folders.length ? link.folders.join(', ') : 'the folder the agent is started in'}, and nothing else.`,
     '',
     'Stay connected:',
     `  ${commandHint()} agent`,

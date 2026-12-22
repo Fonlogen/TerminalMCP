@@ -1097,12 +1097,19 @@ A server started with `--http` stays connected to the hub as well.
   so choose where it runs accordingly. What passes through it is readable there.
 - **People and keys can be tied to machines**, in the panel, with
   `hub setup --yes --person kid --machines laptop` or `hub key create --machines
-  laptop`; and whoever signs in ticks the machines a client gets.
-- **Two stop buttons.** The one of the hub ends what it has running everywhere;
-  the one of a machine is for that machine.
-- **A dropped connection** does not lose a call that takes less than half a
-  minute to come back. After that the answer is that nobody knows whether it
-  finished.
+  laptop`; and whoever signs in ticks the machines a client gets. Organizations
+  too (`--org-machines`): somebody in two of them gets what each gives, where it
+  gives it, not the sum of both everywhere.
+- **Two stop buttons.** The one of the hub ends everything it has started, on
+  every machine: calls, background jobs, `server &`. A machine that is away
+  hears of it when it is back. The one of a machine is for that machine.
+- **Leaving does not need the hub.** `leave` takes effect on the machine at once,
+  and ends what was running for it, whether the hub agrees or not.
+- **A dropped connection** does not lose a call if it is back within half a
+  minute. After that the answer is that nobody knows whether it finished.
+- Rules about commands and files (`--read-only`, `--allowed-root`,
+  `denyCommands`) belong on the machines, for example `agent --read-only`. A hub
+  runs nothing, so it refuses to start with them rather than ignore them.
 
 The hub always asks for a login, and keeps its settings, keys and panel apart
 from those of a server on the same computer (`~/.terminalmcp/hub`). Everything
@@ -1442,6 +1449,7 @@ src/running.js            every process that was started, and the checkpoint bef
 src/block.js              the owner's stop button
 src/panel/                the panel: its own listener, and the page
 src/service.js            starting at login, and the supervisor that keeps it up
+src/regex.js              a time limit for patterns that come from a caller
 src/hub/server.js         the hub: machines, routing, who may use which
 src/hub/agent.js          a machine's side: joining, staying connected, answering
 src/exec.js               spawning, timeouts, process-tree kills, buffering
@@ -1526,11 +1534,11 @@ quietly disappear:
 ## Testing
 
 ```bash
-npm test                 # 1424 assertions
+npm test                 # 1468 assertions
 npm run test:smoke       # stdio protocol, exec, jobs, bulk, files, profiles (102)
 npm run test:guards      # guardrails: readOnly, allowedRoots, deny*         (14)
 npm run test:tools       # extended tools: search, git, fs, archive, bulk   (172)
-npm run test:vars        # variables, interpolation, secrets, persistence    (67)
+npm run test:vars        # variables, interpolation, secrets, persistence    (68)
 npm run test:image       # PNG codec, resizing, capture back-end selection   (68)
 npm run test:screen      # the screen tool: real captures on a virtual X display (99)
 npm run test:input       # the input tool: real clicks and keys, witnessed by xev (146)
@@ -1539,7 +1547,7 @@ npm run test:browser     # a real browser: 32 actions end to end, downloads  (13
 npm run test:http        # HTTP transport: streamable, legacy SSE, tunnel     (85)
 npm run test:auth        # keys, the OAuth flow, permissions, isolation      (191)
 npm run test:panel       # the panel, the stop button, the service           (93)
-npm run test:hub         # several machines, a bad line, a hub gone bad       (74)
+npm run test:hub         # several machines, a bad line, a hub gone bad       (117)
 ```
 
 The tests spawn the **real server** and speak MCP to it — over stdio for the

@@ -20,6 +20,9 @@ export const VAR_DEFAULTS = {
   maxVarBytes: 1024 * 1024,
   maxTotalBytes: 8 * 1024 * 1024,
   varsFile: null,
+  // With `others`, a function that says what other stores hold: a limit for all
+  // of them together.
+  maxSharedBytes: Infinity,
   // Secrets stay in memory only unless this is turned on: a file on disk is a
   // different exposure than a value in a running process.
   persistSecrets: false,
@@ -117,6 +120,10 @@ export class VarStore {
         `Storing "${name}" would put the variable store at ${projected} bytes, over the ` +
         `${this.opts.maxTotalBytes} byte limit. Delete something first (vars action="list" shows sizes).`,
       );
+    }
+    const others = this.opts.others?.() ?? 0;
+    if (others + projected > this.opts.maxSharedBytes) {
+      throw new Error(`Storing "${name}" would go over what everybody who comes in this way may keep here together. Delete something, or write it to a file.`);
     }
     if (!existing && this.map.size >= this.opts.maxVars) {
       throw new Error(`Variable limit reached (${this.opts.maxVars}). Delete some first.`);
@@ -297,11 +304,11 @@ export class VarStore {
     }
   }
 
+  /** Only what is not written yet: the file may have a newer version, by another process. */
   flush() {
-    if (this._saveTimer) {
-      clearTimeout(this._saveTimer);
-      this._saveTimer = null;
-    }
+    if (!this._saveTimer) return false;
+    clearTimeout(this._saveTimer);
+    this._saveTimer = null;
     return this.saveNow();
   }
 }

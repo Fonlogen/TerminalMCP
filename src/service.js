@@ -64,10 +64,16 @@ function commandLine(pid) {
 
 /**
  * A number in a file says little: after a crash or a power cut it may belong to
- * something else by now. So it also has to look like what was written down.
+ * something else by now. So it also has to look like what was written down —
+ * and a hub and a server can live here side by side, so also like the right one.
  */
-const isSupervisor = (pid) => alive(pid) && / service run$/.test(commandLine(pid) ?? ' service run');
-const isServer = (pid) => alive(pid) && / (--http|agent|hub)( |$)/.test(commandLine(pid) ?? ' --http');
+export const looksLike = (hub) => ({
+  isSupervisor: (pid) => {
+    const line = alive(pid) ? commandLine(pid) ?? (hub ? ' hub service run' : ' service run') : '';
+    return / service run$/.test(line) && / hub service run$/.test(line) === hub;
+  },
+  isServer: (pid) => alive(pid) && (hub ? /\.js"? hub( |$)/ : /\.js"? (--http|agent)( |$)/).test(commandLine(pid) ?? (hub ? '.js hub' : '.js --http')),
+});
 
 // ---------------------------------------------------- what starts it at login
 
@@ -219,7 +225,7 @@ class Log {
 export const backoff = (failures) => (failures === 0 ? 0 : Math.min(60000, 1000 * 2 ** (failures - 1)));
 
 /** Be the only one. The file names whoever is; one that is gone does not count. */
-async function claim(file) {
+async function claim(file, isSupervisor) {
   const mine = String(process.pid);
   const holder = () => { try { return readFileSync(file, 'utf8'); } catch { return null; } };
   for (let i = 0; i < 5; i++) {
@@ -246,7 +252,7 @@ export async function supervise({ home, entry, node = process.execPath }) {
   const config = readJson(f.config);
   if (!config) throw new Error('The service is not installed: "service install" does that.');
   mkdirSync(home, { recursive: true, mode: 0o700 });
-  await claim(f.lock);
+  await claim(f.lock, looksLike(config.mode === 'hub').isSupervisor);
   const log = new Log(f.log);
   let child = null;
   let failures = 0;
@@ -346,7 +352,8 @@ export async function runService({ store, argv, entry, understand, joined = null
   const f = files(home);
   const [action = 'status', ...rest] = argv;
   const plan = () => platformPlan({ entry, home, uid: userInfo().uid, hub: store.hub });
-  const me = `terminalmcp ${store.hub ? 'hub ' : ''}`;
+  const me = `${store.command} `;
+  const { isSupervisor, isServer } = looksLike(store.hub);
   const running = () => {
     const s = readJson(f.state);
     return s && isSupervisor(s.pid) ? s : null;
@@ -401,7 +408,7 @@ export async function runService({ store, argv, entry, understand, joined = null
       if (!agent && isExposed(understand(rest), settings)) {
         throw new Error(
           'That would leave a shell open to the network from every start of this computer, without a login.\n' +
-          'Run "terminalmcp setup" first, or install it without --host and --tunnel.',
+          `Run "${me}setup" first, or install it without --host and --tunnel.`,
         );
       }
       const p = plan();
@@ -438,7 +445,7 @@ export async function runService({ store, argv, entry, understand, joined = null
       const fromEnv = [
         ...Object.values(settings?.providers ?? {}).map((x) => x.clientSecret), settings?.tunnel?.token,
       ].filter((v) => typeof v === 'string' && v.startsWith('env:'));
-      if (fromEnv.length) say(`Note: ${fromEnv.join(', ')} will not be set for a program started at login. Run "terminalmcp setup" and give the value itself.`);
+      if (fromEnv.length) say(`Note: ${fromEnv.join(', ')} will not be set for a program started at login. Run "${me}setup" and give the value itself.`);
       if (!settings?.enabled && !agent) say('Note: there is no login. Every program and every account on this computer can use it.');
       return report();
     }

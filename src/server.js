@@ -65,7 +65,9 @@ process.stderr.on('error', () => {});
 
 export function log(...args) {
   // stdout carries the protocol — diagnostics must go to stderr only.
-  process.stderr.write(`[terminalmcp] ${args.join(' ')}\n`);
+  // Names and messages come from elsewhere; what a terminal would act on does
+  // not belong in them.
+  process.stderr.write(`[terminalmcp] ${args.join(' ').replace(/[\0-\x08\x0b-\x1f\x7f-\x9f]/g, ' ')}\n`);
 }
 
 /** The account that stdio, and HTTP without authentication, run as. */
@@ -74,6 +76,13 @@ export const LOCAL_USER = 'local';
 // Accounts come from a list the owner wrote, or from an organization, so this
 // is a backstop rather than a limit anyone should meet.
 const MAX_VIEWS = 256;
+
+// Who comes through a hub is on a list this machine does not know, so for those
+// there are limits: on how many at a time, and on what they keep here together.
+const MAX_HUB_USERS = 200;
+const HUB_SHARE = 8;
+/** Whether an account, or the owner of a job or a watcher, came through a hub. */
+export const viaHub = (user) => String(user).startsWith('hub:');
 
 export class Server {
   /**
@@ -112,11 +121,13 @@ export class Server {
   workspace(user) {
     let ws = this.workspaces.get(user);
     if (!ws) {
+      if (viaHub(user)) this._makeRoom();
       const { varsFile } = this.cfg;
       // One file each: a shared one would put everybody's values in the hands
       // of whoever starts first after a restart.
       ws = this._space(user, varsFile && user !== LOCAL_USER ? `${varsFile}.${encodeURIComponent(user)}` : varsFile);
       const corners = new Map();
+      ws.corners = corners;
       ws.corner = (key) => {
         // In memory only: there is no secret worth keeping in one.
         if (!corners.has(key)) corners.set(key, this._space(`${user} ${key}`, null));
@@ -125,6 +136,21 @@ export class Server {
       this.workspaces.set(user, ws);
     }
     return ws;
+  }
+
+  /** Everything there is of the accounts of a hub, corners included. */
+  _hubSpaces() {
+    return [...this.workspaces].filter(([user]) => viaHub(user)).flatMap(([user, ws]) => [ws, ...ws.corners.values()].map((space) => ({ user, space })));
+  }
+
+  _makeRoom() {
+    const users = [...this.workspaces.keys()].filter(viaHub);
+    if (users.length < MAX_HUB_USERS) return;
+    const busy = new Set(this._hubSpaces().filter(({ space }) => space.vars.map.size || space.jobs.list().some((j) => j.run.running)).map(({ user }) => user));
+    const idle = users.find((user) => !busy.has(user));
+    if (idle === undefined) throw new Error('Too many accounts have variables or jobs on this machine through the hub.');
+    this.workspaces.delete(idle);
+    for (const [key, view] of this.views) if (view.principal.user === idle) this.views.delete(key);
   }
 
   _space(owner, varsFile) {
@@ -138,6 +164,10 @@ export class Server {
         maxVars: cfg.maxVars,
         maxVarBytes: cfg.maxVarBytes,
         maxTotalBytes: cfg.maxVarsTotalBytes,
+        ...(viaHub(owner) ? {
+          maxSharedBytes: cfg.maxVarsTotalBytes * HUB_SHARE,
+          others: () => this._hubSpaces().reduce((n, { space }) => n + (space.owner === owner ? 0 : space.vars.totalBytes()), 0),
+        } : {}),
       }),
     };
   }
@@ -145,7 +175,7 @@ export class Server {
   /** The toolset for a caller. No principal means the local user. */
   viewFor(principal) {
     if (!principal) return this.local;
-    const key = JSON.stringify([principal.user, principal.levels, principal.folders]);
+    const key = JSON.stringify([principal.user, principal.levels, principal.folders, principal.writable]);
     let view = this.views.get(key);
     if (view) {
       // Same permissions, maybe another client: only the audit line differs.
@@ -171,17 +201,19 @@ export class Server {
    * Stop everything this server started. Returns the counts, for the log.
    * What a command left running on purpose (`server &`) survives the end of
    * the server, as it would the end of a terminal; it does not survive a block.
+   * `whose` picks accounts: a hub can only stop what came through it.
    */
-  stopEverything({ leftover = false, before = Infinity } = {}) {
+  stopEverything({ leftover = false, before = Infinity, whose = () => true } = {}) {
     let jobs = 0;
-    for (const ws of this.workspaces.values()) {
+    for (const [user, ws] of this.workspaces) {
+      if (!whose(user)) continue;
       ws.vars.flush();
       jobs += ws.jobs.killAll('SIGTERM', before);
     }
     // And what somebody is still waiting for, not just the background jobs.
-    killRuns(() => true, { leftover, before });
+    killRuns((call) => whose(call?.who.user ?? LOCAL_USER), { leftover, before });
     // A browser we launched must not outlive the server that launched it.
-    return { jobs, watchers: stopAllWatchers(before), browsers: killBrowserSync(before) };
+    return { jobs, watchers: stopAllWatchers(before, whose), browsers: killBrowserSync(before, whose) };
   }
 
   /**
@@ -216,7 +248,7 @@ export class Server {
           session.protocolVersion = SUPPORTED_PROTOCOLS.includes(requested) ? requested : LATEST_PROTOCOL;
           session.clientInfo = params?.clientInfo ?? null;
           log(
-            `initialize from ${session.clientInfo?.name ?? 'unknown client'} ` +
+            `initialize from ${JSON.stringify(String(session.clientInfo?.name ?? 'unknown client').slice(0, 80))} ` +
             `(protocol ${requested ?? 'unspecified'} -> ${session.protocolVersion})`,
           );
           return result(id, {

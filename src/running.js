@@ -7,7 +7,7 @@
 
 import { AsyncLocalStorage } from 'node:async_hooks';
 import process from 'node:process';
-import { BLOCKED_MESSAGE, blockedSince } from './block.js';
+import { blockedMessage, blockedSince } from './block.js';
 import { PolicyError } from './policy.js';
 
 const POSIX = process.platform !== 'win32';
@@ -35,7 +35,7 @@ export const isPartOf = (call, id) => {
 
 /** Why the current work has to end here, or null. */
 export function haltReason(call = currentCall()) {
-  if (blockedSince() !== null) return BLOCKED_MESSAGE;
+  if (blockedSince() !== null) return blockedMessage();
   for (let c = call; c; c = c.parent) if (c.stopped) return STOPPED_MESSAGE;
   return null;
 }

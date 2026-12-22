@@ -9,6 +9,7 @@ import { compileGlobList } from '../glob.js';
 import { walk, looksBinaryPath, looksBinaryBuffer, DEFAULT_SKIP_DIRS } from '../walk.js';
 import { truncateMiddle } from '../format.js';
 import { unifiedDiff } from '../diff.js';
+import { isQuick, patienceOf, tester, within } from '../regex.js';
 
 const P = {
   path: { type: 'string', description: 'File or directory to search. Default: server cwd.' },
@@ -147,6 +148,8 @@ export function createHandlers({ cfg }) {
       if (!st) throw new Error(`Path not found: ${root}`);
 
       const re = buildPattern(p);
+      const patience = patienceOf(cfg);
+      const limited = (text, work) => (isQuick(re, text.length) ? work() : within(patience, work));
       const include = compileGlobList(p.glob);
       const exclude = compileGlobList(p.exclude);
       const hasExclude = Boolean(p.exclude && p.exclude.length);
@@ -180,14 +183,14 @@ export function createHandlers({ cfg }) {
 
         const text = buf.toString('utf8');
         re.lastIndex = 0;
-        if (!re.test(text)) continue;
+        if (!limited(text, () => re.test(text))) continue;
 
         if (doReplace) {
           re.lastIndex = 0;
-          const updated = text.replace(re, p.replace);
+          const updated = limited(text, () => text.replace(re, p.replace));
           if (updated === text) continue;
           re.lastIndex = 0;
-          const count = (text.match(re) || []).length;
+          const count = limited(text, () => (text.match(re) || []).length);
           totalMatches += count;
           if (p.dry_run) {
             perFile.push({
@@ -213,16 +216,18 @@ export function createHandlers({ cfg }) {
 
         const lines = text.split('\n');
         const hits = [];
-        for (let i = 0; i < lines.length; i++) {
-          re.lastIndex = 0;
-          if (!re.test(lines[i])) continue;
-          hits.push(i);
-          if (totalMatches + hits.length >= maxResults) { capped = true; break; }
-        }
+        limited(text, () => {
+          for (let i = 0; i < lines.length; i++) {
+            re.lastIndex = 0;
+            if (!re.test(lines[i])) continue;
+            hits.push(i);
+            if (totalMatches + hits.length >= maxResults) { capped = true; break; }
+          }
+        });
         // A multiline pattern can match across lines and hit nothing per-line.
         if (!hits.length) {
           re.lastIndex = 0;
-          const m = re.exec(text);
+          const m = limited(text, () => re.exec(text));
           if (m) hits.push(text.slice(0, m.index).split('\n').length - 1);
         }
         if (!hits.length) continue;
@@ -300,7 +305,7 @@ export function createHandlers({ cfg }) {
       const include = compileGlobList(p.glob);
       const exclude = compileGlobList(p.exclude);
       const hasExclude = Boolean(p.exclude && p.exclude.length);
-      const nameRe = p.name ? new RegExp(p.name, 'i') : null;
+      const named = p.name ? tester(new RegExp(p.name, 'i'), patienceOf(cfg)) : null;
       const type = p.type || 'file';
       const limit = p.limit ?? 300;
       const now = Date.now();
@@ -321,7 +326,7 @@ export function createHandlers({ cfg }) {
         if (type === 'file' && e.isDir) continue;
         if (!include(e.relPath)) continue;
         if (hasExclude && exclude(e.relPath)) continue;
-        if (nameRe && !nameRe.test(e.relPath.split('/').pop())) continue;
+        if (named && !named(e.relPath.split('/').pop())) continue;
         if (!e.isDir) {
           if (p.min_size !== undefined && e.size < p.min_size) continue;
           if (p.max_size !== undefined && e.size > p.max_size) continue;

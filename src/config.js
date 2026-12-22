@@ -255,6 +255,8 @@ export function loadConfig({ cwd = process.cwd(), overrides = {}, files = null, 
     ...(overrides.screenshots || {}),
   };
   cfg.undo = { ...DEFAULTS.undo, ...(fileCfg.undo || {}), ...(envCfg.undo || {}), ...(overrides.undo || {}) };
+  for (const key of ['maxBytes', 'maxChangeBytes']) cfg.undo[key] = parseSize(cfg.undo[key], `undo.${key}`);
+  if (!Number.isFinite(cfg.undo.days) || cfg.undo.days < 0) throw new Error(`undo.days must be a number, not ${JSON.stringify(cfg.undo.days)}`);
   // Per-plugin settings merge one level down, so setting a Discord token in a
   // config file does not erase the Telegram block next to it.
   cfg.pluginConfig = { ...(fileCfg.pluginConfig || {}) };
@@ -274,6 +276,14 @@ export function loadConfig({ cwd = process.cwd(), overrides = {}, files = null, 
   cfg.denyPaths = compileRegexes(cfg.denyPaths, 'denyPaths');
 
   return cfg;
+}
+
+/** Bytes, as a number or like "500MB". Anything else would quietly be nothing at all. */
+function parseSize(value, label) {
+  if (Number.isFinite(value) && value >= 0) return value;
+  const m = /^(\d+(?:\.\d+)?)\s*([kmg]?)b?$/i.exec(String(value).trim());
+  if (!m) throw new Error(`${label} must be a number of bytes, or like "500MB", not ${JSON.stringify(value)}`);
+  return Math.round(Number(m[1]) * 1024 ** ['', 'k', 'm', 'g'].indexOf(m[2].toLowerCase()));
 }
 
 function compileRegexes(list, label) {

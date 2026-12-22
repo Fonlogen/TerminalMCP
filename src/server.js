@@ -122,14 +122,20 @@ export class Server {
   }
 
   /** What belongs to one account, created the first time it shows up. */
-  workspace(user) {
+  workspace(user, realm) {
     let ws = this.workspaces.get(user);
+    if (ws && ws.realm !== realm) {
+      // Somebody else of the same name.
+      ws.jobs.killAll('SIGTERM');
+      ws = undefined;
+    }
     if (!ws) {
       if (viaHub(user)) this._makeRoom();
       const { varsFile } = this.cfg;
       // One file each: a shared one would put everybody's values in the hands
       // of whoever starts first after a restart.
-      ws = this._space(user, varsFile && user !== LOCAL_USER ? `${varsFile}.${encodeURIComponent(user)}` : varsFile);
+      ws = this._space(user, varsFile && user !== LOCAL_USER ? `${varsFile}.${encodeURIComponent(user)}${realm ? `.${realm}` : ''}` : varsFile);
+      ws.realm = realm;
       const corners = new Map();
       ws.corners = corners;
       ws.corner = (key) => {
@@ -179,7 +185,7 @@ export class Server {
   /** The toolset for a caller. No principal means the local user. */
   viewFor(principal) {
     if (!principal) return this.local;
-    const key = JSON.stringify([principal.user, principal.levels, principal.folders, principal.writable]);
+    const key = JSON.stringify([principal.user, principal.levels, principal.folders, principal.writable, principal.realm]);
     let view = this.views.get(key);
     if (view) {
       // Same permissions, maybe another client: only the audit line differs.
@@ -191,7 +197,7 @@ export class Server {
     view = new ToolView({
       cfg: this.cfg,
       plugins: this.plugins,
-      workspace: this.workspace(principal.user),
+      workspace: this.workspace(principal.user, principal.realm),
       principal,
       monitor: this.monitor,
       history: this.history,

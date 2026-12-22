@@ -355,21 +355,21 @@ async function loadChanges() {
 }
 
 const place = (p) => h('code', {}, p);
-const verb = (c) => (c.reverts.length ? 'Undone' : c.did[0].toUpperCase() + c.did.slice(1));
+const verb = (c) => (c.pure ? 'Undone' : c.did[0].toUpperCase() + c.did.slice(1));
 
 function drawChanges() {
   if (!$('changes') || !changes) return;
   const all = changes.changes;
   // An undo is shown at what it has undone, for as long as that is here.
   const here = new Set(all.map((c) => c.id));
-  const shown = all.filter((c) => !c.reverts.length || !c.reverts.some((r) => here.has(r)));
+  const shown = all.filter((c) => !c.pure || !c.reverts.some((r) => here.has(r)));
   syncRows($('changes'), shown, (c) => c.id, 'None yet. When a client writes, moves or deletes a file, it can be taken back here.', (c) => {
     const state_ = h('p', { class: 'soft small' });
     const tools = h('div', { class: 'tools' });
     let drawn = null;
     return [
       h('li', {},
-        h('div', {}, h('p', { class: 'title' }, verb(c), ' ', h('span', { class: 'soft' }, `by ${c.client}${c.user === 'local' ? '' : `, ${c.user.replace(/^hub:/, '')}`}${c.reverts.length ? '' : ` with ${c.tool}`}`)),
+        h('div', {}, h('p', { class: 'title' }, verb(c), ' ', h('span', { class: 'soft' }, `by ${c.client}${c.user === 'local' ? '' : `, ${c.user.replace(/^hub:/, '')}`}${c.pure ? '' : ` with ${c.tool}`}`)),
           h('div', { class: 'places' }, c.paths.slice(0, 3).map(place), c.files > 3 && h('span', { class: 'soft small' }, `and ${c.files - 3} more`)), state_),
         tools),
       (now) => {
@@ -399,7 +399,11 @@ async function takeBack(ids, force = false) {
   try {
     const out = await call('undo', { ids, force });
     if ($('dialog').open) $('dialog').close();
-    if (out.left.length) tell('Most of it is undone', `Left as it is, because no copy was kept: ${out.left.join(', ')}`);
+    const said = [
+      out.left.length && `Left as it is, because no copy was kept or it is somewhere else now: ${out.left.join(', ')}`,
+      out.notes.length && `Of what was replaced, this could not be kept: ${out.notes.join(', ')}`,
+    ].filter(Boolean);
+    if (said.length) tell('Undone, with an exception', said.join('. '));
   } catch (err) {
     if (err.status === 401) return;
     const { problems, change, done = [] } = err.more ?? {};
@@ -410,7 +414,7 @@ async function takeBack(ids, force = false) {
         done.length > 0 && h('p', {}, `${done.length} change${done.length === 1 ? ' is' : 's are'} undone. The next one is in the way:`),
         h('ul', { class: 'problems' }, problems.slice(0, 12).map((p) => h('li', {}, place(p.path), h('span', { class: 'soft small' }, p.why)))),
         problems.length > 12 && h('p', { class: 'soft small' }, `and ${problems.length - 12} more`),
-        h('p', {}, 'Undoing it anyway replaces what is there now. That is kept as well, so it can be brought back.'),
+        h('p', {}, 'Undoing it anyway replaces what is there now. That is kept with the undo, so it can be brought back; if it is too large for that, nothing is touched.'),
         h('div', { class: 'tools' }, closeButton('Leave it'), h('button', { type: 'button', class: 'main', onclick: () => takeBack(ids.slice(ids.indexOf(change)), true) }, 'Undo anyway'))));
     }
   }

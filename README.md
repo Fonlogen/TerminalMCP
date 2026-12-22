@@ -486,15 +486,20 @@ node bin/terminalmcp.js undo --since mxyqcf8j
 - **One call is one change**, however many files it touched: a `tool_bulk`, or a
   replacement across a project, goes back as a whole.
 - **It does not overwrite blindly.** If a file was changed again since, it says
-  which and by what, and touches nothing. `force` does it all the same.
-- **An undo can be undone.** What it replaced is kept too.
+  which and by what, and touches nothing. `force` does it all the same, and keeps
+  what it replaces; what is too large to be kept is not replaced.
+- **An undo can be undone.**
+- **"The last one" is the client's own.** With several clients at work, the
+  others' changes are in the list and can be undone by their id.
 - **Not covered: what a command does.** `rm` in a shell, `git checkout`, an
   installer. The file tools cannot know about those.
 - Everybody sees and undoes only their own changes; the owner of the machine, in
-  the panel and on the command line, everybody's.
+  the panel and on the command line, everybody's. A link that was put in the
+  place of a folder since is not followed.
 
 The copies are in `~/.terminalmcp/undo`, for 7 days and up to 500 MB, the oldest
-going first. **That includes deleted files**: to be rid of one at once, delete it
+going first — and when several people share a machine, those of whoever takes
+the most room. **That includes deleted files**: to be rid of one at once, delete it
 with a command, or run `undo clear`. A file too large to keep (100 MB for one
 call) is changed all the same, and the answer says that it cannot be undone.
 `--no-undo` switches it off.
@@ -1571,7 +1576,7 @@ quietly disappear:
 ## Testing
 
 ```bash
-npm test                 # 1560 assertions
+npm test                 # 1604 assertions
 npm run test:smoke       # stdio protocol, exec, jobs, bulk, files, profiles (102)
 npm run test:guards      # guardrails: readOnly, allowedRoots, deny*         (14)
 npm run test:tools       # extended tools: search, git, fs, archive, bulk   (172)
@@ -1584,8 +1589,8 @@ npm run test:browser     # a real browser: 32 actions end to end, downloads  (13
 npm run test:http        # HTTP transport: streamable, legacy SSE, tunnel     (85)
 npm run test:auth        # keys, the OAuth flow, permissions, isolation      (191)
 npm run test:panel       # the panel, the stop button, the service           (93)
-npm run test:hub         # several machines, a bad line, a hub gone bad       (117)
-npm run test:undo        # every file tool there and back, random runs of them (92)
+npm run test:hub         # several machines, a bad line, a hub gone bad       (120)
+npm run test:undo        # every file tool there and back, random runs of them (133)
 ```
 
 The tests spawn the **real server** and speak MCP to it — over stdio for the

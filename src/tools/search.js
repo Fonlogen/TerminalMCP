@@ -3,14 +3,14 @@
 // These matter most for token cost: reading whole files to locate one symbol
 // is the single most expensive habit an agent has.
 
-import { readFile, writeFile, stat } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import { resolveSafePath } from '../guards.js';
 import { compileGlobList } from '../glob.js';
 import { walk, looksBinaryPath, looksBinaryBuffer, DEFAULT_SKIP_DIRS } from '../walk.js';
 import { truncateMiddle } from '../format.js';
 import { unifiedDiff } from '../diff.js';
-import { willWrite } from '../undo.js';
-import { isQuick, patienceOf, tester, within } from '../regex.js';
+import { save } from '../undo.js';
+import { limiter, patienceOf, tester } from '../regex.js';
 
 const P = {
   path: { type: 'string', description: 'File or directory to search. Default: server cwd.' },
@@ -149,8 +149,8 @@ export function createHandlers({ cfg }) {
       if (!st) throw new Error(`Path not found: ${root}`);
 
       const re = buildPattern(p);
-      const patience = patienceOf(cfg);
-      const limited = (text, work) => (isQuick(re, text.length) ? work() : within(patience, work));
+      const within = limiter(re, patienceOf(cfg));
+      const limited = (text, work) => within(text.length, work);
       const include = compileGlobList(p.glob);
       const exclude = compileGlobList(p.exclude);
       const hasExclude = Boolean(p.exclude && p.exclude.length);
@@ -208,8 +208,7 @@ export function createHandlers({ cfg }) {
               totalMatches -= count;
               continue;
             }
-            await willWrite(entry.absPath);
-            await writeFile(entry.absPath, updated, 'utf8');
+            await save(cfg, entry.absPath, updated);
             filesChanged++;
             perFile.push({ relPath: entry.relPath, count });
           }

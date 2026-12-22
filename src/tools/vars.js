@@ -1,10 +1,10 @@
 // Group: vars — server-side variables, so a value need not travel back
 // through the conversation to be reused.
 
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { resolveSafePath } from '../guards.js';
 import { truncateMiddle } from '../format.js';
-import { willWrite } from '../undo.js';
+import { save } from '../undo.js';
 import { describeType, previewOf } from '../vars.js';
 
 const ACTIONS = ['set', 'get', 'list', 'delete', 'clear', 'append', 'incr', 'load', 'save'];
@@ -206,8 +206,7 @@ export function createHandlers({ cfg, vars }) {
           if (value === undefined) throw new Error(`${p.name} is not set`);
           const abs = resolveSafePath(cfg, p.path, { forWrite: true });
           const text = typeof value === 'string' ? value : `${JSON.stringify(value, null, 2)}\n`;
-          await willWrite(abs);
-          await writeFile(abs, text, 'utf8');
+          await save(cfg, abs, text);
           return `wrote ${p.name} to ${abs} (${humanBytes(Buffer.byteLength(text, 'utf8'))})`;
         }
 

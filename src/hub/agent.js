@@ -7,7 +7,7 @@
 // the same code that restricts any other client: a hub that was taken over is
 // one more caller with those permissions.
 
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { hostname, release, type } from 'node:os';
 import { join } from 'node:path';
@@ -438,6 +438,8 @@ export class Agent {
         user: `hub:${clean(who?.user, 100)}`,
         client: clean(who?.client ?? 'unknown client', 80),
         via: 'hub',
+        // The "anna" of one hub is not the "anna" of the next.
+        realm: createHash('sha256').update(link.token).digest('hex').slice(0, 8),
         levels: intersectLevels(Array.isArray(who?.levels) ? who.levels : [], link.levels),
         folders: this._foldersOf(link),
       };

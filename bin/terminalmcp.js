@@ -28,7 +28,7 @@ import { checkFolder, describeSettings, listOf, runKeys, runSetup } from '../src
 import { resolveSecret } from '../src/plugins.js';
 import { detectAvailable, resolveShell } from '../src/shells.js';
 import { buildToolset, describeGroups, GROUP_NAMES, ALIASES } from '../src/tools/index.js';
-import { History } from '../src/undo.js';
+import { History, visible } from '../src/undo.js';
 import { findBrowser } from '../src/cdp.js';
 import { LINUX_CAPTURERS, sessionType } from '../src/screen.js';
 import { BUILTIN_PLUGINS, describePlugins, loadPlugins, parsePluginList } from '../src/plugins.js';
@@ -640,7 +640,8 @@ async function main() {
     `${cfg.readOnly ? ' [READ-ONLY]' : ''}`,
   );
 
-  server.history?.start();
+  // Switched off, what is still there goes when its time has come all the same.
+  if (!isHub) (server.history ?? new History({ ...cfg.undo, dir: join(store.home, 'undo'), log })).start();
   if (blockedSince() !== null) log(`BLOCKED by the owner: nothing runs until "${store.command} unblock"`);
   onBlocked((at) => {
     log('blocked by the owner: stopping everything');
@@ -838,13 +839,14 @@ async function undo(history, args) {
   // A flag takes the word after it: "undo --force <id>".
   const force = args.force !== undefined;
   const id = typeof args.force === 'string' ? args.force : first;
-  const line = (c) => `${c.id}  ${new Date(c.at).toLocaleString()}  ${c.client}${c.user === 'local' ? '' : ` (${c.user})`}  ` +
-    `${c.reverts.length ? `undo of ${c.reverts.join(', ')}` : `${c.tool}, ${c.did}`}\n${c.paths.map((p) => `    ${p}`).join('\n')}${c.files > c.paths.length ? `\n    … ${c.files} in all` : ''}` +
+  const line = (c) => `${c.id}  ${new Date(c.at).toLocaleString()}  ${visible(c.client)}${c.user === 'local' ? '' : ` (${visible(c.user)})`}  ` +
+    `${c.reverts.length ? `undo of ${c.reverts.join(', ')}` : `${c.tool}, ${c.did}`}\n${c.paths.map((p) => `    ${visible(p)}`).join('\n')}${c.files > c.paths.length ? `\n    … ${c.files} in all` : ''}` +
     `${c.undone ? `\n    undone by ${c.undone}` : ''}${c.complete ? '' : '\n    interrupted'}`;
 
   if (id === 'clear') {
     const { bytes } = history.usage();
-    say(`Deleted the copies of ${history.clear()} change(s), ${Math.round(bytes / 1048576)} MB. They cannot be undone any more.`);
+    const n = history.clear();
+    say(`Deleted the copies of ${n} change(s), about ${Math.round(bytes / 1048576)} MB. They cannot be undone any more.`);
     return 0;
   }
   if (id === 'diff') {
@@ -867,11 +869,12 @@ async function undo(history, args) {
   try {
     const out = await history.revert(plan, { force, meta: { user: 'local', owner: 'local', client: 'command line' } });
     say(`Undone: ${out.undone.join(', ')}. To take that back: terminalmcp undo ${out.id}`);
-    for (const path of out.left) say(`Left as it is: ${path}`);
+    for (const path of out.left) say(`Left as it is: ${visible(path)}`);
+    for (const note of out.notes) say(`Not kept: ${note}`);
     return 0;
   } catch (err) {
     if (err.done?.length) say(`Undone before that: ${err.done.join(', ')} (as ${err.by}).`);
-    throw err.problems ? new Error(`${err.message}\nNothing of it was touched. See "terminalmcp undo diff ${err.change}"; --force undoes it anyway.`) : err;
+    throw err.problems ? new Error(`${err.message}\nNothing of it was touched. See "terminalmcp undo diff ${err.change}"; --force undoes it anyway, and keeps what is there now.`) : err;
   }
 }
 

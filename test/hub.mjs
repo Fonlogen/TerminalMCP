@@ -149,6 +149,14 @@ async function units(dir) {
   const gaveUp = (fn) => { try { fn(); return false; } catch (e) { return /takes too long/.test(e.message); } };
   check('a pattern that never ends is ended', gaveUp(() => within(150, () => /^(a+)+$/.test(`${'a'.repeat(40)}b`))) && gaveUp(() => tester(/^(x*)*$/, 150)(`${'x'.repeat(40)}y`)) && Date.now() - t0 < 1500);
   check('...also one that is only slow when a match may begin anywhere', !isQuick(/a.*b/, 20000) && isQuick(/^a.*b/, 20000) && isQuick(/plain/, 2e6) && !isQuick(/^(a|b)+$/, 30));
+  const ways = '(a|a)'.repeat(33);
+  check('...or that only chooses, but often', !isQuick(new RegExp(`^${ways}b`), 40) && gaveUp(() => tester(new RegExp(`^${ways}b`), 150)('a'.repeat(40))) && !isQuick(/^a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?$/, 30));
+  const many = tester(/^(a|b|ab)*$/, 60);
+  const from = Date.now();
+  let tries = 0;
+  for (; tries < 200; tries++) try { many(`${'ab'.repeat(18)}c`); } catch { /* one after the other */ }
+  check('many that are slow are not allowed the time of each', Date.now() - from < 2500, `${Date.now() - from} ms`);
+  check('...while the globs people write stay quick', [/^(?:.*\/)?src\/.*$/, /^src\/(?:.*\/)?[^/]*\.(?:js|ts)$/].every((re) => isQuick(re, 80)));
   check('...and ordinary ones are not', tester(/^[^/]*\.js$/)('a.js') && within(100, () => 'a1b22'.match(/\d+/g)).length === 2);
 
   const o = { node: '/n', entry: '/e.js', userHome: '/u', uid: 1, home: '/u/.terminalmcp/hub', hub: true };

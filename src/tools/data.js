@@ -1,11 +1,11 @@
 // Group: data — JSON surgery, diff/patch, and the encode/hash utilities you
 // would otherwise shell out to a one-liner for.
 
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { createHash, randomUUID, randomBytes } from 'node:crypto';
 import { resolveSafePath } from '../guards.js';
 import { truncateMiddle } from '../format.js';
-import { willWrite } from '../undo.js';
+import { save } from '../undo.js';
 import { unifiedDiff, diffStats, applyUnifiedDiff, toLines } from '../diff.js';
 
 export const TOOLS = [
@@ -269,8 +269,7 @@ export function createHandlers({ cfg }) {
 
       const text = indent === 0 ? JSON.stringify(updated) : `${JSON.stringify(updated, null, indent)}\n`;
       if (!file) return `${summary} (inline — nothing written)\n${truncateMiddle(text, cap).text}`;
-      await willWrite(file);
-      await writeFile(file, text, 'utf8');
+      await save(cfg, file, text);
       return `${summary} -> ${file} (${text.length} bytes)`;
     },
 
@@ -337,8 +336,7 @@ export function createHandlers({ cfg }) {
             `Nothing was written. Re-read the file and rebuild the patch.`,
           );
         }
-        await willWrite(abs);
-        await writeFile(abs, result.text, 'utf8');
+        await save(cfg, abs, result.text);
         const s = diffStats(text, result.text);
         lines.push(`written: +${s.added} -${s.removed}`);
         return lines.join('\n');

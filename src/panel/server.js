@@ -23,6 +23,7 @@ import { providerInfo } from '../auth/providers.js';
 import { PROVIDER_NAMES } from '../auth/store.js';
 import { blockedSince, setBlocked } from '../block.js';
 import { applyForm, callbackUrls, lookupAccount } from '../setup.js';
+import { isPureUndo, visible } from '../undo.js';
 
 export const PANEL_PORT = 8788;
 /** How the server leaves when it wants to be started again. See service.js. */
@@ -247,6 +248,15 @@ export async function startPanel({
     };
   };
 
+  /** What a page may show of a change: no trick with characters, and no secret in a path. */
+  const clean = (user) => (text) => {
+    const ws = server?.workspaces.get(user);
+    return [ws?.vars, ...[...ws?.corners.values() ?? []].map((c) => c.vars)].reduce((t, vars) => vars?.scrub(t) ?? t, visible(text));
+  };
+  const forPage = ({ id, at, user, client, tool, did, files, paths, reverts, undone, complete, own }) => ({
+    id, at, user, client: visible(client), tool, did, files, paths: paths.map(clean(user)), reverts, undone, complete, pure: isPureUndo({ reverts, own }),
+  });
+
   const note = (text) => monitor?.note({ user: 'owner', client: 'panel', tool: null, summary: text, ok: true });
 
   /** POST /api/<name>. What it returns is the answer. */
@@ -276,28 +286,29 @@ export async function startPanel({
     },
     changes() {
       if (!history) throw new Problem(404, 'Undo is switched off.');
-      return { changes: history.list().slice(0, 300), days: history.days, maxBytes: history.maxBytes, bytes: history.usage().bytes };
+      return { changes: history.list().slice(0, 300).map(forPage), days: history.days, maxBytes: history.maxBytes, bytes: history.usage().bytes };
     },
     async diff({ id }) {
       const change = history?.get(id);
       if (!change) throw new Problem(404, 'It is not kept any more.');
-      return { text: (await history.describe(change)).slice(0, 400000) };
+      const text = (await history.describe(change)).slice(0, 400000);
+      return { text: text.split('\n').map(clean(change.user)).join('\n') };
     },
     /** What "undo everything from here on" comes to, before it is done. */
     plan({ since }) {
       const plan = history?.since(String(since));
       if (!plan) throw new Problem(404, 'It is not kept any more.');
-      return { changes: plan };
+      return { changes: plan.map(forPage) };
     },
     async undo({ ids, force }) {
       if (!history || !Array.isArray(ids) || !ids.length || ids.length > 1000) throw new Problem(400, 'Which ones?');
       try {
         const out = await history.revert(ids.map(String), { force: force === true, meta: { user: 'local', owner: 'local', client: 'panel' } });
         note(`undid ${out.undone.length === 1 ? 'a change' : `${out.undone.length} changes`} to files`);
-        return { id: out.id, left: out.left };
+        return { id: out.id, left: out.left.map(visible), notes: out.notes };
       } catch (err) {
         if (err.done?.length) note(`undid ${err.done.length} change(s) to files, and stopped at one that was in the way`);
-        throw Object.assign(new Problem(409, err.problems ? 'It is in the way of something.' : err.message), { more: { change: err.change ?? null, problems: err.problems ?? null, done: err.done ?? [] } });
+        throw Object.assign(new Problem(409, err.problems ? 'It is in the way of something.' : err.message), { more: { change: err.change ?? null, problems: err.problems?.map((p) => ({ ...p, path: visible(p.path) })) ?? null, done: err.done ?? [] } });
       }
     },
     forget() {

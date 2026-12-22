@@ -34,6 +34,7 @@ export class ToolView {
     const corner = trusted ? workspace : workspace.corner(JSON.stringify([this.levels, this.cfg.allowedRoots, this.cfg.writeRoots]));
     this.owner = corner.owner;
     this.user = workspace.owner;
+    this.realm = principal?.realm;
     this.trusted = trusted;
     this.jobs = corner.jobs;
     this.vars = corner.vars;
@@ -57,7 +58,14 @@ export class ToolView {
    * `shell` also what the weaker clients of the same person did.
    */
   sees(change) {
-    return change.user === this.user && (this.trusted || change.owner === this.owner);
+    return change.user === this.user && change.realm === this.realm && (this.trusted || change.owner === this.owner);
+  }
+
+  /** The client that is calling, as distinct from another one of the same person. */
+  caller() {
+    const who = currentCall()?.who ?? this.principal;
+    // One that has not signed in is known by a name others can have as well.
+    return !who || who.via === 'open' || who.via === 'local' ? `${who?.id ?? 'local'}@${this.history?.process}` : who.id;
   }
 
   async audit(entry, principal = this.principal) {
@@ -113,7 +121,7 @@ export class ToolView {
     let lost = [];
     const { shown } = currentCall();
     const out = await this.history.record({
-      user: this.user, owner: this.owner, client: String(caller?.client ?? 'this machine').slice(0, 80), tool: name, summary: summarise(logged),
+      user: this.user, owner: this.owner, realm: this.realm, by: this.caller(), client: String(caller?.client ?? 'this machine').slice(0, 80), tool: name, summary: summarise(logged),
     }, work, {
       told: (id, notes) => { if (id) shown.change = id; lost = notes; },
     });

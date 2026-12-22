@@ -168,6 +168,7 @@ export class Authenticator {
       this._touch(token.id, now);
       return {
         user: person.name,
+        realm: person.uid,
         ...this._reach([person], token),
         folders: this._foldersOf(person),
         client: token.name,
@@ -185,6 +186,7 @@ export class Authenticator {
     this._touch(grant.id, now);
     return {
       user: who.user,
+      realm: who.person?.uid,
       ...this._reach(who.rules, grant),
       folders: who.folders,
       client: grant.clientName,

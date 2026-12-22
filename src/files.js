@@ -2,12 +2,12 @@
 // cost far more tokens than a targeted read, and because quoting a big file
 // body through a shell command is fragile on Windows.
 
-import { lstat, readFile, writeFile, stat, readdir } from 'node:fs/promises';
+import { lstat, readFile, stat, readdir } from 'node:fs/promises';
 import { dirname, join, extname } from 'node:path';
 import { resolveSafePath } from './guards.js';
 import { truncateMiddle } from './format.js';
 import { patienceOf, tester, within } from './regex.js';
-import { makeDir, willWrite } from './undo.js';
+import { makeDir, save } from './undo.js';
 
 const BINARY_EXT = new Set([
   '.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.bmp', '.pdf', '.zip', '.gz', '.tar',
@@ -177,8 +177,7 @@ export async function fileWrite(cfg, p) {
 
   if (encoding === 'base64') {
     const buf = Buffer.from(p.content, 'base64');
-    await willWrite(abs);
-    await writeFile(abs, buf, { flag: mode === 'append' ? 'a' : 'w' });
+    await save(cfg, abs, buf, { append: mode === 'append' });
     return `${mode === 'append' ? 'appended' : 'wrote'} ${humanBytes(buf.length)} (base64) -> ${abs}`;
   }
 
@@ -201,8 +200,7 @@ export async function fileWrite(cfg, p) {
     finalText = content + before;
   }
 
-  await willWrite(abs);
-  await writeFile(abs, finalText, 'utf8');
+  await save(cfg, abs, finalText);
   const lineCount = splitLines(finalText).lines.length;
   const verb = mode === 'append' ? 'appended to' : mode === 'prepend' ? 'prepended to' : existed ? 'overwrote' : 'created';
   return `${verb} ${abs} — now ${humanBytes(Buffer.byteLength(finalText, 'utf8'))}, ${lineCount} lines`;
@@ -383,8 +381,7 @@ export async function fileEdit(cfg, p) {
     );
   }
 
-  await willWrite(abs);
-  await writeFile(abs, finalText, 'utf8');
+  await save(cfg, abs, finalText);
   return (
     `edited ${abs} — ${originalTotal} -> ${newTotal} lines, ` +
     `${humanBytes(Buffer.byteLength(finalText, 'utf8'))}\n` +

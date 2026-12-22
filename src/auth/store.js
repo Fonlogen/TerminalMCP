@@ -253,7 +253,17 @@ export class AuthStore {
   saveSettings(settings) {
     const now = new Map();
     for (const { was, name } of settings.people) if (was !== null) now.set(was ?? name, name);
-    this.updateSettings(() => ({ ...settings, people: settings.people.map(({ was: _, ...p }) => p) }));
+    // Somebody who is new is somebody else, also under a name there was before:
+    // what the other one has left behind is not theirs.
+    const before = this.settings()?.people ?? [];
+    const uidOf = ({ was, name }) => {
+      const same = was === null ? null : before.find((p) => p.name === (was ?? name));
+      return same ? same.uid : randomBytes(4).toString('hex');
+    };
+    this.updateSettings(() => ({
+      ...settings,
+      people: settings.people.map(({ was, uid: _, ...p }) => { const uid = uidOf({ was, name: p.name }); return uid ? { ...p, uid } : p; }),
+    }));
     const saved = this.settings();
     this.updateState((s) => {
       s.tokens = s.tokens.filter((t) => now.has(t.person));

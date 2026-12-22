@@ -6,10 +6,10 @@ import {
 } from 'node:fs/promises';
 import { createReadStream } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import process from 'node:process';
 import { isInside, realPathOf, resolveSafePath } from '../guards.js';
-import { didMove, discard, makeDir, willChangeMode, willCreateTree, willPut, willWrite } from '../undo.js';
+import { didMove, discard, isCaseChange, makeDir, willChangeMode, willCreateTree, willPut, willWrite } from '../undo.js';
 import { walk, walkAll } from '../walk.js';
 import { truncateMiddle } from '../format.js';
 
@@ -83,6 +83,12 @@ export function createHandlers({ cfg }) {
       if (!a) throw new Error(`"action" is required. One of: ${ACTIONS.join(', ')}`);
       const writeAction = !['stat', 'readlink', 'hash', 'disk_usage', 'tree'].includes(a);
       const src = resolveSafePath(cfg, p.path, { forWrite: writeAction });
+      // Keeping copies takes time. Before anything is done, the paths have to be
+      // allowed still: a folder on the way may be a link by now.
+      const again = () => {
+        resolveSafePath(cfg, p.path, { forWrite: writeAction });
+        if (p.to) resolveSafePath(cfg, p.to, { forWrite: true });
+      };
 
       switch (a) {
         case 'copy': {
@@ -94,9 +100,12 @@ export function createHandlers({ cfg }) {
           if (exists && !p.force) {
             throw new Error(`Destination exists: ${dest} (pass force:true to overwrite)`);
           }
-          await makeDir(dirname(dest));
           if (st.isDirectory()) {
             if (!p.recursive) throw new Error(`${src} is a directory — pass recursive:true`);
+            if (isInside(realPathOf(src), realPathOf(dest))) throw new Error(`Cannot copy ${src} into itself`);
+          }
+          await makeDir(dirname(dest));
+          if (st.isDirectory()) {
             // Into what is there already it goes file by file.
             const announce = async (from, to) => {
               await makeDir(to);
@@ -107,11 +116,13 @@ export function createHandlers({ cfg }) {
             };
             if (exists) await announce(src, dest);
             else await willCreateTree(dest);
+            again();
             await cp(src, dest, { recursive: true, force: true });
             const { items } = await walkAll(dest, { showHidden: true, maxDepth: 64 });
             return `copied directory ${src} -> ${dest} (${items.length} file(s))`;
           }
           await willWrite(dest);
+          again();
           await copyFile(src, dest);
           return `copied ${src} -> ${dest} (${humanBytes(st.size)})`;
         }
@@ -125,11 +136,15 @@ export function createHandlers({ cfg }) {
           }
           // Before making room for it: what if there is nothing to put there?
           if (!await lstat(src).catch(() => null)) throw new Error(`Source not found: ${src}`);
-          const [from, to] = [realPathOf(src), realPathOf(dest)];
+          // The things themselves, not what a link points at: that one may be
+          // put in the place of its target.
+          const [from, to] = [src, dest].map((x) => join(realPathOf(dirname(x)), basename(x)));
           if (from === to) throw new Error(`${src} and ${dest} are the same place`);
-          if (exists && (isInside(from, to) || isInside(to, from))) throw new Error(`One of ${src} and ${dest} is inside the other`);
+          const renamed = exists && await isCaseChange(from, to);
+          if (!renamed && (isInside(from, to) || (exists && isInside(to, from)))) throw new Error(`One of ${src} and ${dest} is inside the other`);
           await makeDir(dirname(dest));
-          if (exists) await discard(dest);
+          if (exists && !renamed) await discard(dest);
+          again();
           try {
             await rename(src, dest);
           } catch (err) {

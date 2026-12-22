@@ -1,9 +1,12 @@
 // HTTP transport. Two shapes, both served at once:
 //
-//  1. Streamable HTTP (MCP 2025-03-26 / 2025-06-18) — the current transport.
+//  1. Streamable HTTP — the current transport, in two flavours.
 //     POST /mcp   send a JSON-RPC message, get the reply back
+//     Up to MCP 2025-11-25 there are sessions as well:
 //     GET  /mcp   open an SSE stream for server-initiated messages
 //     DELETE /mcp end the session
+//     From 2026-07-28 there are not: each POST stands alone, and repeats in
+//     its headers what it is about.
 //
 //  2. HTTP+SSE (MCP 2024-11-05) — the legacy transport, for older clients.
 //     GET  /sse       open the stream, first event names the POST endpoint
@@ -23,7 +26,7 @@ import { randomUUID } from 'node:crypto';
 import process from 'node:process';
 import { hostname } from 'node:os';
 import { isIP } from 'node:net';
-import { SERVER_NAME, SERVER_VERSION, log } from './server.js';
+import { META, SERVER_NAME, SERVER_VERSION, STATELESS_PROTOCOLS, isStateless, log } from './server.js';
 import { isLoopbackName } from './auth/store.js';
 
 const SSE_KEEPALIVE_MS = 15000;
@@ -141,7 +144,7 @@ function corsHeaders(opts, req) {
     Vary: 'Origin',
     'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
     'Access-Control-Allow-Headers':
-      'Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID, Authorization',
+      'Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version, Mcp-Method, Mcp-Name, Last-Event-ID, Authorization',
     // Without this the browser hides the session id from the client.
     'Access-Control-Expose-Headers': 'Mcp-Session-Id, MCP-Protocol-Version, WWW-Authenticate',
     'Access-Control-Max-Age': '86400',
@@ -192,6 +195,39 @@ function readBody(req, maxBytes) {
     req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
     req.on('error', reject);
   });
+}
+
+/** The tool name a header carries, which may be wrapped in Base64. */
+function headerValue(raw) {
+  const m = /^=\?base64\?([A-Za-z0-9+/]*={0,2})\?=$/.exec(raw ?? '');
+  return m ? Buffer.from(m[1], 'base64').toString('utf8') : raw;
+}
+
+/**
+ * What is wrong with the headers of a stateless request, or null. They repeat
+ * the body for whatever sits in between; if the two disagreed, a proxy would
+ * be judging one request and the server running another.
+ */
+function headerProblem(req, msg) {
+  const expected = {
+    'MCP-Protocol-Version': msg.params?._meta?.[META.version],
+    'Mcp-Method': msg.method,
+    ...(msg.method === 'tools/call' ? { 'Mcp-Name': msg.params?.name } : {}),
+  };
+  for (const [name, want] of Object.entries(expected)) {
+    const raw = req.headers[name.toLowerCase()];
+    if (raw === undefined) return `the ${name} header is missing`;
+    const got = name === 'Mcp-Name' ? headerValue(raw) : raw;
+    if (got !== want) return `${name} is ${JSON.stringify(got)}, but the body says ${JSON.stringify(want ?? null)}`;
+  }
+  return null;
+}
+
+/** The HTTP status that goes with a stateless reply. */
+function statusOf(reply) {
+  const code = reply.error?.code;
+  if (code === -32601) return 404;
+  return [-32020, -32021, -32022, -32602].includes(code) ? 400 : 200;
 }
 
 /** True when the message is a request (expects a reply) rather than a notification. */
@@ -372,7 +408,29 @@ export function serveHttp(server, options = {}) {
           return;
         }
         const messages = Array.isArray(parsed) ? parsed : [parsed];
-        const resolved = resolveSession(req, res, messages, user);
+
+        // Without a handshake: no session, no batches, and the headers count.
+        const stateless = STATELESS_PROTOCOLS.includes(req.headers['mcp-protocol-version']) || messages.some(isStateless);
+        if (stateless) {
+          const msg = messages[0];
+          let refusal = null;
+          if (Array.isArray(parsed) || !isRequest(msg) || typeof msg.method !== 'string') {
+            refusal = rpcError(null, -32600, 'Send one JSON-RPC request per POST.');
+          } else if (typeof msg.params?._meta?.[META.version] !== 'string') {
+            refusal = rpcError(msg.id, -32602, `params._meta needs "${META.version}"`);
+          } else {
+            const problem = headerProblem(req, msg);
+            if (problem) refusal = rpcError(msg.id, -32020, `Header mismatch: ${problem}`);
+          }
+          if (refusal) {
+            sendJson(res, 400, refusal, cors);
+            return;
+          }
+        }
+
+        const resolved = stateless
+          ? { session: implicitFor(user), isNew: false }
+          : resolveSession(req, res, messages, user);
         if (!resolved) return; // already answered with 404
         const { session, isNew } = resolved;
 
@@ -399,7 +457,7 @@ export function serveHttp(server, options = {}) {
         if (!useSse) {
           const replies = await dispatch(messages, session, principal);
           const body = Array.isArray(parsed) ? replies : replies[0];
-          sendJson(res, 200, body, { ...cors, ...sessionHeader });
+          sendJson(res, stateless ? statusOf(body) : 200, body, { ...cors, ...sessionHeader });
           return;
         }
 

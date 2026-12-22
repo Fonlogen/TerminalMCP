@@ -95,6 +95,8 @@ async function main() {
     });
     check('initialize returns serverInfo', init.result?.serverInfo?.name === 'terminalmcp', JSON.stringify(init).slice(0, 200));
     check('initialize echoes protocol version', init.result?.protocolVersion === '2025-06-18');
+    const probe = await c.send('server/discover', { _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientCapabilities': {} } });
+    check('a client that probes finds the newest version', probe.result?.supportedVersions?.[0] === '2026-07-28', JSON.stringify(probe).slice(0, 200));
     check('initialize advertises tools capability', Boolean(init.result?.capabilities?.tools));
     c.notify('notifications/initialized', {});
 

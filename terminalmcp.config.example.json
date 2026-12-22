@@ -204,7 +204,7 @@
     // 127.0.0.1 = local only. Use "0.0.0.0" to accept remote connections.
     "host": "127.0.0.1",
     "port": 8787,
-    // Streamable HTTP endpoint (MCP 2025-03-26 / 2025-06-18).
+    // Streamable HTTP endpoint (MCP 2025-03-26 and later).
     "path": "/mcp",
     // Legacy HTTP+SSE endpoints (MCP 2024-11-05), served at the same time.
     "ssePath": "/sse",

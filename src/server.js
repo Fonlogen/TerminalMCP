@@ -15,8 +15,20 @@ export const SERVER_VERSION = '0.1.0';
 
 // Protocol revisions we know how to speak. We echo the client's choice when we
 // recognise it, otherwise we answer with our newest.
-export const SUPPORTED_PROTOCOLS = ['2024-11-05', '2025-03-26', '2025-06-18'];
-export const LATEST_PROTOCOL = '2025-06-18';
+//
+// Those are the revisions that start with an `initialize` handshake. From
+// 2026-07-28 on there is none: every request says which version it speaks, in
+// `_meta`, and is answered on its own. Both are served side by side; which one
+// a client gets depends on how it opens.
+export const SUPPORTED_PROTOCOLS = ['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25'];
+export const LATEST_PROTOCOL = '2025-11-25';
+export const STATELESS_PROTOCOLS = ['2026-07-28'];
+
+export const META = {
+  version: 'io.modelcontextprotocol/protocolVersion',
+  capabilities: 'io.modelcontextprotocol/clientCapabilities',
+  server: 'io.modelcontextprotocol/serverInfo',
+};
 
 const JSONRPC = '2.0';
 const ERR = {
@@ -25,7 +37,24 @@ const ERR = {
   methodNotFound: -32601,
   invalidParams: -32602,
   internal: -32603,
+  // Defined by MCP, 2026-07-28.
+  headerMismatch: -32020,
+  unsupportedVersion: -32022,
 };
+
+const INSTRUCTIONS =
+  'Full terminal, browser and system control. Batch work through shell_bulk instead ' +
+  'of many shell_exec calls, and through tool_bulk when a plan mixes tools; locate ' +
+  'code with search_text instead of reading whole ' +
+  'files; patch files with file_edit; call project_info once to orient in an ' +
+  'unfamiliar repo; read a web page with browser snapshot rather than its HTML. ' +
+  'Some setups also expose optional integrations (fivem, discord, telegram) — use ' +
+  'their wait/updates actions to block for a reply instead of polling.';
+
+/** A request of the revisions without a handshake. */
+export function isStateless(msg) {
+  return msg?.method === 'server/discover' || msg?.params?._meta?.[META.version] !== undefined;
+}
 
 export function log(...args) {
   // stdout carries the protocol — diagnostics must go to stderr only.
@@ -156,6 +185,8 @@ export class Server {
       return isNotification ? null : errorResponse(id, ERR.invalidRequest, 'Missing "method"');
     }
 
+    if (!isNotification && isStateless(msg)) return this.handleStateless(msg, principal);
+
     try {
       switch (method) {
         case 'initialize': {
@@ -170,14 +201,7 @@ export class Server {
             protocolVersion: session.protocolVersion,
             capabilities: { tools: { listChanged: false } },
             serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
-            instructions:
-              'Full terminal, browser and system control. Batch work through shell_bulk instead ' +
-              'of many shell_exec calls, and through tool_bulk when a plan mixes tools; locate ' +
-              'code with search_text instead of reading whole ' +
-              'files; patch files with file_edit; call project_info once to orient in an ' +
-              'unfamiliar repo; read a web page with browser snapshot rather than its HTML. ' +
-              'Some setups also expose optional integrations (fivem, discord, telegram) — use ' +
-              'their wait/updates actions to block for a reply instead of polling.',
+            instructions: INSTRUCTIONS,
           });
         }
 
@@ -221,6 +245,58 @@ export class Server {
     }
   }
 
+  /**
+   * One request of a revision without a handshake (2026-07-28). Nothing is
+   * remembered between two of them, so everything it depends on is checked
+   * here, every time.
+   */
+  async handleStateless({ id, method, params }, principal) {
+    const meta = params?._meta ?? {};
+    const version = meta[META.version];
+    if (typeof version !== 'string' || !meta[META.capabilities] || typeof meta[META.capabilities] !== 'object') {
+      return errorResponse(id, ERR.invalidParams, `params._meta needs "${META.version}" and "${META.capabilities}"`);
+    }
+    if (!STATELESS_PROTOCOLS.includes(version)) {
+      return errorResponse(id, ERR.unsupportedVersion, 'Unsupported protocol version', {
+        // The older ones are listed for a client that can also shake hands —
+        // unless it is asking for one of them here, where they do not work.
+        supported: SUPPORTED_PROTOCOLS.includes(version) ? STATELESS_PROTOCOLS : [...STATELESS_PROTOCOLS, ...[...SUPPORTED_PROTOCOLS].reverse()],
+        requested: version,
+      });
+    }
+
+    const complete = (value) => result(id, {
+      resultType: 'complete',
+      ...value,
+      _meta: { [META.server]: { name: SERVER_NAME, version: SERVER_VERSION } },
+    });
+    try {
+      switch (method) {
+        case 'server/discover':
+          return complete({
+            supportedVersions: [...STATELESS_PROTOCOLS, ...[...SUPPORTED_PROTOCOLS].reverse()],
+            capabilities: { tools: {} },
+            instructions: INSTRUCTIONS,
+            ttlMs: 3600000,
+            cacheScope: 'public',
+          });
+        case 'tools/list':
+          // Private: the list depends on what the caller may do. Short, for
+          // when the owner changes that.
+          return complete({ tools: this.viewFor(principal).tools, ttlMs: 60000, cacheScope: 'private' });
+        case 'tools/call': {
+          const reply = await this.callTool(id, params, principal);
+          return reply.error ? reply : complete(reply.result);
+        }
+        default:
+          return errorResponse(id, ERR.methodNotFound, `Unknown method: ${method}`);
+      }
+    } catch (err) {
+      log(`internal error in ${method}: ${err.stack || err.message}`);
+      return errorResponse(id, ERR.internal, err.message);
+    }
+  }
+
   async callTool(id, params, principal = null) {
     const view = this.viewFor(principal);
     const out = await view.call(params?.name, params?.arguments ?? {});
@@ -239,8 +315,8 @@ function result(id, value) {
   return { jsonrpc: JSONRPC, id, result: value };
 }
 
-function errorResponse(id, code, message) {
-  return { jsonrpc: JSONRPC, id: id ?? null, error: { code, message } };
+function errorResponse(id, code, message, data) {
+  return { jsonrpc: JSONRPC, id: id ?? null, error: { code, message, ...(data ? { data } : {}) } };
 }
 
 /** Wire a Server to stdin/stdout and start reading messages. */

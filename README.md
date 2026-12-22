@@ -1066,7 +1066,7 @@ against the same port:
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `POST` | `/mcp` | **Streamable HTTP** (MCP 2025-03-26 / 2025-06-18) |
+| `POST` | `/mcp` | **Streamable HTTP** (MCP 2025-03-26 to 2026-07-28) |
 | `GET` | `/mcp` | SSE stream for server-initiated messages |
 | `DELETE` | `/mcp` | End the session |
 | `GET` | `/sse` | **Legacy HTTP+SSE** (MCP 2024-11-05) handshake |
@@ -1079,7 +1079,12 @@ curl http://<ip>:8787/health
 node bin/terminalmcp.js --print-config --http --host 0.0.0.0
 ```
 
-**Sessions.** `initialize` issues an `Mcp-Session-Id`, returned as a header and
+**Protocol versions.** From 2026-07-28 MCP has no handshake and no sessions:
+each request says which version it speaks and stands alone. Older clients open
+with `initialize`. Both are served on the same endpoint, and over stdio, at the
+same time.
+
+**Sessions**, for the older ones. `initialize` issues an `Mcp-Session-Id`, returned as a header and
 echoed back by the client. Each session keeps its own negotiated protocol
 version, so clients on different MCP revisions can talk to one server
 simultaneously. Idle sessions expire after 30 minutes. By default an unknown
@@ -1418,8 +1423,8 @@ quietly disappear:
 ## Testing
 
 ```bash
-npm test                 # 1224 assertions
-npm run test:smoke       # stdio protocol, exec, jobs, bulk, files, profiles (101)
+npm test                 # 1239 assertions
+npm run test:smoke       # stdio protocol, exec, jobs, bulk, files, profiles (102)
 npm run test:guards      # guardrails: readOnly, allowedRoots, deny*         (14)
 npm run test:tools       # extended tools: search, git, fs, archive, bulk   (172)
 npm run test:vars        # variables, interpolation, secrets, persistence    (67)
@@ -1428,8 +1433,8 @@ npm run test:screen      # the screen tool: real captures on a virtual X display
 npm run test:input       # the input tool: real clicks and keys, witnessed by xev (146)
 npm run test:plugins     # loader + fivem, discord, telegram vs mocks       (183)
 npm run test:browser     # a real browser: 32 actions end to end, downloads  (130)
-npm run test:http        # HTTP transport: streamable, legacy SSE, tunnel     (74)
-npm run test:auth        # keys, the OAuth flow, permissions, isolation      (170)
+npm run test:http        # HTTP transport: streamable, legacy SSE, tunnel     (85)
+npm run test:auth        # keys, the OAuth flow, permissions, isolation      (173)
 ```
 
 The tests spawn the **real server** and speak MCP to it — over stdio for the
@@ -1509,7 +1514,7 @@ signposted rather than discovered.
 | **Linux** | Supported and tested |
 | **macOS** | Supported; shares the POSIX code paths with Linux |
 | **Windows** | Supported and tested — Git Bash, `cmd`, PowerShell 5, `pwsh` 7, WSL, `taskkill` process trees, CIM process listing, PowerShell disk queries |
-| **MCP protocol** | 2024-11-05, 2025-03-26, 2025-06-18 (negotiated per session) |
+| **MCP protocol** | 2024-11-05 to 2025-11-25 (negotiated per session) and 2026-07-28 (per request) |
 | **Browser control** | Chrome, Chromium, Edge, Brave, Vivaldi — anything Chromium-family, on all three platforms. Not Firefox: it dropped most of its CDP surface in favour of WebDriver BiDi, which is a different protocol. |
 | **Desktop capture** | Windows: PowerShell + System.Drawing, nothing to install — but it must run in the interactive desktop session, and `screen { action: "probe" }` says whether it does. macOS: `screencapture`, built in. Linux: whichever of `grim` (Wayland), `maim`, `import`, `scrot`, `spectacle`, `gnome-screenshot` is present — `--doctor` says which it found and what to install if none. |
 | **Mouse and keyboard** | Windows: `SendInput` through PowerShell, nothing to install. X11: `xdotool`. macOS: `CGEventPost` through `osascript -l JavaScript`, also nothing to install (`cliclick` is used when present). Wayland: `ydotool` and `wtype`, because the compositor allows nothing else. `input { action: "probe" }` says what is available and tests it. |

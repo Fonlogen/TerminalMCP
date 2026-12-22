@@ -280,7 +280,38 @@ async function main() {
       headers: JSON_AND_SSE,
       body: rpc(12, 'initialize', { protocolVersion: '1999-01-01', capabilities: {}, clientInfo: { name: 'weird', version: '1' } }),
     });
-    check('an unknown protocol version falls back to the newest', r.json?.result?.protocolVersion === '2025-06-18', r.text.slice(0, 200));
+    check('an unknown protocol version falls back to the newest', r.json?.result?.protocolVersion === '2025-11-25', r.text.slice(0, 200));
+
+    // ------------------------------------------- 2026-07-28: no handshake
+    {
+      const V = '2026-07-28';
+      const meta = (version = V) => ({ 'io.modelcontextprotocol/protocolVersion': version, 'io.modelcontextprotocol/clientCapabilities': {} });
+      const send = (method, params = {}, { version = V, headers = {}, body } = {}) => req('POST', '/mcp', {
+        headers: { ...JSON_AND_SSE, 'MCP-Protocol-Version': version, 'Mcp-Method': method, ...(params.name ? { 'Mcp-Name': params.name } : {}), ...headers },
+        body: body ?? rpc(1, method, { ...params, _meta: meta(version) }),
+      });
+      let m = await send('server/discover');
+      check('server/discover says which versions there are', m.status === 200 && m.json?.result?.supportedVersions?.[0] === V && m.json.result.supportedVersions.includes('2025-06-18'), m.text.slice(0, 200));
+      check('...who is answering, and for how long that holds', m.json.result._meta['io.modelcontextprotocol/serverInfo'].name === 'terminalmcp' && m.json.result.ttlMs > 0 && m.json.result.cacheScope === 'public');
+      m = await send('tools/list');
+      check('tools can be listed without a handshake', m.json?.result?.tools?.length === 31 && m.json.result.resultType === 'complete' && m.json.result.cacheScope === 'private', m.text.slice(0, 120));
+      check('...and without a session', m.headers['mcp-session-id'] === undefined);
+      const run = { name: 'shell_exec', arguments: { command: 'echo stateless-ran' } };
+      m = await send('tools/call', run);
+      check('and called', m.status === 200 && m.json?.result?.resultType === 'complete' && m.json.result.content[0].text.includes('stateless-ran'), m.text.slice(0, 200));
+      m = await send('tools/call', run, { headers: { 'Mcp-Name': `=?base64?${Buffer.from('shell_exec').toString('base64')}?=` } });
+      check('a name may come in Base64', m.status === 200, m.text.slice(0, 200));
+      m = await send('tools/call', run, { headers: { 'Mcp-Name': 'file_read' } });
+      check('headers that say something else are refused, and nothing runs', m.status === 400 && m.json?.error?.code === -32020 && !m.text.includes('stateless-ran\n'), m.text.slice(0, 200));
+      m = await send('tools/call', run, { version: '1900-01-01' });
+      check('an unknown version is told the known ones', m.status === 400 && m.json?.error?.code === -32022 && m.json.error.data.supported.includes(V) && m.json.error.data.requested === '1900-01-01', m.text.slice(0, 200));
+      m = await send('no/such');
+      check('an unknown method is a 404', m.status === 404 && m.json?.error?.code === -32601, m.text.slice(0, 200));
+      m = await send('tools/list', {}, { body: rpc(1, 'tools/list', {}) });
+      check('the version in the header alone is not enough', m.status === 400 && m.json?.error?.code === -32602, `${m.status} ${m.text.slice(0, 200)}`);
+      m = await send('tools/list', {}, { body: [rpc(1, 'tools/list', { _meta: meta() })] });
+      check('there are no batches', m.status === 400 && m.json?.error?.code === -32600, m.text.slice(0, 200));
+    }
 
     // ---------------------------------------------------------------- errors
     r = await req('POST', '/mcp', { headers: S, body: '{not json' });

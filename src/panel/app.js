@@ -246,10 +246,12 @@ function drawAsking() {
           code(c.text),
           c.env && [h('p', { class: 'soft small' }, 'with these variables'), code(c.env)],
           c.input && [h('p', { class: 'soft small' }, c.inputIs ?? 'it reads'), code(c.input)])),
-        h('div', { class: 'head' }, buttons, time)),
+        h('div', { class: 'head' }, buttons, h('div', {}, time, h('p', { class: 'more-to-see small' }, 'There is more to read: scroll.')))),
       (now) => { time.textContent = `asked ${ago(now.at)}`; },
     ];
   });
+  const box = $('asking');
+  box.classList.toggle('is-long', box.scrollHeight > box.clientHeight + 8);
   tellBrowser(open);
 }
 

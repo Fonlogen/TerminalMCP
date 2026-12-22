@@ -26,7 +26,7 @@ import { randomUUID } from 'node:crypto';
 import process from 'node:process';
 import { hostname } from 'node:os';
 import { isIP } from 'node:net';
-import { drain, expectCall } from './running.js';
+import { drain, expectCall, hangUp } from './running.js';
 import { META, SERVER_NAME, SERVER_VERSION, STATELESS_PROTOCOLS, isStateless, log } from './server.js';
 import { isLoopbackName } from './auth/store.js';
 
@@ -322,11 +322,11 @@ export function serveHttp(server, options = {}) {
   async function dispatch(messages, session, principal, res) {
     const replies = [];
     let current = null;
-    const closed = () => { if (!res.writableFinished && current) current.gone = true; };
+    const closed = () => { if (!res.writableFinished && current) hangUp(current); };
     res?.setMaxListeners?.(0);
     res?.once('close', closed);
     for (const msg of messages) {
-      const reply = await expectCall((call) => { current = call; if (res?.destroyed) call.gone = true; }, () => server.handle(msg, session, principal)).catch((err) => {
+      const reply = await expectCall((call) => { current = call; if (res?.destroyed) hangUp(call); }, () => server.handle(msg, session, principal)).catch((err) => {
         log(`handler crash: ${err.stack || err.message}`);
         return rpcError(msg?.id ?? null, -32603, err.message);
       });

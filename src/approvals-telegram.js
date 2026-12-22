@@ -91,7 +91,7 @@ export const askerOf = (q) => `${q.client}${q.user && q.user !== 'local' ? ` (${
 
 /** What there is to say about one command besides itself, as [words of ours, a value or null]. */
 export const detailsOf = (c) => [
-  [c.why.join('; '), null], c.times > 1 && [`up to ${c.times} times`, null], c.into && ['typed into', c.into], c.cwd && ['in', c.cwd], c.shell && ['with the shell', c.shell],
+  [c.why.join('; '), null], c.times > 1 && [`up to ${c.times} times`, null], c.into && ['typed into', c.into], c.cwd && [c.into ? 'started in' : 'in', c.cwd], c.shell && ['with the shell', c.shell],
 ].filter(Boolean);
 
 /** Everything about a question, as [{ text, as }]: "pre" and "code" are the client's, the rest is ours. */

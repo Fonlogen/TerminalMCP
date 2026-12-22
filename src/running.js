@@ -45,6 +45,17 @@ export function gateOf(call = currentCall()) {
   return null;
 }
 
+/**
+ * Whoever wanted this call is not waiting for it any more. What runs goes on;
+ * what waits for the owner does not, since nobody would hear what came of it.
+ */
+export function hangUp(call) {
+  if (call.gone) return;
+  call.gone = true;
+  // Where it is waiting for another machine, that should know.
+  call.hangUp?.();
+}
+
 /** Why the current work has to end here, or null. */
 export function haltReason(call = currentCall()) {
   if (blockedSince() !== null) return blockedMessage();

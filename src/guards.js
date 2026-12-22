@@ -57,10 +57,32 @@ const FOR_ALL = ['shots', 'downloads'];
 const spelled = (path) => (process.platform === 'win32' || process.platform === 'darwin' ? path.toLowerCase() : path);
 
 /** Whether a (real) path is one of our own: settings, keys, approvals, copies. */
-export function isOwnFile(home, path) {
-  const root = spelled(realPathOf(home));
-  const target = spelled(path);
-  return isInside(root, target) && !FOR_ALL.some((d) => isInside(join(root, d), target));
+export function isOwnFile(home, path, root = realPathOf(home)) {
+  const [own, target] = [spelled(root), spelled(path)];
+  return isInside(own, target) && !FOR_ALL.some((d) => isInside(join(own, d), target));
+}
+
+/** The same for many paths that were found in a text, as they are written there: whole ones, or with * and ?. */
+export function ownFileFinder(home) {
+  const root = realPathOf(home);
+  // Looking at the disk is what takes time. Whoever writes more than this has not hidden a link among them.
+  let looks = 300;
+  return (path) => {
+    if (/[*?[{]/.test(path)) return [root, resolve(home)].some((r) => reaches(path, r));
+    if (isOwnFile(home, path, root) || isInside(spelled(resolve(home)), spelled(path)) && isOwnFile(home, realPathOf(path), root)) return true;
+    return looks-- > 0 && isOwnFile(home, realPathOf(path), root);
+  };
+}
+
+/** Whether a pattern with * and ? can stand for `root` or something in it. */
+function reaches(pattern, root) {
+  const [want, have] = [pattern, root].map((p) => spelled(p).split(/[\\/]/));
+  if (want.length < have.length || FOR_ALL.includes(want[have.length])) return false;
+  return have.every((name, i) => {
+    // A star does not find what begins with a dot.
+    if (name.startsWith('.') && /^[*?[]/.test(want[i])) return false;
+    return new RegExp(`^${want[i].replace(/[.+^$()|\\]/g, '\\$&').replace(/\{([^{}]*)\}/g, (_, x) => `(?:${x.replaceAll(',', '|')})`).replace(/[{}]/g, '\\$&').replaceAll('*', '.*').replaceAll('?', '.')}$`).test(name);
+  });
 }
 
 /**

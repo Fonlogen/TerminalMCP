@@ -23,7 +23,7 @@
 
 import { createHash, randomBytes } from 'node:crypto';
 import {
-  linkSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync,
+  existsSync, linkSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync,
 } from 'node:fs';
 import { hostname } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -32,7 +32,7 @@ import { isLoopbackName } from './auth/store.js';
 import { lastBlock } from './block.js';
 import { KINDS, dangersOf } from './danger.js';
 import { buttonsFor, compose, telegram } from './approvals-telegram.js';
-import { isOwnFile, realPathOf } from './guards.js';
+import { isOwnFile, ownFileFinder, realPathOf } from './guards.js';
 import { resolveSecret } from './plugins.js';
 import { tester } from './regex.js';
 import { PolicyError } from './policy.js';
@@ -160,14 +160,15 @@ const same = (value) => (value === undefined ? null : value);
  */
 export function judge(things, rules, { home, from }) {
   const out = new Map();
+  const isOwn = ownFileFinder(home);
   for (const thing of things) {
     const { text, argv, shell, login, cwd, env, typed, job, given, args, times = 1 } = thing;
     const input = args ? JSON.stringify(args) : thing.stdin === undefined || thing.stdin === null ? null : String(thing.stdin);
     const vars = Object.entries(env ?? {}).map(([k, v]) => [k, String(v)]).sort(([a], [b]) => (a < b ? -1 : 1));
     const dir = job?.cwd ?? resolve(from, typeof cwd === 'string' ? cwd : '.');
-    const id = hash([text, same(argv), dir, same(shell), Boolean(login), vars, input, Boolean(typed), same(job?.id), same(given?.kind)]);
+    const id = hash([text, same(argv), dir, same(shell), Boolean(login), vars, input, Boolean(typed), same(job?.id), same(thing.into), same(given?.kind)]);
     if (out.has(id)) { out.get(id).times += times; continue; }
-    const found = given ? [given] : dangersOf(argv ?? text, { shell, stdin: input, typed, isOwn: (path) => isOwnFile(home, realPathOf(resolve(dir, path))) });
+    const found = given ? [given] : dangersOf(argv ?? text, { shell, stdin: input, typed, isOwn: (path) => isOwn(resolve(dir, path)), exists: (path) => existsSync(resolve(dir, path)) });
     if (typeof cwd === 'string' && cwd && isOwnFile(home, realPathOf(dir))) found.push({ kind: 'self', why: 'runs in the folder where TerminalMCP keeps its settings and keys' });
     let kept = found.filter((d) => rules.kinds.includes(d.kind));
     let own = rules.ask.some((p) => matches(p, text, true) || (input !== null && matches(p, input, true)));
@@ -218,12 +219,12 @@ export function present(dangers, { scrub = (t) => t, from }) {
     text: asWritten(safe(thing.text)),
     why,
     times,
-    cwd: oneLine(safe(dir ?? from)),
+    cwd: thing.into ? null : oneLine(safe(dir ?? from)),
     shell: thing.shellName || thing.login ? oneLine(`${typeof thing.shellName === 'object' ? JSON.stringify(safe(thing.shellName)) : safe(thing.shellName ?? 'usual one')}${thing.login ? ', as a login shell' : ''}`) : null,
     env: vars.length ? vars.map(([k, v]) => oneLine(safe(`${k}=${v}`))).join('\n') : null,
     input: input === null || input === '' ? null : asWritten(thing.args ? JSON.stringify(safe(thing.args), null, 2) : safe(input)),
     ...(thing.inputIs ? { inputIs: thing.inputIs } : {}),
-    into: thing.job ? oneLine(safe(`${thing.job.name}: ${thing.job.command}`)) : null,
+    into: thing.job ? oneLine(safe(`${thing.job.name}: ${thing.job.command}`)) : thing.into ?? null,
   }));
 }
 
@@ -482,10 +483,12 @@ export class Approvals {
     const who = call?.who ?? { id: 'local', user: 'local', client: 'this machine' };
     const whose = hash([who.user, who.id, who.realm ?? null, machine]).slice(0, 16);
     // Without a login a client is called what it calls itself.
-    const grantee = who.via === 'open' || who.via === 'local' || who.via === undefined ? hash([whose, RUN]).slice(0, 16) : whose;
+    const isOpen = who.via === 'open' || who.via === 'local' || who.via === undefined;
+    const grantee = isOpen ? hash([whose, RUN, who.session ?? null]).slice(0, 16) : whose;
     // What is on a list of the owner's own is not of a kind that can be let
     // through, and what guards the rest is asked about every time.
-    const grantable = !own && kinds.length > 0 && !kinds.includes('self');
+    // And several clients that are all called the same cannot be told apart.
+    const grantable = !own && kinds.length > 0 && !kinds.includes('self') && !(isOpen && who.session === null);
     if (grantable && this._isGranted(grantee, kinds)) return null;
 
     const q = this._question({ ids, kinds: grantable ? kinds : [], commands, tool, whose, grantee, who, machine });

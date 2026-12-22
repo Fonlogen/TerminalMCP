@@ -10,7 +10,7 @@
 // a clever enough detour: none of that is seen here. What must not happen
 // whatever is tried belongs in the permissions, and in an account of its own.
 
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { posix } from 'node:path';
 import process from 'node:process';
 
@@ -28,6 +28,8 @@ export const KINDS = {
 
 const MAX_LENGTH = 200000;
 const MAX_DEPTH = 8;
+/** How many programs one line may come to, with everything that is in it. */
+const MAX_PROGRAMS = 20000;
 /** Stands for what a substitution gives. */
 const SOMETHING = '\uFFFC';
 
@@ -51,12 +53,15 @@ export function takeApart(source, { windows = false } = {}) {
   let input = null;
   // Here-documents whose bodies begin after this line.
   let bodies = [];
+  // PowerShell: `& $x` runs it, `$x` alone only shows it.
+  let called = false;
 
   const letter = (c, hidden = false) => { word ??= { text: '', hidden: false, subs: [], quoted: false }; word.text += c; if (hidden) word.hidden = true; };
   const endWord = () => { if (word) words.push(word); word = null; };
   const endCommand = (pipe = false) => {
     endWord();
-    const command = words.length || input !== null ? { words, from: piped, input } : null;
+    const command = words.length || input !== null ? { words, from: piped, input, called } : null;
+    called = false;
     if (command) {
       out.push(command);
       for (const b of bodies) if (b.command === null) b.command = command;
@@ -203,10 +208,25 @@ export function takeApart(source, { windows = false } = {}) {
       continue;
     }
     if (c === '|') { const or = text[i + 1] === '|'; endCommand(!or); i += or || text[i + 1] === '&' ? 2 : 1; continue; }
-    if (c === '&' || c === ';') { endCommand(); i++; continue; }
+    if (c === '&' || c === ';') { const isCall = windows && c === '&' && !words.length && !word; endCommand(); called = isCall; i++; continue; }
+    // PowerShell: a bracket after a word is a value, `iex (irm …)`, and what is
+    // in braces is run.
+    if (windows && c === '(' && (words.length || word)) {
+      const [body, next] = inside(i + 1, '(', ')');
+      letter(SOMETHING, true);
+      word.subs.push(body);
+      i = next;
+      continue;
+    }
+    if (windows && (c === '{' || c === '}')) { endCommand(); i++; continue; }
     // A group is its own command; `f() {` is not one.
     if (c === '(' || c === ')') { endCommand(); i++; continue; }
     if (/\s/.test(c)) { endWord(); i++; continue; }
+    // NAME=value in front of a command, whatever the quotes in the value.
+    if (c === '=' && word && !word.hasEquals) {
+      word.hasEquals = true;
+      word.isVariable = !word.quoted && !word.hidden && /^[A-Za-z_]\w*\+?$/.test(word.text);
+    }
     letter(c);
     i++;
   }
@@ -219,28 +239,51 @@ export function takeApart(source, { windows = false } = {}) {
 const set = (s) => new Set(s.split(/\s+/));
 const SHELLS = set('sh bash zsh dash ksh ash fish csh tcsh mksh pdksh yash rbash rzsh osh nu xonsh elvish ion');
 const POWERSHELLS = set('powershell pwsh');
-const INTERPRETERS = { python: '-c', python2: '-c', python3: '-c', py: '-c', node: '-e --eval -p --print', nodejs: '-e --eval', bun: '-e --eval', deno: 'eval', perl: '-e -E', ruby: '-e', php: '-r', osascript: '-e', lua: '-e' };
+/** Programs that take a program, and the option that comes before it, alone or at the end of others: -c, -Bc. */
+const PYTHON = /^-[a-zA-Z]*c$/;
+const NODE = /^(-[a-zA-Z]*[ep]|--eval|--print)$/;
+const INTERPRETERS = { python: PYTHON, py: PYTHON, node: NODE, nodejs: NODE, bun: NODE, deno: /^eval$/, perl: /^-[a-zA-Z0-9]*[eE]$/, ruby: /^-[a-zA-Z]*e$/, php: /^-[a-zA-Z]*r$/, osascript: /^-e$/, lua: /^-e$/ };
 const isInterpreter = (name) => Object.hasOwn(INTERPRETERS, name) || /^python\d/.test(name);
+const isOnTheWeb = (text) => /\b(DownloadString|DownloadFile|Net\.WebClient)\b/i.test(text);
 const DOWNLOADERS = set('curl wget fetch aria2c http https iwr irm invoke-webrequest invoke-restmethod');
 /** Variables that hold a program by custom: "$PYTHON" x.py. */
 const USUAL = /^\$\{?(PYTHON|NODE|NPM|CC|CXX|MAKE|GO|JAVA|RUBY|PIP|PHP|EDITOR|PAGER|BROWSER)\d?(:-[\w/.-]+)?\}?$/;
-const KEYWORDS = set('if then else elif do while until ! { } time coproc');
+const KEYWORDS = set('if then else elif do while until ! { } coproc');
 /** Programs that run another one, and which of their options take a value. */
 const WRAPPERS = {
   busybox: '', toybox: '', env: '-u --unset -C --chdir -S', nohup: '', nice: '-n --adjustment', ionice: '-c -n -p', setsid: '', stdbuf: '-i -o -e', time: '-f -o', command: '', builtin: '', exec: '-a',
-  xargs: '-a -d -E -I -i -L -l -n -P -s --max-args --max-procs --max-lines --replace --delimiter --arg-file', parallel: '-j --jobs', watch: '-n --interval', caffeinate: '-t -w', unbuffer: '', strace: '-e -o -p -s', ltrace: '-e -o', proxychains: '-f', proxychains4: '-f',
-  sudo: '-u -g -h -p -C -T -r -t -U -D -R --user --group --host --prompt --chdir', doas: '-u -C', pkexec: '--user', gsudo: '-u', chroot: '--userspec --groups', npx: '-p --package -c --call', bunx: '', pnpx: '', start: '', wsl: '-d -u --distribution --user --cd',
+  xargs: '-a -d -E -I -L -n -P -s --max-args --max-procs --delimiter --arg-file', parallel: '-j --jobs', watch: '-n --interval', caffeinate: '-t -w', unbuffer: '', strace: '-e -o -p -s', ltrace: '-e -o', proxychains: '-f', proxychains4: '-f',
+  run0: '-u -g --user --group --unit --chdir', sudo: '-u -g -h -p -C -T -r -t -U -D -R --user --group --host --prompt --chdir', doas: '-u -C', pkexec: '--user', gsudo: '-u', chroot: '--userspec --groups', npx: '-p --package -c --call', bunx: '', pnpx: '', start: '', wsl: '-d -u --distribution --user --cd', call: '', chronic: '', ts: '',
 };
-const ADMIN = set('sudo doas pkexec gsudo su runas');
+const ADMIN = set('sudo doas pkexec gsudo su runas run0');
 
-const nameOf = (word) => word.text.replace(/\\/g, '/').split('/').pop().toLowerCase().replace(/\.(exe|cmd|bat|com|ps1)$/, '').replace(/^([a-z]+)-\d[\d.]*$/, '$1');
+const nameOf = (word) => word.text.replace(/\\/g, '/').split('/').pop().toLowerCase().replace(/\.(exe|cmd|bat|com|ps1)$/, '').replace(/^([a-z]+)-\d[\d.]*$/, '$1')
+  // `npx tool@5`
+  .replace(/^([\w.-]+)@[\w.^~-]+$/, '$1');
 const has = (args, ...flags) => args.some((a) => flags.includes(a.text));
 /** Whether a one-letter option is there, alone or among others: -r, -fr. */
 const short = (args, letters) => args.some((a) => /^-[a-zA-Z]+$/.test(a.text) && [...letters].some((l) => a.text.slice(1).includes(l)));
-const plain = (args) => args.filter((a) => !a.text.startsWith('-') || a.quoted);
+const isPlain = (a) => !a.text.startsWith('-') || a.quoted || a.text === '-';
+const plain = (args) => args.filter(isPlain);
+
+/**
+ * The ways to read `tool -x y verb …`: whether y belongs to -x is something only
+ * the tool knows, and then the verb is what comes after it.
+ */
+function readings(args) {
+  const out = [args];
+  for (let rest = args; out.length < 6;) {
+    const k = rest.findIndex(isPlain);
+    if (k < 1 || rest[k - 1].text.includes('=')) break;
+    rest = rest.slice(k + 1);
+    if (!rest.length) break;
+    out.push(rest);
+  }
+  return out;
+}
 
 // What a build makes again, and what nobody keeps.
-const MADE_AGAIN = set('node_modules dist build target __pycache__ .pytest_cache .mypy_cache .ruff_cache .next .nuxt .svelte-kit .turbo .parcel-cache coverage .nyc_output .gradle .tox htmlcov');
+const MADE_AGAIN = set('.cache node_modules dist build target __pycache__ .pytest_cache .mypy_cache .ruff_cache .next .nuxt .svelte-kit .turbo .parcel-cache coverage .nyc_output .gradle .tox htmlcov');
 const SCRATCH_FILE = /^(?:\*|[\w.-]+)?\.(?:pyc|pyo|o|obj|tsbuildinfo|log|tmp|temp|swp|bak~|orig~)$/;
 
 function isScratch(word) {
@@ -254,10 +297,29 @@ function isScratch(word) {
 }
 
 /** Take the programs off that only run another one. */
-function unwrap(words, found) {
+function unwrap(words, found, windows = false) {
   let w = words;
   for (let guard = 0; guard < 30 && w.length; guard++) {
-    if (!w[0].quoted && (KEYWORDS.has(w[0].text) || /^[A-Za-z_]\w*\+?=/.test(w[0].text))) { w = w.slice(1); continue; }
+    if (w[0].isVariable) { w = w.slice(1); continue; }
+    if (windows) {
+      // cmd: `@del`, `if exist x del x`, `for %i in (…) do del %i`
+      if (/^@./.test(w[0].text)) { w = [{ ...w[0], text: w[0].text.slice(1) }, ...w.slice(1)]; continue; }
+      if (/^if$/i.test(w[0].text) && w.length > 1) {
+        let k = 1;
+        while (/^(\/i|not)$/i.test(w[k]?.text)) k++;
+        if (/^(exist|defined|errorlevel)$/i.test(w[k]?.text)) k++;
+        w = w.slice(k + 1);
+        continue;
+      }
+      const then = /^for$/i.test(w[0].text) ? w.findIndex((x) => /^do$/i.test(x.text)) : -1;
+      if (then !== -1) { w = w.slice(then + 1); continue; }
+      // PowerShell: `$x = command`
+      if (/^\$[\w:]+$/.test(w[0].text) && /^[+-]?=$/.test(w[1]?.text)) { w = w.slice(2); continue; }
+      const set_ = /^\$[\w:]+[+-]?=(.+)$/s.exec(w[0].text);
+      if (set_) { w = [{ ...w[0], text: set_[1], hidden: set_[1].includes('$') || set_[1].includes(SOMETHING) }, ...w.slice(1)]; continue; }
+    }
+    if (!w[0].quoted && w[0].text === 'function') { w = w.slice(2); continue; }
+    if (!w[0].quoted && KEYWORDS.has(w[0].text)) { w = w.slice(1); continue; }
     const name = nameOf(w[0]);
     if (ADMIN.has(name)) found('admin', `runs as another user: ${name}`);
     if (!Object.hasOwn(WRAPPERS, name) || w[0].hidden) break;
@@ -266,23 +328,29 @@ function unwrap(words, found) {
     while (k < w.length) {
       const t = w[k].text;
       if (t === '--') { k++; break; }
+      if (name === 'env' && /^(-S|--split-string)$/.test(t) && w[k + 1]) return { rest: [], line: w.slice(k + 1).map((x) => x.text).join(' ') };
+      // start "title" program
+      if (name === 'start' && w[k].quoted && k === 1 && w.length > 2) { k++; continue; }
       if (/^-/.test(t)) { k += valued.has(t) ? 2 : 1; continue; }
       if ((name === 'env' || name === 'sudo') && /^\w+=/.test(t)) { k++; continue; }
       break;
     }
     if (k >= w.length) return { name, rest: [] };
     w = w.slice(k);
+    // `watch "rm x"`: one word that is a line.
+    if (/^(watch|parallel|chronic)$/.test(name) && /\s/.test(w[0].text)) return { rest: [], line: w[0].text };
     if (name === 'chroot') w = w.slice(1);
   }
   // `timeout 5 rm x`: a time comes first.
   if (w.length > 1 && nameOf(w[0]) === 'timeout') {
     let k = 1;
     while (k < w.length && w[k].text.startsWith('-')) k += /^(-k|-s|--signal|--kill-after)$/.test(w[k].text) ? 2 : 1;
-    return unwrap(w.slice(k + 1), found);
+    return unwrap(w.slice(k + 1), found, windows);
   }
   return { rest: w };
 }
 
+const FLUSH = /(^|[\s"'])flush(all|db)\b/im;
 const RULES = {
   // ------------------------------------------------------------- deleting
   rm(args, found) {
@@ -292,24 +360,27 @@ const RULES = {
   },
   shred: (_, found) => found('delete', 'overwrites files so that they cannot be recovered'),
   dd(args, found) { if (args.some((a) => /^of=\/dev\/(?!null|zero|stdout|stderr|tty|fd)/.test(a.text))) found('system', 'writes straight to a disk'); },
-  rsync(args, found) { if (args.some((a) => /^--(delete|remove-source)/.test(a.text))) found('delete', 'deletes what the other side does not have'); },
+  rsync(args, found) { if (args.some((a) => /^--(del$|delete|remove-source)/.test(a.text))) found('delete', 'deletes what the other side does not have'); },
   robocopy(args, found) { if (args.some((a) => /^\/(mir|purge|move)$/i.test(a.text))) found('delete', 'deletes what the other side does not have'); },
-  rclone(args, found) { if (/^(sync|purge|delete|deletefile|rmdirs?|cleanup)$/.test(plain(args)[0]?.text)) found('delete', 'deletes files, possibly remote ones'); },
+  rclone(args, found) { if (/^(sync|move|purge|delete|deletefile|rmdirs?|cleanup)$/.test(plain(args)[0]?.text)) found('delete', 'deletes files, possibly remote ones'); },
   find(args, found, look) {
     const names = args.flatMap((a, k) => (/^-i?name$/.test(a.text) && args[k + 1] ? [args[k + 1]] : []));
-    const scratch = names.length > 0 && names.every(isScratch);
+    // "not these" and "these, or else" are about the others.
+    const scratch = names.length > 0 && names.every(isScratch) && !args.some((a) => /^(!|-not|-o|-or|-prune)$/.test(a.text));
     if (has(args, '-delete') && !scratch) found('delete', 'deletes everything it finds');
-    args.forEach((a, k) => {
-      if (!/^-(exec|execdir|ok|okdir)$/.test(a.text)) return;
-      const end = args.findIndex((b, j) => j > k && (b.text === ';' || b.text === '+'));
-      const inner = args.slice(k + 1, end === -1 ? undefined : end);
+    for (let k = 0; k < args.length; k++) {
+      if (!/^-(exec|execdir|ok|okdir)$/.test(args[k].text)) continue;
+      let end = k + 1;
+      while (end < args.length && args[end].text !== ';' && args[end].text !== '+') end++;
+      const inner = args.slice(k + 1, end);
+      // What is inside is looked at there, and not again from here.
+      k = end;
       // "{}" is whatever it found.
-      if (scratch && inner[0] && nameOf(inner[0]) === 'rm') return;
-      look(inner);
-    });
+      if (!(scratch && inner[0] && nameOf(inner[0]) === 'rm')) look(inner);
+    }
   },
   // ------------------------------------------------------------------ git
-  git(args, found) {
+  git(args, found, look, { deeper, given, exists }) {
     let k = 0;
     while (k < args.length && args[k].text.startsWith('-')) k += /^(-C|-c|--git-dir|--work-tree|--namespace|--exec-path)$/.test(args[k].text) ? 2 : 1;
     const verb = args[k]?.text;
@@ -326,10 +397,27 @@ const RULES = {
       case 'clean': if (force && !has(rest, '--dry-run') && !short(rest, 'n')) found('git', 'deletes files that git does not know'); break;
       case 'checkout':
       case 'switch':
-        if (force || has(rest, '--discard-changes', '.') || (verb === 'checkout' && has(rest, '--') && words.length)) found('git', 'throws away what is not committed');
+        if (force || has(rest, '--discard-changes', '.')) found('git', 'throws away what is not committed');
+        else if (verb === 'checkout' && !short(rest, 'bBt') && !has(rest, '--orphan', '--track', '--detach')) {
+          // With a branch it changes to that. With files, it overwrites them.
+          const k_ = rest.findIndex((a) => a.text === '--');
+          const isPlace = (w) => /^(\.\/?|:\/.*)$|\*/.test(w.text) || exists(w.text);
+          if (k_ !== -1 ? k_ < rest.length - 1 : words.length > 1 || (words.length === 1 && (has(rest, '--ours', '--theirs') || isPlace(words[0])))) found('git', 'throws away what is not committed');
+        }
         break;
+      case 'submodule': {
+        const k_ = rest.findIndex((a) => a.text === 'foreach');
+        const each = k_ === -1 ? [] : rest.slice(k_ + 1).filter((a, i) => i > 1 || !/^(--recursive|-q|--quiet)$/.test(a.text));
+        if (each.length === 1) deeper(each[0].text); else if (each.length) look(each);
+        break;
+      }
+      case 'bisect': if (words[0]?.text === 'run') look(rest.slice(rest.indexOf(words[0]) + 1)); break;
+      case 'rebase': rest.forEach((a, i) => { if (/^(-x|--exec)$/.test(a.text) && rest[i + 1]) deeper(rest[i + 1].text); else if (a.text.startsWith('--exec=')) deeper(a.text.slice(7)); }); break;
+      case 'apply': if (given && /^(deleted file mode|\+\+\+ \/dev\/null)/m.test(given)) found('delete', 'deletes files, by a patch'); break;
       case 'restore': if (!(has(rest, '--staged') || short(rest, 'S')) || has(rest, '--worktree') || short(rest, 'W')) found('git', 'throws away what is not committed'); break;
-      case 'branch': if (short(rest, 'D') || (force && (has(rest, '--delete') || short(rest, 'd')))) found('git', 'deletes a branch that may not be merged'); break;
+      case 'checkout-index': if (force) found('git', 'throws away what is not committed'); break;
+      case 'read-tree': if (has(rest, '--reset')) found('git', 'throws away what is not committed'); break;
+      case 'branch': if (short(rest, 'D') || (force && words.length > 1 && !short(rest, 'd')) || (force && (has(rest, '--delete') || short(rest, 'd')))) found('git', 'deletes a branch that may not be merged'); break;
       case 'stash': if (/^(drop|clear)$/.test(words[0]?.text)) found('git', 'throws away what was set aside'); break;
       case 'reflog': if (/^(expire|delete)$/.test(words[0]?.text)) found('git', 'deletes the way back to old commits'); break;
       case 'gc': if (rest.some((a) => /^--prune=/.test(a.text))) found('git', 'deletes the way back to old commits'); break;
@@ -345,14 +433,19 @@ const RULES = {
   systemctl(args, found) { if (/^(stop|disable|mask|kill|isolate|reboot|poweroff|halt|suspend|hibernate|rescue|emergency)$/.test(plain(args)[0]?.text)) found('system', `${plain(args)[0].text}s a service or the machine`.replace('ys a', 'ies a')); },
   service(args, found) { if (plain(args)[1]?.text === 'stop') found('system', 'stops a service'); },
   launchctl(args, found) { if (/^(unload|bootout|remove|disable|kill|reboot)$/.test(plain(args)[0]?.text)) found('system', 'stops a service'); },
-  sc(args, found) { if (/^(stop|delete|config)$/i.test(plain(args)[0]?.text)) found('system', 'stops or changes a service'); },
+  sc(args, found) { if (/^(stop|delete|config)$/i.test(plain(args).find((a) => !a.text.startsWith('\\'))?.text)) found('system', 'stops or changes a service'); },
+  telinit(args, found) { RULES.init(args, found); },
   init(args, found) { if (/^[06]$/.test(args[0]?.text)) found('system', 'shuts the machine down'); },
   kill(args, found) { if (args.some((a, k) => k > 0 && a.text === '-1') || has(args, '--', '-1') && args.at(-1).text === '-1') found('system', 'ends every program there is'); },
   chmod(args, found) {
     if (!short(args, 'R') && !has(args, '--recursive')) return;
     const [mode, ...paths] = plain(args);
-    if (/^0?[0-7]?[0-7][0-7][2367]$|^(?:[ugo]*[ao][ugo]*)?\+[rxX]*w/.test(mode?.text ?? '') || paths.some((p) => /^(\/|~|[a-zA-Z]:)/.test(p.text) && !isScratch(p))) found('system', 'changes who may use a whole folder');
+    if (/^0?[0-7]?[0-7][0-7][2367]$|^(?:[ugo]*[ao][ugo]*)?[+=][rxX]*w/.test(mode?.text ?? '') || paths.some((p) => /^(\/|~|[a-zA-Z]:)/.test(p.text) && !isScratch(p))) found('system', 'changes who may use a whole folder');
   },
+  chgrp(args, found) { if (short(args, 'R') || has(args, '--recursive')) found('system', 'changes who owns a whole folder'); },
+  cp(args, found) { if (/^\/dev\/(sd|hd|nvme|vd|xvd|disk|mmcblk|mapper)/.test(plain(args).at(-1)?.text)) found('system', 'writes straight to a disk'); },
+  dpkg(args, found) { if (has(args, '-r', '-P', '--remove', '--purge')) found('system', 'removes software'); },
+  net(args, found) { if (/^stop$/i.test(args[0]?.text)) found('system', 'stops a service'); },
   chown(args, found) { if (short(args, 'R') || has(args, '--recursive')) found('system', 'changes who owns a whole folder'); },
   crontab(args, found) { if (short(args, 'r') || plain(args).length) found('system', 'replaces or deletes what runs on a schedule'); },
   diskutil(args, found) { if (/^(erase|partition|reformat|zero|secureerase|apfs)/i.test(plain(args)[0]?.text)) found('system', 'erases a disk'); },
@@ -361,12 +454,21 @@ const RULES = {
   wmic(args, found) { if (args.some((a) => /^(delete|terminate)$/i.test(a.text))) found('system', 'deletes or ends something'); },
   // ----------------------------------------------------- data and outwards
   docker(args, found, look) {
-    const w = plain(args).map((a) => a.text);
-    const t = w.join(' ');
-    if (/^volume (rm|prune)|^system prune/.test(t)) found('data', 'deletes volumes or whatever is not in use');
-    else if (/^(compose )?.*\bdown\b/.test(t) && (short(args, 'v') || has(args, '--volumes'))) found('data', 'deletes the volumes as well');
-    else if (w[0] === 'push') found('outward', 'publishes an image');
-    if (w[0] === 'exec' || (w[0] === 'compose' && w[1] === 'exec')) inContainer(args, look);
+    const [a, b] = plain(args).map((x) => x.text);
+    const after = (word) => args.slice(args.findIndex((x) => x.text === word) + 1);
+    if (a === 'compose') { for (const r of readings(after('compose'))) RULES['docker-compose'](r, found, look); return; }
+    if ((a === 'volume' && /^(rm|remove|prune)$/.test(b)) || (a === 'system' && b === 'prune')) found('data', 'deletes volumes or whatever is not in use');
+    if (a === 'rm' && short(args, 'v')) found('data', 'deletes the volumes as well');
+    if (a === 'push' || (a === 'image' && b === 'push') || (/^(build|buildx)$/.test(a) && has(args, '--push'))) found('outward', 'publishes an image');
+    if (a === 'exec' || (a === 'container' && b === 'exec')) inContainer(after('exec'), look);
+    // What is not shared with it is gone with it anyway.
+    if ((a === 'run' || (a === 'container' && b === 'run')) && args.some((x) => /^(-v|--volume|--mount|--volumes-from)(=|$)|^-[a-zA-Z]*v$/.test(x.text))) inContainer(after('run'), look);
+  },
+  'docker-compose'(args, found, look) {
+    const [a] = plain(args).map((x) => x.text);
+    if ((a === 'down' || a === 'rm') && (short(args, 'v') || has(args, '--volumes'))) found('data', 'deletes the volumes as well');
+    if (a === 'push') found('outward', 'publishes an image');
+    if (a === 'exec' || a === 'run') inContainer(args.slice(args.findIndex((x) => x.text === a) + 1), look);
   },
   kubectl(args, found, look) {
     const w = plain(args).map((a) => a.text);
@@ -375,14 +477,17 @@ const RULES = {
     if (w[0] === 'exec') { const k = args.findIndex((a) => a.text === '--'); if (k !== -1) look(args.slice(k + 1)); }
   },
   helm(args, found) { if (/^(uninstall|delete|rollback)$/.test(plain(args)[0]?.text)) found('outward', 'removes something from the cluster'); },
-  terraform(args, found) { if (/^(apply|destroy|import|taint)$/.test(plain(args)[0]?.text) || plain(args).slice(0, 2).map((a) => a.text).join(' ') === 'state rm') found('outward', 'changes real infrastructure'); },
+  terraform(args, found) { if (/^(apply|destroy|import|taint)$/.test(plain(args)[0]?.text) || /^(state rm|run-all (apply|destroy)|run (apply|destroy))$/.test(plain(args).slice(0, 2).map((a) => a.text).join(' '))) found('outward', 'changes real infrastructure'); },
   pulumi(args, found) { if (/^(up|update|destroy)$/.test(plain(args)[0]?.text)) found('outward', 'changes real infrastructure'); },
-  gh(args, found) {
+  gh(all, found) {
+    const k_ = all.findIndex((x) => /^(-R|--repo)$/.test(x.text));
+    const args = k_ === -1 ? all : [...all.slice(0, k_), ...all.slice(k_ + 2)];
     const [a, b] = plain(args).map((x) => x.text);
     if (/^(delete|archive|rename)$/.test(b) || (a === 'pr' && b === 'merge') || (a === 'release' && /^(create|edit|upload)$/.test(b)) || (a === 'repo' && b === 'edit')) found('outward', `${a} ${b} on GitHub`);
     if (a === 'api' && args.some((x, k) => /^(-X|--method)$/.test(x.text) && /^(DELETE|PUT|PATCH)$/i.test(args[k + 1]?.text) || /^(-X|--method=)(DELETE|PUT|PATCH)$/i.test(x.text))) found('outward', 'changes or deletes something on GitHub');
   },
-  redis(args, found) { if (args.some((a) => /^flush(all|db)$/i.test(a.text))) found('data', 'empties a database'); },
+  redis(args, found, _, { read }) { if (args.some((a) => /^flush(all|db)$/i.test(a.text)) || FLUSH.test(read ?? '')) found('data', 'empties a database'); },
+  mysqladmin(args, found) { if (has(args, 'drop')) found('data', 'drops a database'); },
   dropdb: (_, found) => found('data', 'drops a database'),
 };
 const alias = (names, rule) => { for (const n of names.split(' ')) RULES[n] = typeof rule === 'string' ? RULES[rule] : rule; };
@@ -403,14 +508,16 @@ alias('iptables ip6tables nft ufw firewall-cmd netsh pfctl', (args, found) => { 
 alias('bcdedit set-executionpolicy', (_, found) => found('system', 'changes how this machine starts or what it runs'));
 alias('apt apt-get yum dnf zypper brew snap winget choco scoop flatpak', (args, found) => { if (/^(remove|purge|autoremove|erase|uninstall|dist-upgrade|full-upgrade)$/.test(plain(args)[0]?.text)) found('system', 'removes software'); });
 alias('pacman', (args, found) => { if (args.some((a) => /^-R/.test(a.text))) found('system', 'removes software'); });
-alias('podman nerdctl docker-compose', 'docker');
+alias('podman nerdctl', 'docker');
+alias('podman-compose', 'docker-compose');
 alias('tofu terragrunt', 'terraform');
 alias('oc', 'kubectl');
 alias('redis-cli valkey-cli', 'redis');
-const RELEASES = /^(deploy|publish|release|ship)([:._-]|$)/;
-alias('make just task rake', (args, found) => { if (plain(args).some((a) => RELEASES.test(a.text))) found('outward', 'by its name, publishes or deploys something'); });
-alias('npm pnpm yarn bun', (args, found) => { const w = plain(args).map((a) => a.text); if (RELEASES.test(/^run(-script)?$/.test(w[0]) ? w[1] : '') || (args.name === 'yarn' && /^deploy/.test(w[0]))) found('outward', 'by its name, publishes or deploys something'); if (/^(publish|unpublish|deprecate|owner|access)$/.test(w[0]) || (w[0] === 'npm' && w[1] === 'publish')) found('outward', 'publishes or changes a package'); });
-alias('cargo', (args, found) => { if (/^(publish|yank|owner)$/.test(plain(args)[0]?.text)) found('outward', 'publishes a package'); });
+const isRelease = (name = '') => /(^|[:_-])(deploy|publish|release|ship)([:._-]|$)/.test(name) && !/(notes|check|dry|dry-?run|plan|status|logs?|preview|test|lint)$/.test(name);
+alias('make just task rake', (args, found) => { if (plain(args).some((a) => isRelease(a.text))) found('outward', 'by its name, publishes or deploys something'); });
+alias('deno', (args, found) => { const w = plain(args).map((a) => a.text); if (w[0] === 'task' && isRelease(w[1])) found('outward', 'by its name, publishes or deploys something'); if (w[0] === 'publish') found('outward', 'publishes a package'); });
+alias('npm pnpm yarn bun', (args, found) => { const w = plain(args).map((a) => a.text); if (isRelease(/^(run(-script)?|task)$/.test(w[0]) ? w[1] : args.name === 'yarn' ? (w[0] === 'workspace' ? w[2] : w[0]) : '')) found('outward', 'by its name, publishes or deploys something'); if (/^(publish|unpublish|deprecate|owner|access)$/.test(w[0]) || (w[0] === 'npm' && w[1] === 'publish')) found('outward', 'publishes or changes a package'); });
+alias('cargo', (args, found) => { if (/^(publish|yank|owner)$/.test(plain(args).find((a) => !a.text.startsWith('+'))?.text)) found('outward', 'publishes a package'); });
 alias('poetry uv hatch flit', (args, found) => { if (plain(args)[0]?.text === 'publish') found('outward', 'publishes a package'); });
 alias('twine', (args, found) => { if (plain(args)[0]?.text === 'upload') found('outward', 'publishes a package'); });
 alias('gem', (args, found) => { if (/^(push|yank)$/.test(plain(args)[0]?.text)) found('outward', 'publishes a package'); });
@@ -425,25 +532,36 @@ alias('heroku vercel netlify fly flyctl wrangler firebase serverless sls railway
 });
 alias('stop-service disable-service remove-service', (_, found) => found('system', 'stops a service'));
 
+/** `[options] <container> <command…>` */
+const CONTAINER_VALUED = /^(-[aehlmpuvwc]|-[a-zA-Z]*[evwup]|--(name|volume|mount|env|env-file|user|workdir|publish|network|net|network-alias|label|label-file|memory|cpus|cpu-shares|platform|hostname|add-host|device|gpus|ip|link|log-driver|log-opt|pull|restart|shm-size|tmpfs|ulimit|volumes-from|cap-add|cap-drop|security-opt|dns|expose|pid|ipc|userns|runtime|stop-signal|stop-timeout|cidfile|group-add|index|sysctl|detach-keys))$/;
 function inContainer(args, look) {
-  // `exec [options] <container> <command…>`
-  const k = args.findIndex((a) => a.text === 'exec');
-  let j = k + 1;
-  while (j < args.length && args[j].text.startsWith('-')) j += /^(-e|-u|-w|--env|--user|--workdir|--index)$/.test(args[j].text) ? 2 : 1;
-  look(args.slice(j + 1));
+  let entry = null;
+  let j = 0;
+  while (j < args.length && args[j].text.startsWith('-')) {
+    if (args[j].text === '--entrypoint') { entry = args[j + 1]; j += 2; continue; }
+    if (args[j].text.startsWith('--entrypoint=')) entry = { ...args[j], text: args[j].text.slice(13) };
+    j += CONTAINER_VALUED.test(args[j].text) ? 2 : 1;
+  }
+  look([...(entry ? [entry] : []), ...args.slice(j + 1)]);
 }
 
 const SQL = [
   [/\bdrop\s+(table|database|schema|view|index|user|role|collection|keyspace)\b/i, 'drops a table or a database'],
+  [/\balter\s+table\b[^;]*\bdrop\b/i, 'drops a part of a table'],
   [/\btruncate\s+(table\s+)?["`\w]/i, 'empties a table'],
   [/\bdelete\s+from\s+[\w."`]+\s*(;|$)/i, 'deletes every row of a table'],
   [/\.(dropDatabase|drop|deleteMany\(\s*\{\s*\})\s*\(?/, 'drops or empties a collection'],
 ];
+/** The ones whose first word says what they do. */
+const VERBED = set('systemctl service launchctl sc docker docker-compose podman podman-compose nerdctl kubectl oc helm terraform tofu terragrunt pulumi gh diskutil reg vssadmin apt apt-get yum dnf zypper brew snap winget choco scoop flatpak npm pnpm yarn bun deno cargo poetry uv hatch flit twine gem lerna changeset nx pm2 forever supervisorctl svn hg rclone');
 const SQL_CLIENTS = set('psql mysql mariadb sqlite3 sqlcmd mongosh mongo cqlsh clickhouse-client duckdb usql');
 const FRAMEWORKS = /\b(db:(drop|reset|wipe|purge|schema:load)|migrate:(fresh|reset|refresh)|migrate\s+reset|schema:drop|database:drop)\b|--force-reset\b|--accept-data-loss\b/;
-const CODE_DELETES = /\b(rmtree|removedirs|rmdirSync|rmSync|unlinkSync|rimraf|FileUtils\.rm\w*|unlink(?=\s*[("' $])|fs(?:\.promises|p)?\.(?:rm|unlink|rmdir))\b|\bos\.(remove|unlink|rmdir)\b|\.unlink\(|\bshutil\.rmtree\b/;
+const CODE_DELETES = /\b(rmtree|removedirs|rmdirSync|rmSync|unlinkSync|rimraf|FileUtils\.rm\w*|unlink(?=\s*[("' $])|fs(?:\.promises|p|(?:\/promises)?["']\)(?:\.promises)?)?\.(?:rm|unlink|rmdir))\b|\bos\.(remove|unlink|rmdir)\b|\.unlink\(|\bshutil\.rmtree\b/;
 
 const wordOf = (text) => ({ text: String(text), hidden: false, subs: [], quoted: false });
+
+/** In the home folder, by whatever name that goes there. */
+const HOME_NAME = /^(~|\$\{?HOME\}?|%USERPROFILE%|\$env:USERPROFILE|\$\{?USERPROFILE\}?)(?=[\\/]|$)/i;
 
 /**
  * What a command is worth asking about: [{ kind, why }], each kind once.
@@ -451,16 +569,31 @@ const wordOf = (text) => ({ text: String(text), hidden: false, subs: [], quoted:
  * `command` is a line for a shell, or a list: a program and its arguments,
  * which no shell gets to see. `shell` is the one the line goes to, as
  * [program, ...flags]; `stdin` is what is typed into it, `typed` says that the
- * line itself is, into who knows what. `isOwn` says of a path whether it leads
- * to one of our own files.
+ * line itself is, into who knows what. `isOwn` says of a path, from the folder
+ * where this runs, whether it leads to one of our own files; `exists` whether
+ * there is anything.
  */
-export function dangersOf(command, { shell = null, stdin = null, typed = false, isOwn = () => false, windows = process.platform === 'win32' } = {}) {
+export function dangersOf(command, {
+  shell = null, stdin = null, typed = false, isOwn = () => false, exists = () => false, windows = process.platform === 'win32',
+} = {}) {
   const out = new Map();
   const found = (kind, why) => { if (!out.has(kind)) out.set(kind, why); };
-  // What was downloaded in this very line, to see it being run.
-  const ctx = { found, windows, depth: 0, isOwn, fetched: new Set(), place: { isHome: false } };
+  const ctx = {
+    found, windows, depth: 0, isOwn, exists,
+    // What was downloaded in this very line, to see it being run.
+    fetched: new Set(),
+    // Where `cd` has led so far; `lost` when that cannot be told.
+    place: { dirs: ['.'], lost: false },
+    left: { programs: MAX_PROGRAMS, inside: 0 },
+  };
   const input = stdin === null || stdin === undefined ? null : String(stdin);
   const length = (Array.isArray(command) ? command.join(' ') : String(command)).length + (input?.length ?? 0);
+  const line = (text, win) => {
+    const commands = takeApart(text, { windows: win });
+    // The first one to read gets it, and which that is does not show.
+    if (input !== null) for (const c of commands) if (!c.from) c.input ??= input;
+    lookAt(commands, { ...ctx, windows: win });
+  };
   if (length > MAX_LENGTH) found('remote', 'is too long to be looked through');
   else if (Array.isArray(command)) lookAt([{ words: command.map(wordOf), from: null, input }], ctx);
   else if (shell) {
@@ -469,110 +602,160 @@ export function dangersOf(command, { shell = null, stdin = null, typed = false, 
     lookAt([{ words: [...shell.map(wordOf), { ...wordOf(command), isLine: !isInterpreter(name) }], from: null, input }], ctx);
     // And as what it is, for a shell that nobody has heard of, or one that gets
     // it as a file. Twice the same finding is one.
-    if (isInterpreter(name)) inCode(String(command), found, (text) => lookAt(takeApart(text, { windows: false }), { ...ctx, depth: 1 }));
-    else {
-      const commands = takeApart(String(command), { windows: name === 'cmd' || POWERSHELLS.has(name) });
-      if (input !== null) for (const c of commands) if (!c.from) c.input ??= input;
-      lookAt(commands, ctx);
+    if (isInterpreter(name)) code(String(command), ctx);
+    else line(String(command), name === 'cmd' || POWERSHELLS.has(name));
+  } else {
+    line(String(command), windows);
+    if (typed) {
+      code(String(command), ctx);
+      if (FLUSH.test(command)) found('data', 'empties a database');
     }
-  }
-  else {
-    const commands = takeApart(String(command), { windows });
-    // The first one to read gets it, and which that is does not show.
-    if (input !== null) for (const c of commands) if (!c.from) c.input ??= input;
-    lookAt(commands, ctx);
-    if (typed) inCode(String(command), found, (text) => lookAt(takeApart(text, { windows }), { ...ctx, depth: 1 }));
   }
   return [...out].map(([kind, why]) => ({ kind, why }));
 }
 
+/** A program in another language, on its own. */
+const code = (text, ctx) => inCode(text, ctx.found, (t) => lookAt(takeApart(t, { windows: false }), { ...ctx, depth: ctx.depth + 1 }), (argv) => lookAt([{ words: argv.map(wordOf), from: null, input: null }], { ...ctx, depth: ctx.depth + 1 }));
+
 function lookAt(commands, ctx) {
-  const { found, windows, depth, isOwn, place } = ctx;
+  const { found, windows, depth, left } = ctx;
   if (depth > MAX_DEPTH) { found('remote', 'is nested too deep to be looked through'); return; }
   // Another shell has other rules, and what is typed into the outer one goes there.
-  const deeper = (text, { win = windows, input = null } = {}) => {
+  const deeper = (text, { win = windows, input = null, from = null } = {}) => {
     const inner = takeApart(text, { windows: win });
-    if (input !== null) for (const c of inner) if (!c.from) c.input ??= input;
+    for (const c of inner) {
+      if (c.from) continue;
+      if (input !== null) c.input ??= input;
+      else c.from = from;
+    }
     lookAt(inner, { ...ctx, windows: win, depth: depth + 1 });
   };
 
   for (const command of commands) {
-    const { words, from, input } = command;
+    const { words, input } = command;
+    let { from } = command;
     for (const w of words) for (const sub of w.subs) deeper(sub);
 
     // Where its output goes is not an argument.
     const args = [];
     let given = input;
-    let reads = from;
     const into = [];
     const files = [];
     for (let k = 0; k < words.length; k++) {
       if (!words[k].op) { args.push(words[k]); continue; }
+      const op = words[k].text;
       const target = words[++k];
-      if (target && words[k - 1].text !== '<<<') files.push(target);
-      if (words[k - 1].text === '<<<' && target) given = (given ?? '') + target.text;
+      if (!target) break;
+      if (op === '<<<') { given = (given ?? '') + target.text; continue; }
+      files.push(target);
       // `bash < <(curl …)` is `curl … | bash`.
-      else if (words[k - 1].text === '<' && target?.fromCommand) reads = takeApart(target.subs[0], { windows }).at(-1) ?? null;
-      else if (target && /^>/.test(words[k - 1].text)) into.push(target.text);
-      if (target && /^>/.test(words[k - 1].text) && /^\/dev\/(sd|hd|nvme|vd|xvd|disk|mmcblk|mapper)/.test(target.text)) found('system', 'writes straight to a disk');
+      if (op === '<' && target.fromCommand) from = takeApart(target.subs[0], { windows }).at(-1) ?? null;
+      if (/^>/.test(op)) {
+        into.push(target.text);
+        if (/^\/dev\/(sd|hd|nvme|vd|xvd|disk|mmcblk|mapper)/.test(target.text)) found('system', 'writes straight to a disk');
+      }
     }
     // What is only printed is not gone for; where it is printed to is.
-    aboutUs([...(args.length && /^(echo|printf|write-output|write-host)$/.test(nameOf(args[0])) ? args.slice(0, 1) : args), ...files], found, isOwn, place);
-    // Inside a substitution, the names are the same.
+    aboutUs([...(args.length && /^(echo|printf|write-output|write-host)$/.test(nameOf(args[0])) ? args.slice(0, 1) : args), ...files], ctx);
+
     const simple = (list) => {
-      const { name: wrapper, rest } = unwrap(list, found);
-      if (!rest.length) {
-        if (from && (wrapper === 'sudo' || wrapper === 'env')) return;
-        return;
-      }
+      // A line can be built so that it comes to more than there are stars.
+      if (--left.programs < 0 || left.inside > 60) { found('remote', 'is too tangled to be looked through'); return; }
+      const { rest, line } = unwrap(list, found, windows);
+      if (line !== undefined) { deeper(line); return; }
+      if (!rest.length) return;
       if (DOWNLOADERS.has(nameOf(rest[0]))) for (const file of [...into, ...savedBy(rest)]) ctx.fetched.add(posix.normalize(file));
-      one(rest, { ...ctx, from: reads, given, deeper, simple });
+      left.inside++;
+      try { one(rest, { ...ctx, from, given, deeper, simple, called: command.called }); } finally { left.inside--; }
     };
     simple(args);
   }
 }
 
+/** What a program hands on, where that can be read off the line: echo, cat with a here-document. */
+function handedOn(command) {
+  const { rest } = unwrap(command.words.filter((w) => !w.op), () => {});
+  if (!rest.length) return null;
+  const [first, ...args] = rest;
+  const name = nameOf(first);
+  if (name === 'cat' && !args.some((a) => !a.text.startsWith('-'))) return command.input;
+  if (!/^(echo|printf|write-output)$/.test(name) || args.some((a) => a.hidden)) return null;
+  return args.filter((a, k) => k || !/^-[neE]+$/.test(a.text)).map((a) => a.text).join(' ').replaceAll('\\n', '\n');
+}
+
+const POWER_VALUED = /^-(ex|ep|executionpolicy|version|v|windowstyle|w|configurationname|inputformat|if|outputformat|of|workingdirectory|wd|psconsolefile)$/i;
+
 /** One program with its arguments. */
-function one(rest, { found, from, given, deeper, simple, fetched }) {
+function one(rest, ctx) {
+  const { found, windows, from, given, deeper, simple, fetched, exists, called } = ctx;
   const [first, ...args] = rest;
   const name = nameOf(first);
   args.name = name;
 
-  const isFetched = (w) => Boolean(w) && fetched.has(posix.normalize(w.text));
+  // Also under its bare name: there may have been a `cd`.
+  const isFetched = (w) => Boolean(w) && [...fetched].some((f) => f === posix.normalize(w.text) || posix.basename(f) === posix.basename(w.text));
   if (isFetched(first) || ((SHELLS.has(name) || isInterpreter(name) || name === 'source' || name === '.') && isFetched(args.find((a) => !a.text.startsWith('-'))))) {
     found('remote', 'runs what it has just downloaded');
     return;
   }
   // `source <(tool completion bash)` is how tools are set up; from the internet it is something else.
   if ((name === 'source' || name === '.') && args[0]?.fromCommand) { fromElsewhere(args.slice(0, 1), found, true); return; }
+  if (/^(deno|bun|npx|bunx)$/.test(name) && /^https?:/i.test(plain(args).find((a) => a.text !== 'run')?.text)) { found('remote', 'runs what it downloads'); return; }
 
+  // What was in the brackets has been looked at.
+  if (windows && first.text === SOMETHING) return;
+  if (windows && /^\$/.test(first.text) && !called) {
+    // PowerShell shows a value, or asks something of it.
+    if (/\.(delete|remove)\w*/i.test(first.text)) found('delete', 'deletes files');
+    return;
+  }
   // `$CMD x`: what that is shows when it runs. `$HOME/bin/x` is a place.
-  if ((first.hidden || first.text.includes(SOMETHING)) && !first.text.includes('/') && !USUAL.test(first.text)) { found('remote', 'what it runs is only known once it runs'); return; }
+  if ((first.hidden || first.text.includes(SOMETHING)) && !first.text.includes('/') && !USUAL.test(first.text) && !(args.length && args.every((a) => /^(--?help|--?version|-h|-V)$/.test(a.text)))) { found('remote', 'what it runs is only known once it runs'); return; }
 
-  const source = from ? sourceOf(from) : null;
+  // What it reads: known, or at least from where.
+  const read = given ?? (from ? handedOn(from) : null);
+  const source = from && read === null ? sourceOf(from) : null;
+  if (name === 'tee' && from && sourceOf(from) === 'the internet') for (const a of plain(args)) fetched.add(posix.normalize(a.text));
+  const isInput = (a) => /^(-|\/dev\/stdin|\/dev\/fd\/0|\/proc\/self\/fd\/0)$/.test(a.text);
+
+  if ((name === 'source' || name === '.') && args[0] && isInput(args[0])) {
+    if (read !== null) deeper(read); else if (source) found('remote', `runs whatever comes out of ${source}`);
+    return;
+  }
+  if (name === 'trap' && args[0] && isPlain(args[0])) { deeper(args[0].text); return; }
+
   if (SHELLS.has(name) || POWERSHELLS.has(name) || name === 'cmd' || name === 'su') {
     const isPower = POWERSHELLS.has(name);
+    const win = isPower || name === 'cmd';
     if (isPower && args.some((a) => /^-e(nc(odedcommand)?|c)?$/i.test(a.text))) { found('remote', 'its command is encoded'); return; }
-    const flag = args.findIndex((a) => (name === 'cmd' ? /^\/[ck]$/i.test(a.text) : isPower ? /^-c(ommand)?$/i.test(a.text) : /^-[a-zA-Z]*c$/.test(a.text) || a.text === '--command'));
-    if (flag !== -1) {
-      const code = isPower || name === 'cmd' ? args.slice(flag + 1) : args.slice(flag + 1, flag + 2);
-      if (code.length && code.every(isAllHidden)) fromElsewhere(code, found);
-      else deeper(code.map((c) => c.text).join(' '), { win: isPower || name === 'cmd', input: given });
+    const flag = args.findIndex((a) => (name === 'cmd' ? /^\/[ck]$/i.test(a.text) : isPower ? /^-c(ommand)?$/i.test(a.text) : /^-[a-zA-Z]*c[a-zA-Z]*$/.test(a.text) || a.text === '--command'));
+    let words = null;
+    if (flag !== -1) words = win ? args.slice(flag + 1) : args.slice(flag + 1).filter((a, k) => k || !a.text.startsWith('-')).slice(0, 1);
+    else if (name === 'powershell' && !args.some((a) => /^-f(ile)?$/i.test(a.text))) {
+      let k = 0;
+      while (k < args.length && args[k].text.startsWith('-')) k += POWER_VALUED.test(args[k].text) ? 2 : 1;
+      if (k < args.length && args[k].text !== '-') words = args.slice(k);
+    }
+    if (words) {
+      // `curl … | xargs sh -c`
+      if (!words.length && source) found('remote', `runs whatever comes out of ${source}`);
+      if (words.length && words.every(isAllHidden)) fromElsewhere(words, found);
+      else deeper(words.map((c) => c.text).join(' '), { win, input: read, from: read === null ? from : null });
       return;
     }
     if (name === 'su') return;
     const script = args.find((a) => !a.text.startsWith('-') || a.text === '-');
     if (script?.fromCommand) { fromElsewhere([script], found, true); return; }
-    if (!script || script.text === '-' || args.some((a) => a.text === '-s')) {
-      if (given) deeper(given, { win: isPower || name === 'cmd' });
+    if (!script || isInput(script) || args.some((a) => a.text === '-s')) {
+      if (read !== null) deeper(read, { win });
       else if (source) found('remote', `runs whatever comes out of ${source}`);
     }
     return;
   }
 
   if (name === 'eval' || name === 'invoke-expression' || name === 'iex') {
-    if (source && !args.length) { found('remote', `runs whatever comes out of ${source}`); return; }
-    if (args.length && args.every(isAllHidden)) fromElsewhere(args, found);
+    if (!args.length) { if (read !== null) deeper(read); else if (source) found('remote', `runs whatever comes out of ${source}`); return; }
+    if (args.every((a) => isAllHidden(a) || a.subs.some(isOnTheWeb))) fromElsewhere(args, found);
     else deeper(args.map((a) => a.text).join(' '));
     return;
   }
@@ -584,34 +767,57 @@ function one(rest, { found, from, given, deeper, simple, fetched }) {
   }
 
   if (isInterpreter(name)) {
-    const flags = (INTERPRETERS[name] ?? '-c').split(' ');
-    const k = args.findIndex((a) => flags.includes(a.text));
-    const code = k !== -1 ? args[k + 1]?.text : !args.some((a) => !a.text.startsWith('-')) ? given : null;
-    if (code) inCode(code, found, deeper);
-    else if (k === -1 && source && !args.some((a) => !a.text.startsWith('-'))) found('remote', `runs whatever comes out of ${source}`);
-    if (FRAMEWORKS.test(args.map((a) => a.text).join(' ')) || (/manage\.py$/.test(args[0]?.text) && args[1]?.text === 'flush')) found('data', 'drops or empties a database');
-    return;
+    const flag = INTERPRETERS[name] ?? PYTHON;
+    // Not after the script: from there on they are its own.
+    const upTo = args.findIndex((a) => !a.text.startsWith('-') && !flag.test(a.text));
+    const k = args.findIndex((a, at) => (flag.test(a.text) || /^--(eval|print)=/.test(a.text)) && (upTo === -1 || at <= upTo));
+    const script = args.find((a) => !a.text.startsWith('-') || isInput(a));
+    const module = args.findIndex((a) => a.text === '-m');
+    if (k !== -1) {
+      const word = args[k].text.includes('=') ? { ...args[k], text: args[k].text.slice(args[k].text.indexOf('=') + 1) } : args[k + 1];
+      if (word && isAllHidden(word)) fromElsewhere([word], found);
+      else if (word) code(word.text, ctx);
+    } else if (/^py/.test(name) && module !== -1) simple(args.slice(module + 1));
+    else if (script?.fromCommand) fromElsewhere([script], found, true);
+    else if (!script || isInput(script)) {
+      if (read !== null) code(read, ctx);
+      else if (source) found('remote', `runs whatever comes out of ${source}`);
+    }
+    if (FRAMEWORKS.test(args.map((a) => a.text).join(' ')) || /(manage\.py|-m django) (sql)?flush\b/.test(args.map((a) => a.text).join(' '))) found('data', 'drops or empties a database');
+    // These two are more than that.
+    if (name !== 'bun' && name !== 'deno') return;
   }
 
   if (name === 'ssh') {
     let k = 0;
     while (k < args.length && args[k].text.startsWith('-')) k += /^-[bcDEeFIiJLlmOopQRSWw]$/.test(args[k].text) ? 2 : 1;
-    if (args.length > k + 1) deeper(args.slice(k + 1).map((a) => a.text).join(' '));
-    else if (given) deeper(given);
+    if (args.length > k + 1) deeper(args.slice(k + 1).map((a) => a.text).join(' '), { win: false, input: read, from: read === null ? from : null });
+    else if (read !== null) deeper(read, { win: false });
+    else if (source) found('remote', `runs whatever comes out of ${source}`);
     return;
   }
   if (name === 'start-process' && args.some((a) => /^runas$/i.test(a.text))) found('admin', 'runs with administrator rights');
   if (/^mkfs(\.|$)/.test(name) || /^newfs/.test(name)) found('system', 'erases a disk');
 
   const all = args.map((a) => a.text).join(' ');
-  if (SQL_CLIENTS.has(name)) {
-    const read = [all, given ?? '', from?.words.map((w) => w.text).join(' ') ?? ''];
-    for (const [re, why] of SQL) if (read.some((t) => re.test(t))) found('data', why);
-  }
-  if (FRAMEWORKS.test(all) && all.length < 2000) found('data', 'drops or empties a database');
+  if (SQL_CLIENTS.has(name)) for (const [re, why] of SQL) if (re.test(all) || re.test(read ?? '')) found('data', why);
+  if ((FRAMEWORKS.test(all) || (name === 'manage.py' && args[0]?.text === 'flush')) && all.length < 2000) found('data', 'drops or empties a database');
 
-  const rule = Object.hasOwn(RULES, name) ? RULES[name] : null;
-  rule?.(args, found, simple);
+  // `npm exec tool`, `pnpm dlx tool`, `yarn tool`, `uv run tool`
+  if (/^(npm|pnpm|yarn|uv|poetry|bundle|pipx|rye|hatch|bun)$/.test(name)) {
+    const words = plain(args).filter((a) => a.text !== '--');
+    const runs = /^(exec|x|dlx|run|create)$/.test(words[0]?.text);
+    const script = runs && /^(npm|yarn|bun)$/.test(name) && words[0].text === 'run';
+    const at = script ? null : runs ? words[1] : /^(pnpm|yarn)$/.test(name) && Object.hasOwn(RULES, nameOf(words[0] ?? wordOf(''))) ? words[0] : null;
+    if (at) simple(args.slice(args.indexOf(at)));
+  }
+  // `./deploy.sh`
+  if (/\.(sh|py|js|rb|ps1|bat|cmd)$/.test(first.text) && isRelease(name)) found('outward', 'by its name, publishes or deploys something');
+  if (!Object.hasOwn(RULES, name)) return;
+  for (const reading of VERBED.has(name) ? readings(args) : [args]) {
+    reading.name = name;
+    RULES[name](reading, found, simple, { deeper, given, read, exists });
+  }
 }
 
 /** Where a download goes: -o file, or named after the address. */
@@ -623,6 +829,8 @@ function savedBy([program, ...args]) {
     else if (/^--(output|output-document)=/.test(a.text)) out.push(a.text.split('=').slice(1).join('='));
     // `curl -fsSLo file`: the last of several letters may be the one with a value.
     else if (/^-[a-zA-Z]+o$/.test(a.text) && args[k + 1]) out.push(args[k + 1].text);
+    // `wget -Ofile`
+    else if (nameOf(program) === 'wget' && /^-O./.test(a.text)) out.push(a.text.slice(2));
   });
   if (url && (nameOf(program) === 'wget' || args.some((a) => /^-[a-zA-Z]*O$|^--remote-name$/.test(a.text)))) out.push(url);
   return out;
@@ -639,45 +847,70 @@ const isAllHidden = (w) => w.hidden && !w.text.replace(/\uFFFC|\$\{[^}]*\}|\$\w+
 
 /** Code that comes from a substitution or a variable. */
 function fromElsewhere(words, found, always = false) {
-  const downloads = words.some((w) => w.subs.some((s) => takeApart(s).some((c) => c.words.length && DOWNLOADERS.has(nameOf(c.words[0])))));
+  const downloads = words.some((w) => w.subs.some((s) => isOnTheWeb(s) || takeApart(s).some((c) => c.words.length && DOWNLOADERS.has(nameOf(c.words[0])))) || isOnTheWeb(w.text));
   if (downloads) found('remote', 'runs what it downloads');
   // `eval "$(ssh-agent)"` names what it runs, `eval "$x"` does not.
   else if (always ? false : words.every((w) => !w.subs.length)) found('remote', 'what it runs is only known once it runs');
   else if (words.some((w) => w.subs.some((s) => /\b(base64|xxd|openssl)\b/.test(s)))) found('remote', 'what it runs is encoded');
 }
 
+const TEXTS = /(["'`])((?:\\.|(?!\1).)*)\1/gs;
+
 /** A program in another language, given on the command line. */
-function inCode(code, found, deeper) {
-  if (CODE_DELETES.test(code)) found('delete', 'its code deletes files');
-  // What it may hand to a shell.
-  if (/\b(system|exec|execSync|spawn|spawnSync|popen|Popen|subprocess|run|check_call|check_output|shell_exec|passthru|do shell script)\b|`/.test(code)) {
-    for (const m of code.matchAll(/(["'`])((?:\\.|(?!\1).)*)\1/gs)) if (m[2].length > 2 && m[2].length < 5000) deeper(m[2]);
+function inCode(text, found, deeper, run) {
+  if (CODE_DELETES.test(text)) found('delete', 'its code deletes files');
+  // What it may hand to a shell, or start by itself.
+  if (/(?<!["'`\w])(system|exec\w*|spawn\w*|popen|Popen|run|call|check_call|check_output|shell_exec|passthru|do shell script)\b\s*[("'`[]|(?<!["'\w)])`/.test(text)) {
+    for (const m of text.matchAll(TEXTS)) if (m[2].length > 2 && m[2].length < 5000) deeper(m[2]);
+    for (const m of text.matchAll(/(?:(["'])([^"'\n]{1,200})\1\s*,\s*)?\[([^\][]{2,5000})\]/g)) {
+      const list = [...m[3].matchAll(TEXTS)].map((x) => x[2]);
+      // ['rm', 'x'], or 'rm', ['x']
+      if (list.length > 1) run(list);
+      if (m[2] && list.length) run([m[2], ...list]);
+    }
   }
-  for (const [re, why] of SQL.slice(0, 3)) if (re.test(code)) found('data', why);
+  for (const [re, why] of SQL.slice(0, 4)) if (re.test(text)) found('data', why);
 }
 
 // What is in our folder. A name like that behind ".terminalmcp" is ours wherever
 // the line has got to by then; the folder of that name in a project has others.
-const OURS = '(?:auth|auth-state|approvals|joined|service|config|run|undo|hub|blocked|last-block)';
-const AT_HOME = /^(~|\$\{?HOME\}?|%USERPROFILE%|\$env:USERPROFILE|\$\{?USERPROFILE\}?)?$/i;
-const PATH_IN = /(?:[a-zA-Z]:)?[^\s:;,=<>|&()"'`]*/g;
+const OURS = /(^|[/\s"'=:])\.terminalmcp\/(?:auth|auth-state|approvals|joined|service|config|run|undo|hub|blocked|last-block)(?:[./\s"']|$)/i;
+const NOT_FOR_ALL = /(^|\/)\.terminalmcp(\/(?!(?:shots|downloads)(?:\/|$))|$)/i;
+const PATH_IN = /(?:[a-zA-Z]:)?[^\s:;,=<>|&()"'`]+/g;
 
 /** Whether it goes for the settings, the keys or the approvals of this program. */
-function aboutUs(words, found, isOwn, place) {
-  const why = 'goes for the settings and keys of TerminalMCP';
+function aboutUs(words, { found, isOwn, place }) {
+  // `tar -C dir x` is about dir/x.
+  const dirs = [...place.dirs, ...words.flatMap((w, k) => (/^(-C|--directory)$/.test(w.text) && words[k + 1] ? place.dirs.map((d) => posix.join(d, words[k + 1].text)) : []))];
   const names = (text) => {
-    const at = text.replace(/\\/g, '/');
     if (/^TERMINALMCP_HOME=/.test(text)) return true;
-    // In the home folder, by whatever name that goes.
-    const m = /(^|[^\w.-])(~|\$\{?HOME\}?|%USERPROFILE%|\$env:USERPROFILE|\$\{?USERPROFILE\}?)\/\.terminalmcp(\/(?!(?:shots|downloads)(?:\/|$))|$|[\s"':;,)])/i;
-    if (m.test(at) || new RegExp(`(^|[/\\s"'=:])\\.terminalmcp/${OURS}(?:[./\\s"']|$)`, 'i').test(at)) return true;
-    if (place.isHome && /^(\.\/)?\.terminalmcp(\/(?!(shots|downloads)(\/|$))|$)/i.test(at)) return true;
-    // Or by where it is: every path that can be made out in it.
-    return (text.match(PATH_IN) ?? []).some((p) => p.length > 1 && p.length < 4096 && /[\\/.]/.test(p) && isOwn(p));
+    const at = text.replace(/\\/g, '/');
+    if (OURS.test(at)) return true;
+    // By where it is: every path that can be made out in it.
+    return (at.match(PATH_IN) ?? []).some((p) => {
+      if (p.length > 4096) return false;
+      const inHome = HOME_NAME.test(p);
+      if ((inHome || place.lost) && NOT_FOR_ALL.test(p)) return true;
+      const path = p.replace(HOME_NAME, homedir().replace(/\\/g, '/'));
+      if (/^([a-zA-Z]:)?\//.test(path)) return isOwn(path);
+      return dirs.some((d) => (d !== '.' || /[./]/.test(path)) && isOwn(posix.join(d, path)));
+    });
   };
   for (const [k, w] of words.entries()) {
-    if (!w.isLine && names(w.text)) { found('self', why); return; }
-    if (/^terminalmcp$/.test(nameOf(w).replace(/\.js$/, '')) && words.slice(k + 1).some((a) => /^(setup|key|panel|unblock|service|hub|join|leave|agent|approvals)$/.test(a.text) || a.text === 'clear')) { found('self', why); return; }
+    if (!w.isLine && !w.op && names(w.text)) { found('self', 'goes for the settings and keys of TerminalMCP'); break; }
+    if (/^terminalmcp$/.test(nameOf(w).replace(/\.js$/, '')) && words.slice(k + 1).some((a) => /^(setup|key|panel|unblock|service|hub|join|leave|agent|approvals)$/.test(a.text) || a.text === 'clear')) { found('self', 'goes for the settings and keys of TerminalMCP'); break; }
   }
-  if (words[0] && /^(cd|pushd|set-location)$/.test(nameOf(words[0]))) place.isHome = AT_HOME.test(words[1]?.text ?? '');
+  if (words[0] && /^(cd|chdir|pushd|popd|set-location|sl)$/.test(nameOf(words[0]))) goTo(words, place);
+}
+
+/** Follow a `cd`. Where it has been stays in the list: a bracket may end, and with it the going there. */
+function goTo([first, ...args], place) {
+  const target = args.find((a) => isPlain(a) && !/^\/d$/i.test(a.text));
+  const text = (target?.text ?? '~').replace(/\\/g, '/').replace(HOME_NAME, homedir().replace(/\\/g, '/'));
+  if (nameOf(first) === 'popd' || text === '-' || /[$%\uFFFC]/.test(text)) { place.lost = true; return; }
+  const isWhole = /^([a-zA-Z]:)?\//.test(text);
+  // Nobody goes that far. Then it is not known any more.
+  if (place.dirs.length >= 20) { place.lost = true; return; }
+  if (isWhole) place.lost = false;
+  for (const dir of isWhole ? [text] : place.dirs.map((d) => posix.join(d, text))) if (!place.dirs.includes(dir)) place.dirs.push(dir);
 }

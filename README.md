@@ -1094,8 +1094,9 @@ node bin/terminalmcp.js approvals off
 Before something dangerous is done, the client has to wait for your yes. You see
 the command as it will run, with the variables filled in, the folder, the shell
 and environment it was given, who wants it and why it is asked about, and answer
-**allow once**, **refuse**, or **allow this kind for an hour** (for that client
-only). It is off until you choose it: here, in the panel under *Approvals*, or at
+**allow once**, **refuse**, or **allow this kind for an hour**. The hour is for that
+client only; without a login, where a client is called what it calls itself, for
+that one session. It is off until you choose it: here, in the panel under *Approvals*, or at
 the end of `setup`.
 
 | Kind | For example |
@@ -1144,7 +1145,9 @@ and decided at the hub. A machine asks its own owner as well if it is told to, a
 the same time; then both have to agree.
 
 **What this is not.** It reads commands and recognises what is usually dangerous.
-That stops mistakes, haste and most of what a web page may talk a model into. It
+That stops mistakes, haste and most of what a web page may talk a model into: some
+700 ways of writing such commands are in `test/commands.mjs`, next to 270 ordinary
+ones that nobody is to be asked about. A tool it does not know it cannot judge. It
 does not stop a client that has `shell` or `desktop` and sets out to deceive: that
 can write a script first and run it, or act under another name, on the account
 that keeps the approvals as well. Whoever must not be able to do something needs
@@ -1600,7 +1603,7 @@ src/tools/*.js            one module per tool group
 skills/terminalmcp/       the skill that teaches a model to use it well
 ```
 
-Roughly 30,000 lines of source, 9,300 lines of tests, zero dependencies.
+Roughly 30,000 lines of source, 10,000 lines of tests, zero dependencies.
 
 ### Implementation notes
 
@@ -1651,7 +1654,7 @@ quietly disappear:
 ## Testing
 
 ```bash
-npm test                 # 1839 assertions
+npm test                 # 1854 assertions
 npm run test:smoke       # stdio protocol, exec, jobs, bulk, files, profiles (102)
 npm run test:guards      # guardrails: readOnly, allowedRoots, deny*         (14)
 npm run test:tools       # extended tools: search, git, fs, archive, bulk   (172)
@@ -1666,7 +1669,7 @@ npm run test:auth        # keys, the OAuth flow, permissions, isolation      (19
 npm run test:panel       # the panel, the stop button, the service           (93)
 npm run test:hub         # several machines, a bad line, a hub gone bad       (120)
 npm run test:undo        # every file tool there and back, random runs of them (134)
-npm run test:approvals   # 280 commands, the questions, Telegram, a hub       (233)
+npm run test:approvals   # 970 commands, the questions, Telegram, a hub       (248)
 ```
 
 The tests spawn the **real server** and speak MCP to it — over stdio for the

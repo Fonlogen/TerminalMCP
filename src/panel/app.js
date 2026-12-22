@@ -241,7 +241,7 @@ function drawAsking() {
         q.commands.map((c) => h('div', { class: 'command' },
           h('p', { class: 'small' }, h('strong', {}, c.why.join('; ')), c.times > 1 && `, up to ${c.times} times`,
             c.into && h('span', { class: 'soft' }, ', typed into ', h('code', {}, c.into)),
-            c.cwd && h('span', { class: 'soft' }, ', in ', h('code', {}, c.cwd)),
+            c.cwd && h('span', { class: 'soft' }, c.into ? ', started in ' : ', in ', h('code', {}, c.cwd)),
             c.shell && h('span', { class: 'soft' }, ', with the shell ', h('code', {}, c.shell))),
           code(c.text),
           c.env && [h('p', { class: 'soft small' }, 'with these variables'), code(c.env)],

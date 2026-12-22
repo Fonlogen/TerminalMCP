@@ -33,7 +33,7 @@ import { redact } from '../view.js';
 
 export const HUB_PORT = 8790;
 /** Raised when the two sides would misunderstand each other. */
-export const HUB_PROTOCOL = 2;
+export const HUB_PROTOCOL = 3;
 
 const PING_MS = 20 * 1000;
 const SILENCE_MS = 60 * 1000;
@@ -137,7 +137,10 @@ export class Machines {
     return new Promise((resolve, reject) => {
       const call = currentCall();
       link.pending.set(id, { resolve, reject, since: Date.now(), call, rules, tool, asks: new Map() });
-      if (call) call.abort = () => this._cancel(link, id, new PolicyError(STOPPED_MESSAGE));
+      if (call) {
+        call.abort = () => this._cancel(link, id, new PolicyError(STOPPED_MESSAGE));
+        call.hangUp = () => { if (link.pending.has(id)) this._send(link, { type: 'gone', id }); };
+      }
       if (this._send(link, { type: 'call', id, tool, args, who, ...(rules ? { rules } : {}) })) return;
       this._take(link, id);
       reject(new Error(`${name} does not keep up with what it is sent. The call did not run.`));

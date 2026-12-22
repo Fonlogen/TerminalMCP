@@ -13,6 +13,7 @@
 //   * It moves the real pointer on someone's real desk. `readOnly` blocks all
 //     of it, and the reply always says exactly what was sent.
 
+import { mayPress } from '../approve.js';
 import { PolicyError } from '../guards.js';
 import { imageSize, imageTokens, toImageContent } from '../image.js';
 import { capture } from '../screen.js';
@@ -283,6 +284,7 @@ export function createHandlers({ cfg, vars = null }) {
         }
 
         case 'type': {
+          await mayPress(String(a.text ?? ''));
           const r = await typeText(cfg, {
             text: a.text,
             intervalMs: a.interval_ms ?? 0,

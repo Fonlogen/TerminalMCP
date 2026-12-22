@@ -446,7 +446,7 @@ export function createCoreHandlers({ cfg, jobs, vars = null, server = null }) {
         const job = jobs.get(a.job_id);
         if (a.data === undefined) throw new Error('action="write" needs "data"');
         if (!job.run.running) return `${a.job_id} already exited (exit=${job.run.exitCode}); nothing written.`;
-        await mayType(String(a.data), { id: a.job_id, run: job.run, startedAt: job.createdAt });
+        await mayType(String(a.data), job);
         const ok = job.run.write(a.data);
         return ok
           ? `wrote ${a.data.length} chars to ${a.job_id} stdin`

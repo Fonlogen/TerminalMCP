@@ -448,7 +448,7 @@ export function createHandlers({ cfg }) {
         case 'apply': {
           if (!p.patch) throw new Error('apply needs "patch" (unified diff text)');
           const cwd = resolveSafePath(cfg, p.cwd ?? '.', { forWrite: true });
-          await mayRun(cfg, { command: ['git apply', ...extra].join(' '), argv: ['git', 'apply', ...extra], cwd: p.cwd });
+          await mayRun(cfg, { command: ['git apply', ...extra].join(' '), argv: ['git', 'apply', ...extra], cwd: p.cwd, stdin: p.patch });
           const run = await runArgv(cfg, {
             file: 'git',
             args: ['apply', '--verbose', ...extra],

@@ -3,8 +3,10 @@
 // Here and not where a call comes in: by now the variables are in it, and the
 // output of earlier steps. What is asked about is what is going to run.
 
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { assertCommandAllowed, isOwnFile, overlaps, realPathOf } from './guards.js';
 import { gateOf } from './running.js';
 import { resolveShell } from './shells.js';
@@ -44,10 +46,15 @@ export async function askAbout(cfg, thing) {
 }
 
 /** The same for what is typed into a program that is running already. */
-export async function mayType(text, { id, run, startedAt }) {
+export async function mayType(text, job) {
   const gate = gateOf();
-  if (gate?.isOn()) await gate.check([{ text, typed: true, job: { id: `${process.pid} ${id} ${startedAt}`, name: id, command: run.command, cwd: run.cwd } }]);
+  // What was typed before decides where this one goes: it may have been a `cd`.
+  if (gate?.isOn()) await gate.check([{ text, typed: true, job: { id: `${process.pid} ${job.id} ${job.createdAt} ${job.typed ?? ''}`, name: job.id, command: job.run.command, cwd: job.run.cwd } }]);
+  job.typed = createHash('sha256').update(`${job.typed ?? ''} ${text}`).digest('hex');
 }
+
+/** And for the keyboard, where it goes to whatever is in front. */
+export const mayPress = async (text) => gateOf()?.check([{ text, typed: true, into: 'whatever window is in front' }]);
 
 /** Whether anybody would be asked at all, for what takes work to find out. */
 export const isAsking = () => gateOf()?.isOn() ?? false;
@@ -122,6 +129,7 @@ export function goesFor(tool, args, dir, from) {
   const home = realPathOf(dir);
   const places = (keys) => keys.flatMap((k) => args[k]).filter((p) => typeof p === 'string' && p && p.length < 4096).map((p) => realPathOf(resolve(from, p)));
   if (places(PLACES).some((p) => isOwnFile(dir, p))) return true;
+  if (typeof args.url === 'string' && /^file:/i.test(args.url)) try { if (isOwnFile(dir, realPathOf(fileURLToPath(args.url)))) return true; } catch { /* not a place */ }
   const whole = Object.hasOwn(WHOLE, tool) ? WHOLE[tool](args) || [] : [];
   if (places(whole.filter(Boolean)).some((p) => p.length <= home.length && overlaps(p, home))) return true;
   // The files that git will patch by itself: "+++ b/dir/file", "rename to dir/file".

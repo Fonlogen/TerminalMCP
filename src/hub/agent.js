@@ -14,11 +14,10 @@ import { join } from 'node:path';
 import process from 'node:process';
 import { LEVELS, expandLevels, grantableFolders, intersectLevels, normaliseLevels } from '../access.js';
 import { parsePublicUrl } from '../auth/store.js';
-import { expectCall } from '../running.js';
 import { viaHub } from '../server.js';
 import { Allowed, judge, present, topOf } from '../approvals.js';
 import { PolicyError } from '../policy.js';
-import { haltReason } from '../running.js';
+import { expectCall, hangUp, haltReason } from '../running.js';
 import { HUB_PROTOCOL, MAX_CALLS, clean } from './server.js';
 
 /** The hub says something every 20 seconds. After this long it is not there. */
@@ -451,6 +450,7 @@ export class Agent {
         break;
       case 'call': this._accept(link, message, size); break;
       case 'cancel': this._cancel(message.id); break;
+      case 'gone': { const call = this.running.get(message.id)?.call; if (call) hangUp(call); break; }
       case 'halt':
         if (Number.isFinite(message.age)) this._endAll(Date.now() - message.age);
         break;
